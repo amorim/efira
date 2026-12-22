@@ -87,10 +87,10 @@ cd efira/android
 ./gradlew testDebugUnitTest
 ```
 
-The SDK is found through `ANDROID_HOME` or `sdk.dir` in `android/local.properties`. Debug builds use the separate
-package ID `com.efira.app.anatel`, so they install alongside an official Efira build. On an emulator a debug build can
-play a scripted modem; see [android/README.md](android/README.md). Google satellite imagery is only in official builds;
-the other base maps work in any build.
+The SDK is found through `ANDROID_HOME` or `sdk.dir` in `android/local.properties`. Release builds use the separate
+package ID `com.efira.app.anatel` (and debug builds `com.efira.app.anatel.debug`), so they install alongside an official
+Efira build. On an emulator a debug build can play a scripted modem; see [android/README.md](android/README.md). Google
+satellite imagery is only in official builds; the other base maps work in any build.
 
 | Path | Contents |
 |---|---|

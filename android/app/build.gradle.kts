@@ -125,14 +125,16 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".anatel"
-            versionNameSuffix = "-anatel"
+            applicationIdSuffix = ".anatel.debug"
+            versionNameSuffix = "-anatel-debug"
             val channel = if (debugChannel) "debug" else ""
             buildConfigField("String", "UPDATE_CHANNEL", "\"$channel\"")
             buildConfigField("String", "UPDATE_BASE", "\"${if (debugChannel) "https://efira.app/android/debug/$debugFolder/" else ""}\"")
             manifestPlaceholders["updateChannel"] = channel
         }
         release {
+            applicationIdSuffix = ".anatel"
+            versionNameSuffix = "-anatel"
             val channel = if (updateFolder != null) "release" else ""
             buildConfigField("String", "UPDATE_CHANNEL", "\"$channel\"")
             buildConfigField("String", "UPDATE_BASE", "\"${if (updateFolder != null) "https://efira.app/android/$updateFolder/" else ""}\"")
