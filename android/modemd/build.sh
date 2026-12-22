@@ -24,7 +24,7 @@ mkdir -p "$out"
 "$bin/aarch64-linux-android28-clang" -O2 -s -D_GNU_SOURCE -Wall -Wextra -o "$out/efira-diagd" "$here/efira-diagd.c" -ldl -lm
 
 # The Shannon helper (Samsung Exynos modems): a plain Android executable.
-"$bin/aarch64-linux-android28-clang" -O2 -s -Wall -o "$out/efira-sdmd" "$here/efira-sdmd.c"
+"$bin/aarch64-linux-android28-clang" -O2 -s -D_GNU_SOURCE -Wall -o "$out/efira-sdmd" "$here/efira-sdmd.c"
 
 # The MediaTek helper: a plain Android executable (openpty is in bionic from API 23; libdl for the vendor's filter
 # library, opened at run time).
