@@ -66,6 +66,7 @@ class EfiraApp : Application() {
         val settings = Settings(app)
         /** Cell files (format: docs/cell-file.md), stored only on the phone. */
         val cellFiles = CellFiles(app, app.scope)
+        val anatel = com.efira.app.anatel.AnatelStore(app, app.scope)
         val modem = ModemMonitor(app, settings, app.scope, cellFiles = cellFiles)
         val modemPlayer = ModemPlayer(modem, app.scope)
         val logSweep = com.efira.app.modem.log.LogSweep(modem, cellFiles, settings, app.scope)

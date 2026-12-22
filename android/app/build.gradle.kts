@@ -125,8 +125,8 @@ android {
 
     buildTypes {
         debug {
-            applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            applicationIdSuffix = ".anatel"
+            versionNameSuffix = "-anatel"
             val channel = if (debugChannel) "debug" else ""
             buildConfigField("String", "UPDATE_CHANNEL", "\"$channel\"")
             buildConfigField("String", "UPDATE_BASE", "\"${if (debugChannel) "https://efira.app/android/debug/$debugFolder/" else ""}\"")

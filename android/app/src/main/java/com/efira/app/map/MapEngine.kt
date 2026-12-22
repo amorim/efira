@@ -113,7 +113,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             .attributionEnabled(false)
             // Up to MapLibre's 60°; CameraSnapshot accounts for tilt when placing the halo.
             .tiltGesturesEnabled(true)
-            .minZoomPreference(4.0)
+            .minZoomPreference(2.0)
             .maxZoomPreference(19.5)
         MapGlyphs.attach(context)
         view = MapView(context, options)
@@ -574,6 +574,28 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     private var fileSelectedJson = EMPTY
     private var fileSelected: FileSite? = null
     private val fileReach = SiteReach()
+    private val anatelLayer = com.efira.app.anatel.AnatelMapLayer()
+
+    var onAnatelTap: ((com.efira.app.anatel.AnatelTapResult) -> Unit)? = null
+    fun setAnatelViewport(
+        data: com.efira.app.anatel.AnatelPinCache.ViewportData,
+        zoom: Double,
+        visBounds: DoubleArray?,
+        zoomChanged: Boolean,
+        zoomingOut: Boolean,
+    ) = anatelLayer.setViewportData(style, data, zoom, visBounds, zoomChanged, zoomingOut)
+    fun setAnatelFocusSectors(
+        selected: com.efira.app.anatel.AnatelSite?,
+        selectedTech: com.efira.app.anatel.AnatelTech?,
+        connected: com.efira.app.anatel.AnatelSite?,
+        connectedTech: com.efira.app.anatel.AnatelTech?,
+    ) = anatelLayer.setFocusSectors(style, selected, selectedTech, connected, connectedTech)
+    fun setAnatelSelected(site: com.efira.app.anatel.AnatelSite?) = anatelLayer.setSelected(style, site)
+    fun setAnatelEstimation(result: com.efira.app.anatel.TowerEstimationResult?, showTaRing: Boolean, showLowAccuracy: Boolean = false) =
+        anatelLayer.setEstimation(style, result, showTaRing, showLowAccuracy)
+    fun setAnatelZoomingOut(active: Boolean) = anatelLayer.setZoomingOutFade(style, active)
+    fun onAnatelCameraZoom(zoom: Double) = anatelLayer.onCameraZoom(style, zoom)
+    fun clearAnatel() = anatelLayer.clear(style)
 
     /** A file site tapped: its file's index in the list the layer was made of, and the site's in the file. */
     var onFileSiteClick: ((file: Int, site: Int) -> Unit)? = null
@@ -1446,6 +1468,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         TrackLabelLayers.add(style, modemLabelsJson, modemCellLabelsJson, dark, density, modemLabelParts, modemUntil, modemTrackOpacity, modemLabelFade)
         addMarkFlags(style)
         addMarkers(style)
+        anatelLayer.add(view.context, style, LAYER_MARKER_DOT, dark)
     }
 
     private fun handleClick(position: LatLng): Boolean {
@@ -1493,6 +1516,14 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             val siteIndex = file.getNumberProperty("s")?.toInt()
             if (fileIndex != null && siteIndex != null) {
                 onFile(fileIndex, siteIndex)
+                return true
+            }
+        }
+        val onAnatel = onAnatelTap
+        if (onAnatel != null) {
+            val hit = anatelLayer.handleTap(current, box)
+            if (hit != null) {
+                onAnatel(hit)
                 return true
             }
         }

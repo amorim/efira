@@ -195,6 +195,14 @@ internal fun ModemMapPage(
     val engine = host.engine
     val settings = services.settings
     val handovers by settings.modemMapHandovers.state.collectAsStateWithLifecycle()
+    var anatelOpenedInBare by remember { mutableStateOf(false) }
+    val anatel = com.efira.app.anatel.ui.rememberAnatelMapController(
+        services.anatel, engine, state, sim, session,
+        onSiteOpened = {
+            host.following = false
+            anatelOpenedInBare = true
+        },
+    )
     LaunchedEffect(handovers) { engine.setModemHandovers(handovers) }
     val metric by settings.modemMapMetric.state.collectAsStateWithLifecycle()
     val nsaChoice by settings.modemMapNsaLeg.state.collectAsStateWithLifecycle()
@@ -813,8 +821,23 @@ internal fun ModemMapPage(
     }
     val bareNow by androidx.compose.runtime.rememberUpdatedState(bare)
     val toBare by androidx.compose.runtime.rememberUpdatedState(onBare)
+    LaunchedEffect(anatelOpenedInBare) {
+        if (anatelOpenedInBare) {
+            if (bareThen) told = true
+            anatelOpenedInBare = false
+        }
+    }
     DisposableEffect(engine) {
-        engine.onModemMapClick = { if (bareNow && told) untell() else toBare(!bareNow) }
+        engine.onModemMapClick = {
+            if (anatel.hasCardOpen) {
+                anatel.closeCard()
+                if (bareNow) told = false
+            } else if (bareNow && told) {
+                untell()
+            } else {
+                toBare(!bareNow)
+            }
+        }
         onDispose { engine.onModemMapClick = null }
     }
 
@@ -948,7 +971,7 @@ internal fun ModemMapPage(
             val lastFile = remember { arrayOf(fileShown) }
             if (fileShown != null) lastFile[0] = fileShown
             // Reads the bars' height (which changes every frame of a bar's animation) only while a panel sits on them.
-            val barsRoom = if (fileShown != null || placing != null || cellsOpen || gpsTest || searching) overBars() else overBar
+            val barsRoom = if (fileShown != null || anatel.hasCardOpen || placing != null || cellsOpen || gpsTest || searching) overBars() else overBar
             val room = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - barsRoom - 8.dp - GPS_TEST_MAP_STRIP
             val panelPlace = Modifier
                 .align(Alignment.BottomCenter)
@@ -973,6 +996,30 @@ internal fun ModemMapPage(
                         place(PlacingSite(own.mapTo(LinkedHashSet()) { it.cell.nodeKey }, own.map { it.site.name }.distinct().joinToString(" · "), first.cell))
                     }
                     FileSiteCard(shown, collected, cellFiles::setLook, onPlace.takeIf { own.isNotEmpty() }, onClose = { fileOpen = null })
+                }
+            }
+            PanelSlot(fileShown == null && anatel.hasCardOpen, panelPlace) {
+                GlassBox(
+                    colors.glassPanel, RoundedCornerShape(16.dp),
+                    Modifier
+                        .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
+                        .onGloballyPositioned { if (anatel.hasCardOpen && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    shadow = 8.dp,
+                    cached = true,
+                ) {
+                    com.efira.app.anatel.ui.AnatelSiteCard(
+                        sites = anatel.openedSites,
+                        initialStationId = anatel.openedStationId,
+                        selectedTech = anatel.selectedTech,
+                        catalog = anatel.store.catalog,
+                        estimation = anatel.estimation,
+                        onSelectCandidate = anatel::selectSite,
+                        onSelectTech = { anatel.selectedTech = it },
+                        onClose = {
+                            anatel.closeCard()
+                            if (bareNow) told = false
+                        },
+                    )
                 }
             }
             Column(
@@ -1125,7 +1172,7 @@ internal fun ModemMapPage(
                     )
                 }
             }
-            val plain = fileShown == null && placing == null && !cellsOpen && !gpsTest && !searching
+            val plain = fileShown == null && !anatel.hasCardOpen && placing == null && !cellsOpen && !gpsTest && !searching
             var legendAt by remember { mutableStateOf(0f to 0f) }
             var buttonsAt by remember { mutableStateOf(0f to 0f) }
             // The credits line stands over the flag button, whose height animates; a panel in their place has none.
@@ -1214,6 +1261,18 @@ internal fun ModemMapPage(
                         LabelsRow(values, speedDown, speedUp, settings)
                         MenuSeparator()
                         FilesMenuSection(cellFiles, fileActions)
+                        MenuSeparator()
+                        com.efira.app.anatel.ui.AnatelMenuSection(
+                            store = services.anatel,
+                            onOpenFilters = {
+                                layersOpen = false
+                                anatel.filterSheetOpen = true
+                            },
+                            onOpenSync = {
+                                layersOpen = false
+                                anatel.syncSheetOpen = true
+                            },
+                        )
                     }
                 }
                 if (indoor != null && car == null) {
@@ -1252,6 +1311,7 @@ internal fun ModemMapPage(
                 }
             }
             if (indoorUi != null) IndoorSheets(indoorUi)
+            com.efira.app.anatel.ui.AnatelSheets(anatel, engine, state)
             MoreMenu(gpsOpen, menuTop, { gpsOpen = false }, endRoom = { head.mapCardRoom }) {
                 for (source in GpsSource.entries) {
                     MenuChoice(gpsIcon(source), stringResource(gpsName(source)), source == gps) {

@@ -13,8 +13,28 @@ A mobile network monitor for Android that reads straight from the modem.
 </div>
 
 > [!NOTE]
-> Efira is in beta: some parts are unfinished, and you may run into bugs. Reports are welcome in
-> [Issues](https://github.com/reyzzxx/efira/issues) or in the [Telegram discussion](https://t.me/mtbtoolapp/2606).
+> This is a fork of [Efira](https://github.com/reyzzxx/efira) that adds an optional **Anatel Licenciamento** cell site
+> database, map overlay, and serving tower estimator for Brazil. All new code is isolated under
+> [`android/app/src/main/java/com/efira/app/anatel`](android/app/src/main/java/com/efira/app/anatel) to keep upstream
+> merges clean.
+
+## Anatel Licenciamento (Brazil)
+
+- **On-device state sync**: Download and process official Anatel Licenciamento per-state (UF) ZIP/CSV exports directly
+  on the phone inside a foreground service (`dataSync`) with pipelined downloads and parallel multi-core CSV processing.
+- **Spectrum & sector aggregation**: Combines contiguous licensed spectrum chunks into carrier bandwidths per
+  `(station, technology, band)` and groups physical sector azimuths, beamwidths, heights, tilts, power, and homologated
+  RRU/antenna equipment (with Massive MIMO detection via bundled `equipments.json`).
+- **Interactive map layer (optional)**:
+  - In-memory spatial-grid clustering across all 27 Brazilian states with animated cluster transitions and operator-colored
+    tower pins.
+  - Dynamic filtering (operators, technologies, bands with `n`/`B`/`BC` labels, 5G SA/NSA, equipment vendors, Massive
+    MIMO, inactive sites) and station/city search.
+  - Tap any site (or overlapping cluster of pins) to inspect merged carriers, sectors, and equipment; sector petals
+    automatically follow the active technology tab with clamped relative sizing.
+- **Serving tower estimation**: Uses live Timing Advance (strict TA annulus gate), selected SIM PLMN/RAT, primary &
+  CA/NSA bands and bandwidths, SIB-fingerprinted RAN vendor, NR CSI-RS Massive MIMO ports, back-lobe azimuth checks, and
+  optional low-accuracy multi-candidate display when multiple towers match.
 
 ## What it reads
 
@@ -67,10 +87,10 @@ cd efira/android
 ./gradlew testDebugUnitTest
 ```
 
-The SDK is found through `ANDROID_HOME` or `sdk.dir` in `android/local.properties`. Debug builds are a separate app,
-`com.efira.app.debug`, so they install next to an official build. On an emulator a debug build can play a scripted
-modem; see [android/README.md](android/README.md). Google satellite imagery is only in official builds; the other base
-maps work in any build.
+The SDK is found through `ANDROID_HOME` or `sdk.dir` in `android/local.properties`. Debug builds use the separate
+package ID `com.efira.app.anatel`, so they install alongside an official Efira build. On an emulator a debug build can
+play a scripted modem; see [android/README.md](android/README.md). Google satellite imagery is only in official builds;
+the other base maps work in any build.
 
 | Path | Contents |
 |---|---|

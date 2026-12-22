@@ -16,6 +16,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Keeps the CPU awake during scripts (the screen may turn off) and while ModemService reads the modem. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
@@ -137,6 +138,11 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Reading the phone's modem (cells, signal levels, signalling) for the user's own network diagnostics while the app runs, as a drive-test tool does." />
         </service>
+        <!-- Downloads and processes Anatel Licenciamento cell site files in the background. -->
+        <service
+            android:name=".anatel.AnatelSyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Home screen widgets (widget/), drawn while the app reads the modem. -->
         <receiver
             android:name=".widget.CellWidget"

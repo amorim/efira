@@ -1,0 +1,321 @@
+package com.efira.app.anatel
+
+import java.util.Locale
+import kotlin.math.floor
+import kotlin.math.pow
+
+/**
+ * Ultra-compact, primitive Structure-of-Arrays (SoA) in-memory cache of all synced Anatel sites.
+ *
+ * Holds ~120,000 sites in ~4.5 MB of RAM (loaded on a background thread at app startup) so
+ * viewport filtering and spatial-grid clustering run in < 2 ms with zero SQLite latency during
+ * map pan/zoom. Full station details (sectors, merged carriers, address) are fetched from SQLite
+ * only when the user taps a site.
+ */
+class AnatelPinCache private constructor(
+    val count: Int,
+    private val stationIds: LongArray,
+    private val lats: FloatArray,
+    private val lons: FloatArray,
+    private val entityIds: ShortArray,
+    private val techMasks: ByteArray,
+    private val bandMasks: LongArray,
+    private val vendorMasks: LongArray,
+    private val flags: ByteArray,
+    private val entityNames: Array<String>,
+    private val entityIndex: Map<String, Int>,
+    private val bandIndex: Map<String, Int>,
+    private val vendorIndex: Map<String, Int>,
+) {
+    /** Output of an in-memory viewport query: either clusters or individual site pins. */
+    sealed interface ViewportData {
+        data class Clusters(val items: List<AnatelClusterCell>) : ViewportData
+        data class Pins(val items: List<AnatelSitePin>) : ViewportData
+    }
+
+    /**
+     * Queries the visible viewport in < 2 ms.
+     * - Below [clusterBelowZoom]: clusters all matching sites in the viewport into spatial grid cells.
+     * - At/above [clusterBelowZoom]: returns individual site pins (or falls back to fine clustering if > [maxUnclusteredPins]).
+     */
+    fun queryViewport(
+        minLat: Double,
+        maxLat: Double,
+        minLon: Double,
+        maxLon: Double,
+        zoom: Double,
+        filter: AnatelFilter,
+        clusterBelowZoom: Double = 12.0,
+        maxUnclusteredPins: Int = 2_500,
+    ): ViewportData {
+        if (count == 0) return ViewportData.Pins(emptyList())
+
+        val fMinLat = minLat.toFloat()
+        val fMaxLat = maxLat.toFloat()
+        val fMinLon = minLon.toFloat()
+        val fMaxLon = maxLon.toFloat()
+
+        // Precompute fast filter masks once per query
+        val showInactive = filter.showInactive
+        val massiveOnly = filter.massiveMimoOnly
+
+        val hasEntityFilter = filter.entities.isNotEmpty()
+        val allowedEntities: BooleanArray? = if (hasEntityFilter) {
+            BooleanArray(entityNames.size).also { arr ->
+                for (e in filter.entities) entityIndex[e]?.let { arr[it] = true }
+            }
+        } else null
+
+        var reqTechMask = 0
+        if (filter.techs.isNotEmpty()) {
+            for (t in filter.techs) AnatelTech.fromCode(t)?.let { reqTechMask = reqTechMask or it.bit }
+            if (reqTechMask == 0) return ViewportData.Pins(emptyList())
+        }
+
+        var reqBandMask = 0L
+        if (filter.bands.isNotEmpty()) {
+            for (b in filter.bands) {
+                val clean = if (b == "7P") "7" else b
+                bandIndex[clean]?.let { if (it < 64) reqBandMask = reqBandMask or (1L shl it) }
+            }
+            if (reqBandMask == 0L) return ViewportData.Pins(emptyList())
+        }
+
+        var reqVendorMask = 0L
+        if (filter.vendors.isNotEmpty()) {
+            for (v in filter.vendors) {
+                vendorIndex[v]?.let { if (it < 64) reqVendorMask = reqVendorMask or (1L shl it) }
+            }
+            if (reqVendorMask == 0L) return ViewportData.Pins(emptyList())
+        }
+
+        var reqNrFlag = 0
+        if (filter.nrModes.isNotEmpty()) {
+            for (m in filter.nrModes) {
+                if (m.contains("SA", ignoreCase = true) && !m.equals("NSA", ignoreCase = true)) reqNrFlag = reqNrFlag or FLAG_NR_SA
+                if (m.contains("NSA", ignoreCase = true)) reqNrFlag = reqNrFlag or FLAG_NR_NSA
+            }
+            if (reqNrFlag == 0) return ViewportData.Pins(emptyList())
+        }
+
+        fun matches(i: Int): Boolean {
+            val lat = lats[i]
+            if (lat < fMinLat || lat > fMaxLat) return false
+            val lon = lons[i]
+            if (lon < fMinLon || lon > fMaxLon) return false
+
+            val fl = flags[i].toInt()
+            if (!showInactive && (fl and FLAG_ACTIVE) == 0) return false
+            if (massiveOnly && (fl and FLAG_MASSIVE_MIMO) == 0) return false
+            if (allowedEntities != null && !allowedEntities[entityIds[i].toInt()]) return false
+            if (reqTechMask != 0 && (techMasks[i].toInt() and reqTechMask) == 0) return false
+            if (reqBandMask != 0L && (bandMasks[i] and reqBandMask) == 0L) return false
+            if (reqVendorMask != 0L && (vendorMasks[i] and reqVendorMask) == 0L) return false
+            if (reqNrFlag != 0 && (fl and reqNrFlag) == 0) return false
+            return true
+        }
+
+        if (zoom >= clusterBelowZoom) {
+            val pins = ArrayList<AnatelSitePin>(256)
+            for (i in 0 until count) {
+                if (!matches(i)) continue
+                pins.add(
+                    AnatelSitePin(
+                        stationId = stationIds[i],
+                        entity = entityNames[entityIds[i].toInt()],
+                        lat = lats[i].toDouble(),
+                        lon = lons[i].toDouble(),
+                        active = (flags[i].toInt() and FLAG_ACTIVE) != 0,
+                        techMask = techMasks[i].toInt(),
+                    ),
+                )
+                if (pins.size > maxUnclusteredPins) {
+                    // Dense metro viewport even at zoom 12: cluster cleanly instead of choking rendering
+                    return clusterMatching(zoom, ::matches)
+                }
+            }
+            return ViewportData.Pins(pins)
+        }
+
+        return clusterMatching(zoom, ::matches)
+    }
+
+    private class Bucket {
+        var sumLat = 0.0
+        var sumLon = 0.0
+        var minLat = Double.MAX_VALUE
+        var maxLat = -Double.MAX_VALUE
+        var minLon = Double.MAX_VALUE
+        var maxLon = -Double.MAX_VALUE
+        var count = 0
+        var singleStationId = -1L
+        var singleEntityIdx = -1
+        var singleActive = true
+    }
+
+    private inline fun clusterMatching(zoom: Double, matches: (Int) -> Boolean): ViewportData.Clusters {
+        // Cell size scales smoothly with zoom so there are ~35..140 well-spaced clusters on screen.
+        val cellDeg = (360.0 / (2.0.pow(zoom) * 5.2)).coerceIn(0.008, 7.5)
+        val inv = 1.0 / cellDeg
+
+        val buckets = HashMap<Long, Bucket>(256)
+        for (i in 0 until count) {
+            if (!matches(i)) continue
+            val lat = lats[i].toDouble()
+            val lon = lons[i].toDouble()
+            val gx = floor(lon * inv).toLong()
+            val gy = floor(lat * inv).toLong()
+            val key = (gx shl 32) xor (gy and 0xFFFFFFFFL)
+            val b = buckets.getOrPut(key) { Bucket() }
+            b.sumLat += lat
+            b.sumLon += lon
+            if (lat < b.minLat) b.minLat = lat
+            if (lat > b.maxLat) b.maxLat = lat
+            if (lon < b.minLon) b.minLon = lon
+            if (lon > b.maxLon) b.maxLon = lon
+            if (b.count == 0) {
+                b.singleStationId = stationIds[i]
+                b.singleEntityIdx = entityIds[i].toInt()
+                b.singleActive = (flags[i].toInt() and FLAG_ACTIVE) != 0
+            }
+            b.count++
+        }
+
+        val out = ArrayList<AnatelClusterCell>(buckets.size)
+        for (b in buckets.values) {
+            out.add(
+                AnatelClusterCell(
+                    lat = b.sumLat / b.count,
+                    lon = b.sumLon / b.count,
+                    count = b.count,
+                    minLat = b.minLat,
+                    maxLat = b.maxLat,
+                    minLon = b.minLon,
+                    maxLon = b.maxLon,
+                    singleStationId = if (b.count == 1) b.singleStationId else null,
+                    singleEntity = if (b.count == 1 && b.singleEntityIdx in entityNames.indices) entityNames[b.singleEntityIdx] else null,
+                    singleActive = b.singleActive,
+                ),
+            )
+        }
+        return ViewportData.Clusters(out)
+    }
+
+    companion object {
+        private const val FLAG_ACTIVE = 1 shl 0
+        private const val FLAG_MASSIVE_MIMO = 1 shl 1
+        private const val FLAG_NR_SA = 1 shl 2
+        private const val FLAG_NR_NSA = 1 shl 3
+
+        val EMPTY = AnatelPinCache(
+            count = 0,
+            stationIds = LongArray(0),
+            lats = FloatArray(0),
+            lons = FloatArray(0),
+            entityIds = ShortArray(0),
+            techMasks = ByteArray(0),
+            bandMasks = LongArray(0),
+            vendorMasks = LongArray(0),
+            flags = ByteArray(0),
+            entityNames = emptyArray(),
+            entityIndex = emptyMap(),
+            bandIndex = emptyMap(),
+            vendorIndex = emptyMap(),
+        )
+
+        /** Loads all sites and facet bitmasks from SQLite in one fast streaming pass (~200-400 ms for 120k sites). */
+        fun loadFrom(db: AnatelDb): AnatelPinCache {
+            val readable = db.readableDatabase
+            var total = 0
+            readable.rawQuery("SELECT COUNT(*) FROM sites", null).use { c ->
+                if (c.moveToFirst()) total = c.getInt(0)
+            }
+            if (total == 0) return EMPTY
+
+            val stationIds = LongArray(total)
+            val lats = FloatArray(total)
+            val lons = FloatArray(total)
+            val entityIds = ShortArray(total)
+            val techMasks = ByteArray(total)
+            val bandMasks = LongArray(total)
+            val vendorMasks = LongArray(total)
+            val flags = ByteArray(total)
+
+            val entityList = ArrayList<String>(64)
+            val entityMap = HashMap<String, Int>(64)
+            val stationToIdx = HashMap<Long, Int>(total * 4 / 3 + 16)
+
+            var idx = 0
+            readable.rawQuery(
+                "SELECT station_id, lat, lon, entity, tech_mask, active, has_massive_mimo FROM sites",
+                null,
+            ).use { c ->
+                while (c.moveToNext() && idx < total) {
+                    val id = c.getLong(0)
+                    stationIds[idx] = id
+                    stationToIdx[id] = idx
+                    lats[idx] = c.getDouble(1).toFloat()
+                    lons[idx] = c.getDouble(2).toFloat()
+                    val ent = c.getString(3) ?: "Unknown"
+                    val eIdx = entityMap.getOrPut(ent) {
+                        entityList.add(ent)
+                        entityList.size - 1
+                    }
+                    entityIds[idx] = eIdx.toShort()
+                    techMasks[idx] = c.getInt(4).toByte()
+                    var fl = 0
+                    if (c.getInt(5) == 1) fl = fl or FLAG_ACTIVE
+                    if (c.getInt(6) == 1) fl = fl or FLAG_MASSIVE_MIMO
+                    flags[idx] = fl.toByte()
+                    idx++
+                }
+            }
+
+            val bandMap = HashMap<String, Int>(32)
+            val vendorMap = HashMap<String, Int>(64)
+            readable.rawQuery("SELECT station_id, band, vendor, nr_mode FROM site_facets", null).use { c ->
+                while (c.moveToNext()) {
+                    val sIdx = stationToIdx[c.getLong(0)] ?: continue
+                    val rawBand = c.getString(1)?.trim().orEmpty()
+                    if (rawBand.isNotEmpty() && rawBand != "?") {
+                        val cleanBand = if (rawBand == "7P") "7" else rawBand
+                        val bIdx = bandMap.getOrPut(cleanBand) { bandMap.size }
+                        if (bIdx < 64) bandMasks[sIdx] = bandMasks[sIdx] or (1L shl bIdx)
+                    }
+                    val vendor = c.getString(2)?.trim().orEmpty()
+                    if (vendor.isNotEmpty()) {
+                        val vIdx = vendorMap.getOrPut(vendor) { vendorMap.size }
+                        if (vIdx < 64) vendorMasks[sIdx] = vendorMasks[sIdx] or (1L shl vIdx)
+                    }
+                    val nrMode = c.getString(3)?.trim().orEmpty()
+                    if (nrMode.isNotEmpty()) {
+                        var fl = flags[sIdx].toInt()
+                        if (nrMode.contains("SA", ignoreCase = true) && !nrMode.equals("NSA", ignoreCase = true)) {
+                            fl = fl or FLAG_NR_SA
+                        }
+                        if (nrMode.contains("NSA", ignoreCase = true)) {
+                            fl = fl or FLAG_NR_NSA
+                        }
+                        flags[sIdx] = fl.toByte()
+                    }
+                }
+            }
+
+            return AnatelPinCache(
+                count = idx,
+                stationIds = stationIds,
+                lats = lats,
+                lons = lons,
+                entityIds = entityIds,
+                techMasks = techMasks,
+                bandMasks = bandMasks,
+                vendorMasks = vendorMasks,
+                flags = flags,
+                entityNames = entityList.toTypedArray(),
+                entityIndex = entityMap,
+                bandIndex = bandMap,
+                vendorIndex = vendorMap,
+            )
+        }
+    }
+}
