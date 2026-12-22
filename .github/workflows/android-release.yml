@@ -34,6 +34,10 @@ jobs:
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
           yes | "$SDKMANAGER" --channel=3 --licenses > /dev/null 2>&1 || true
           "$SDKMANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          [ -d "$NDK_DIR" ] || NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
 
       - name: Decode release keystore
         env:
@@ -59,14 +63,10 @@ jobs:
 
       - name: Run Anatel unit tests
         working-directory: android
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: ./gradlew testDebugUnitTest --tests "com.efira.app.anatel.AnatelUnitTest"
 
       - name: Build signed release APK
         working-directory: android
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
         run: ./gradlew assembleRelease
 
       - name: Prepare release APK name
