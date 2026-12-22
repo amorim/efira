@@ -29,11 +29,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Install Android SDK platform 37, build-tools & NDK
+      - name: Install Android SDK platform 37.0, build-tools & NDK
         run: |
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "ndk;27.2.12479018"
+          yes | "$SDKMANAGER" --channel=3 --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
 
       - name: Decode release keystore
         env:
