@@ -1,47 +1,30 @@
 package com.efira.app.anatel
 
-import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.io.InputStream
 import java.util.Locale
 
 /**
- * Resolves 12-digit Anatel homologation codes (RRU / Antenna) to model names,
- * vendor, MIMO configuration, and Massive MIMO flag.
- *
- * Loads the bundled assets/anatel/equipments.json by default and prefers a user-imported
- * override at filesDir/anatel/equipments.json when present.
+ * In-memory lookup for 12-digit Anatel homologation codes (RRU / Antenna),
+ * populated from the `equipments` table bundled inside the downloaded Anatel cache database.
  */
-class EquipmentCatalog(private val context: Context) {
+class EquipmentCatalog {
     @Volatile
     private var byId: Map<String, EquipmentInfo> = emptyMap()
 
     val size: Int get() = byId.size
 
-    fun load() {
-        val overrideFile = overrideFile()
-        val parsed = runCatching {
-            if (overrideFile.exists()) {
-                overrideFile.inputStream().use(::parseJson)
-            } else {
-                context.assets.open(ASSET_PATH).use(::parseJson)
-            }
-        }.getOrDefault(emptyMap())
-        byId = parsed
+    fun replaceAll(items: List<EquipmentInfo>) {
+        val map = HashMap<String, EquipmentInfo>(items.size * 4 / 3 + 16)
+        for (eq in items) {
+            map[eq.anatelId.padStart(12, '0')] = eq
+        }
+        byId = map
     }
 
-    /** Saves a user-imported equipments.json and reloads the catalog. Returns loaded entry count. */
-    fun importJson(input: InputStream): Int {
-        val bytes = input.readBytes()
-        val parsed = parseJson(bytes.inputStream())
-        if (parsed.isEmpty()) throw IllegalArgumentException("No valid equipment entries found in JSON")
-        val target = overrideFile()
-        target.parentFile?.mkdirs()
-        target.writeBytes(bytes)
-        byId = parsed
-        return parsed.size
+    fun clear() {
+        byId = emptyMap()
     }
 
     fun lookup(anatelId: String?): EquipmentInfo? {
@@ -55,17 +38,7 @@ class EquipmentCatalog(private val context: Context) {
         return normalizeVendorName(raw)
     }
 
-    private fun overrideFile(): File = File(File(context.filesDir, "anatel"), "equipments.json")
-
     companion object {
-        private const val ASSET_PATH = "anatel/equipments.json"
-
-        /**
-         * Parses both Django dumpdata format:
-         * `[{"model": "cells.equipment", "pk": 1, "fields": {"anatel_id": "...", "names": "[...]", "vendor": "...", "mimo": "...", "massive_mimo": true}}]`
-         * and flat JSON array format:
-         * `[{"anatel_id": "...", "names": [...], "vendor": "...", "mimo": "...", "massive_mimo": true}]`
-         */
         fun parseJson(input: InputStream): Map<String, EquipmentInfo> {
             val text = input.bufferedReader(Charsets.UTF_8).readText().trim()
             if (text.isEmpty()) return emptyMap()

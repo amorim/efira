@@ -95,10 +95,6 @@ class AnatelPrefs(context: Context) {
         get() = prefs.getLong(KEY_CACHE_CHECK_MS, 0L)
         set(value) = prefs.edit().putLong(KEY_CACHE_CHECK_MS, value).apply()
 
-    var indexedEquipmentCount: Int
-        get() = prefs.getInt(KEY_INDEXED_EQ_COUNT, -1)
-        set(value) = prefs.edit().putInt(KEY_INDEXED_EQ_COUNT, value).apply()
-
     private fun loadFilter(): AnatelFilter {
         val raw = prefs.getString(KEY_FILTER, null) ?: return AnatelFilter()
         return runCatching { AnatelFilter.fromJsonString(raw) }.getOrDefault(AnatelFilter())
@@ -112,7 +108,6 @@ class AnatelPrefs(context: Context) {
         private const val KEY_TA_RING = "show_ta_ring"
         private const val KEY_LOW_ACCURACY = "show_low_accuracy"
         private const val KEY_FILTER = "filter_json"
-        private const val KEY_INDEXED_EQ_COUNT = "indexed_eq_count"
         private const val KEY_AUTO_UPDATE = "auto_update_interval"
         private const val KEY_CACHE_GEN_AT = "cache_generated_at_sec"
         private const val KEY_CACHE_UPDATED_MS = "cache_updated_ms"

@@ -68,6 +68,21 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         )
 
         createTaMeasurementsTable(db)
+        createEquipmentsTable(db)
+    }
+
+    private fun createEquipmentsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS equipments (
+                anatel_id TEXT PRIMARY KEY,
+                vendor TEXT NOT NULL,
+                mimo TEXT,
+                massive_mimo INTEGER NOT NULL DEFAULT 0,
+                names_json TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     private fun createTaMeasurementsTable(db: SQLiteDatabase) {
@@ -98,6 +113,32 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         if (oldVersion < 2) {
             createTaMeasurementsTable(db)
         }
+        if (oldVersion < 3) {
+            createEquipmentsTable(db)
+        }
+    }
+
+    fun queryAllEquipments(): List<EquipmentInfo> {
+        val out = ArrayList<EquipmentInfo>()
+        readableDatabase.rawQuery(
+            "SELECT anatel_id, vendor, mimo, massive_mimo, names_json FROM equipments",
+            null,
+        ).use { c ->
+            while (c.moveToNext()) {
+                val arr = runCatching { org.json.JSONArray(c.getString(4)) }.getOrNull()
+                val names = if (arr == null) emptyList() else List(arr.length()) { arr.optString(it) }.filter { it.isNotEmpty() }
+                out.add(
+                    EquipmentInfo(
+                        anatelId = c.getString(0),
+                        names = names,
+                        vendor = c.getString(1),
+                        mimo = if (c.isNull(2)) null else c.getString(2),
+                        massiveMimo = c.getInt(3) == 1,
+                    ),
+                )
+            }
+        }
+        return out
     }
 
     /**
@@ -108,7 +149,10 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
      */
     fun replaceAllSitesStreaming(
         catalog: EquipmentCatalog,
-        streamSites: (onSite: (AnatelSite) -> Unit) -> AnatelBinaryCodec.Header,
+        streamArchive: (
+            onEquipment: (List<EquipmentInfo>) -> Unit,
+            onSite: (AnatelSite) -> Unit,
+        ) -> AnatelBinaryCodec.Header,
         onProgress: ((Int, Int) -> Unit)? = null,
     ): Pair<AnatelBinaryCodec.Header, Int> {
         val db = writableDatabase
@@ -137,7 +181,26 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             )
 
             val vendors = LinkedHashSet<String>(4)
-            header = streamSites { site ->
+            header = streamArchive(
+                { eqList ->
+                    if (eqList.isNotEmpty()) {
+                        db.delete("equipments", null, null)
+                        val eqStmt = db.compileStatement(
+                            "INSERT OR REPLACE INTO equipments (anatel_id, vendor, mimo, massive_mimo, names_json) VALUES (?, ?, ?, ?, ?)",
+                        )
+                        for (eq in eqList) {
+                            eqStmt.clearBindings()
+                            eqStmt.bindString(1, eq.anatelId)
+                            eqStmt.bindString(2, eq.vendor)
+                            if (eq.mimo != null) eqStmt.bindString(3, eq.mimo) else eqStmt.bindNull(3)
+                            eqStmt.bindLong(4, if (eq.massiveMimo) 1L else 0L)
+                            eqStmt.bindString(5, org.json.JSONArray(eq.names).toString())
+                            eqStmt.executeInsert()
+                        }
+                        catalog.replaceAll(eqList)
+                    }
+                },
+                { site ->
                 ufCounts[site.uf] = (ufCounts[site.uf] ?: 0) + 1
 
                 vendors.clear()
@@ -195,9 +258,11 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                 if (onProgress != null && (inserted and 0x3FF) == 0) {
                     onProgress(inserted, header?.siteCount ?: 0)
                 }
-            }
+                },
+            )
 
-            val generatedAtMs = if (header.generatedAtSec > 0L) header.generatedAtSec * 1000L else System.currentTimeMillis()
+            val resolvedHeader = header!!
+            val generatedAtMs = if (resolvedHeader.generatedAtSec > 0L) resolvedHeader.generatedAtSec * 1000L else System.currentTimeMillis()
             db.delete("uf_meta", null, null)
             for ((uf, count) in ufCounts) {
                 val meta = ContentValues().apply {
@@ -391,6 +456,7 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             db.delete("site_facets", null, null)
             db.delete("sites", null, null)
             db.delete("uf_meta", null, null)
+            db.delete("equipments", null, null)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -858,6 +924,6 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 
     companion object {
         private const val DB_NAME = "anatel_sites.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

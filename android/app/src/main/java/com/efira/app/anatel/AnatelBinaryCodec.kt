@@ -25,7 +25,8 @@ object AnatelBinaryCodec {
         'A'.code.toByte(), 'N'.code.toByte(), 'A'.code.toByte(), 'T'.code.toByte(),
         'E'.code.toByte(), 'L'.code.toByte(), '1'.code.toByte(), 0,
     )
-    const val FORMAT_VERSION = 1
+    const val FORMAT_VERSION = 2
+    const val MIN_FORMAT_VERSION = 1
 
     private val TECH_BY_ORD = arrayOf(
         AnatelTech.NR,
@@ -44,37 +45,43 @@ object AnatelBinaryCodec {
     data class DecodedArchive(
         val header: Header,
         val sites: List<AnatelSite>,
+        val equipments: List<EquipmentInfo> = emptyList(),
     )
 
-    /** Reads an XZ-compressed `anatel-sites.bin.xz` stream and emits each [AnatelSite] to [onSite]. */
+    /** Reads an XZ-compressed `anatel-sites.bin.xz` stream and emits equipments + each [AnatelSite]. */
     fun decodeXzStream(
         input: InputStream,
         onHeader: (Header) -> Unit = {},
+        onEquipment: (List<EquipmentInfo>) -> Unit = {},
         onSite: (AnatelSite) -> Unit,
     ): Header {
         XZInputStream(BufferedInputStream(input, 64 * 1024)).use { xz ->
-            return decodeRawStream(BufferedInputStream(xz, 64 * 1024), onHeader, onSite)
+            return decodeRawStream(BufferedInputStream(xz, 64 * 1024), onHeader, onEquipment, onSite)
         }
     }
 
-    /** Convenience helper that decodes an XZ-compressed stream into a list (useful for unit tests). */
+    /** Convenience helper that decodes an XZ-compressed stream into lists (useful for unit tests). */
     fun decodeXz(input: InputStream): DecodedArchive {
         val list = ArrayList<AnatelSite>()
-        val header = decodeXzStream(input, onSite = { list.add(it) })
-        return DecodedArchive(header, list)
+        var eqs: List<EquipmentInfo> = emptyList()
+        val header = decodeXzStream(input, onEquipment = { eqs = it }, onSite = { list.add(it) })
+        return DecodedArchive(header, list, eqs)
     }
 
-    /** Decodes an uncompressed `ANATEL1` binary stream. */
+    /** Decodes an uncompressed `ANATEL1` binary stream (v1 or v2). */
     fun decodeRawStream(
         input: InputStream,
         onHeader: (Header) -> Unit = {},
+        onEquipment: (List<EquipmentInfo>) -> Unit = {},
         onSite: (AnatelSite) -> Unit,
     ): Header {
         val r = Reader(input)
         val magic = r.readBytes(8)
         if (!magic.contentEquals(MAGIC)) throw IOException("Invalid Anatel cache magic header")
         val version = r.readU16LE()
-        if (version != FORMAT_VERSION) throw IOException("Unsupported Anatel cache format version: $version")
+        if (version !in MIN_FORMAT_VERSION..FORMAT_VERSION) {
+            throw IOException("Unsupported Anatel cache format version: $version")
+        }
         val generatedAt = r.readI64LE()
         val siteCount = r.readI32LE()
         if (siteCount < 0 || siteCount > 2_000_000) throw IOException("Invalid site count: $siteCount")
@@ -90,6 +97,22 @@ object AnatelBinaryCodec {
         val ants = r.readStringTable()
         val dates = r.readStringTable()
         val nrModes = r.readStringTable()
+
+        if (version >= 2) {
+            val eqCount = r.readUVarint().toInt()
+            val eqs = ArrayList<EquipmentInfo>(eqCount)
+            for (i in 0 until eqCount) {
+                val id = r.readString()
+                val vendor = r.readString()
+                val mimo = r.readString().ifEmpty { null }
+                val massive = r.readU8() != 0
+                val nameCount = r.readUVarint().toInt()
+                val names = ArrayList<String>(nameCount)
+                for (n in 0 until nameCount) names.add(r.readString())
+                eqs.add(EquipmentInfo(anatelId = id, names = names, vendor = vendor, mimo = mimo, massiveMimo = massive))
+            }
+            onEquipment(eqs)
+        }
 
         var prevStationId = 0L
         for (i in 0 until siteCount) {
@@ -213,15 +236,26 @@ object AnatelBinaryCodec {
         return header
     }
 
-    /** Encodes [sites] into XZ-compressed `ANATEL1` binary format (used for tests & local tooling). */
-    fun encodeXz(sites: List<AnatelSite>, generatedAtSec: Long, out: OutputStream, preset: Int = 3) {
+    /** Encodes [sites] + [equipments] into XZ-compressed `ANATEL1` v2 binary format (used for tests). */
+    fun encodeXz(
+        sites: List<AnatelSite>,
+        generatedAtSec: Long,
+        out: OutputStream,
+        preset: Int = 3,
+        equipments: List<EquipmentInfo> = emptyList(),
+    ) {
         XZOutputStream(BufferedOutputStream(out, 64 * 1024), LZMA2Options(preset)).use { xz ->
-            encodeRaw(sites, generatedAtSec, xz)
+            encodeRaw(sites, generatedAtSec, xz, equipments)
         }
     }
 
-    /** Encodes [sites] into uncompressed `ANATEL1` binary format. */
-    fun encodeRaw(sites: List<AnatelSite>, generatedAtSec: Long, out: OutputStream) {
+    /** Encodes [sites] + [equipments] into uncompressed `ANATEL1` v2 binary format. */
+    fun encodeRaw(
+        sites: List<AnatelSite>,
+        generatedAtSec: Long,
+        out: OutputStream,
+        equipments: List<EquipmentInfo> = emptyList(),
+    ) {
         val ordered = sites.associateBy { it.stationId }.values.sortedBy { it.stationId }
         val ufs = TableBuilder()
         val entities = TableBuilder()
@@ -267,6 +301,16 @@ object AnatelBinaryCodec {
         w.writeStringTable(ants.items)
         w.writeStringTable(dates.items)
         w.writeStringTable(nrModes.items)
+
+        w.writeUVarint(equipments.size.toLong())
+        for (eq in equipments) {
+            w.writeString(eq.anatelId)
+            w.writeString(eq.vendor)
+            w.writeString(eq.mimo.orEmpty())
+            w.writeU8(if (eq.massiveMimo) 1 else 0)
+            w.writeUVarint(eq.names.size.toLong())
+            for (name in eq.names) w.writeString(name)
+        }
 
         var prevId = 0L
         for (s in ordered) {

@@ -55,7 +55,7 @@ CONTIGUOUS_EPSILON_MHZ = 0.05
 SECTOR_AZIMUTH_MERGE_DEG = 3
 
 MAGIC = b"ANATEL1\x00"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 
 def strip_accents(text: str) -> str:
@@ -879,8 +879,52 @@ class StringTable:
         return idx
 
 
-def encode_binary(sites: List[dict], generated_at: int) -> bytes:
-    """Encodes sites into ANATEL1 binary format (uncompressed bytes)."""
+def load_equipments(path: Path) -> List[dict]:
+    """Loads equipments.json (Django dumpdata or flat JSON array) for bundling in the binary cache."""
+    if not path.is_file():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    out: Dict[str, dict] = {}
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        fields = item.get("fields") if isinstance(item.get("fields"), dict) else item
+        raw_id = str(fields.get("anatel_id", "")).strip()
+        if not raw_id:
+            continue
+        anatel_id = raw_id.zfill(12)
+        vendor = str(fields.get("vendor", "")).replace("&amp;", "&").strip()
+        raw_names = fields.get("names")
+        names_list: List[str] = []
+        if isinstance(raw_names, str):
+            try:
+                parsed = json.loads(raw_names)
+                if isinstance(parsed, list):
+                    raw_names = parsed
+            except Exception:
+                raw_names = []
+        if isinstance(raw_names, list):
+            for n in raw_names:
+                s = str(n).strip()
+                if s and s not in names_list:
+                    names_list.append(s)
+        mimo_raw = fields.get("mimo")
+        mimo = str(mimo_raw).strip() if mimo_raw is not None else ""
+        if mimo.lower() == "null":
+            mimo = ""
+        massive = bool(fields.get("massive_mimo", False))
+        out[anatel_id] = {
+            "id": anatel_id,
+            "vendor": vendor,
+            "mimo": mimo,
+            "massive": massive,
+            "names": names_list,
+        }
+    return [out[k] for k in sorted(out.keys())]
+
+
+def encode_binary(sites: List[dict], generated_at: int, equipments: Optional[List[dict]] = None) -> bytes:
+    """Encodes sites + bundled equipment catalog into ANATEL1 v2 binary format (uncompressed bytes)."""
     # Deduplicate by station_id (last wins) and sort ascending for delta encoding + better LZMA2 ratio.
     by_id: Dict[int, dict] = {s["id"]: s for s in sites}
     ordered = [by_id[k] for k in sorted(by_id.keys())]
@@ -934,6 +978,22 @@ def encode_binary(sites: List[dict], generated_at: int) -> bytes:
     write_string_table(buf, ants.items)
     write_string_table(buf, dates.items)
     write_string_table(buf, nr_modes.items)
+
+    # Embedded equipment catalog (FORMAT_VERSION >= 2)
+    eq_list = equipments or []
+    buf.extend(encode_uvarint(len(eq_list)))
+    for eq in eq_list:
+        for s_val in (eq["id"], eq["vendor"], eq["mimo"]):
+            b = s_val.encode("utf-8")
+            buf.extend(encode_uvarint(len(b)))
+            buf.extend(b)
+        buf.append(1 if eq["massive"] else 0)
+        names = eq["names"]
+        buf.extend(encode_uvarint(len(names)))
+        for name in names:
+            nb = name.encode("utf-8")
+            buf.extend(encode_uvarint(len(nb)))
+            buf.extend(nb)
 
     prev_id = 0
     for s in ordered:
@@ -1056,6 +1116,12 @@ def main() -> int:
         help="Previous anatel-manifest.json URL for per-UF drop validation (empty to disable)",
     )
     parser.add_argument("--preset", type=int, default=6, help="XZ compression preset (0..9)")
+    parser.add_argument(
+        "--equipments",
+        type=Path,
+        default=Path(__file__).resolve().parent / "data" / "equipments.json",
+        help="Path to equipments.json to bundle inside the binary cache",
+    )
     args = parser.parse_args()
 
     t0 = time.time()
@@ -1126,8 +1192,11 @@ def main() -> int:
         print(f"ERROR: site count {len(unique_ids)} < minimum {args.min_sites}", file=sys.stderr)
         return 1
 
+    equipments = load_equipments(args.equipments)
+    print(f"[equipments] Bundling {len(equipments)} equipment records from {args.equipments}", flush=True)
+
     generated_at = int(time.time())
-    raw_bin = encode_binary(all_sites, generated_at)
+    raw_bin = encode_binary(all_sites, generated_at, equipments=equipments)
     compressed = lzma.compress(raw_bin, format=lzma.FORMAT_XZ, preset=args.preset)
     sha256 = hashlib.sha256(compressed).hexdigest()
 
@@ -1140,6 +1209,7 @@ def main() -> int:
         "formatVersion": FORMAT_VERSION,
         "generatedAt": generated_at,
         "siteCount": len(unique_ids),
+        "equipmentCount": len(equipments),
         "ufCount": len(uf_counts),
         "ufCounts": dict(sorted(uf_counts.items())),
         "file": bin_name,

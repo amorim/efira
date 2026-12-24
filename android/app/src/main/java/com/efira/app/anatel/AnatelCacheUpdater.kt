@@ -50,7 +50,7 @@ class AnatelCacheUpdater(private val context: Context) {
             if (!resp.isSuccessful) throw IOException("Failed to fetch Anatel manifest (HTTP ${resp.code})")
             val o = JSONObject(resp.body.string())
             val formatVersion = o.optInt("formatVersion", 0)
-            if (formatVersion != AnatelBinaryCodec.FORMAT_VERSION) {
+            if (formatVersion !in AnatelBinaryCodec.MIN_FORMAT_VERSION..AnatelBinaryCodec.FORMAT_VERSION) {
                 throw IOException("Unsupported cache format version $formatVersion")
             }
             val file = o.optString("file", "anatel-sites.bin.xz").trim()

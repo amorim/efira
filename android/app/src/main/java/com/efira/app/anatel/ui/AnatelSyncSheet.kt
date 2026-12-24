@@ -1,8 +1,5 @@
 package com.efira.app.anatel.ui
 
-import android.widget.Toast
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -20,30 +17,24 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.efira.app.R
 import com.efira.app.anatel.AnatelAutoUpdateInterval
 import com.efira.app.anatel.AnatelStore
 import com.efira.app.modem.LatLon
-import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
-import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Modal sheet for downloading the preloaded all-Brazil Anatel compressed binary database,
- * configuring automatic update frequency (Daily / Weekly / Never), and importing updated
- * `equipments.json` files.
+ * Modal sheet for downloading the preloaded all-Brazil Anatel compressed binary database
+ * and configuring automatic update frequency (Daily / Weekly / Never).
  */
 @Composable
 fun AnatelSyncSheet(
@@ -53,11 +44,8 @@ fun AnatelSyncSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = appColors
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val options by store.filterOptions.collectAsStateWithLifecycle()
     val sync by store.syncProgress.collectAsStateWithLifecycle()
-    val equipmentCount by store.equipmentCount.collectAsStateWithLifecycle()
     val autoUpdate by store.prefs.autoUpdateInterval.collectAsStateWithLifecycle()
 
     val lastUpdatedLabel = remember(options.totalSites, store.prefs.lastCacheUpdatedMs, store.prefs.lastCacheGeneratedAtSec) {
@@ -66,22 +54,8 @@ fun AnatelSyncSheet(
             store.prefs.lastCacheUpdatedMs > 0L -> store.prefs.lastCacheUpdatedMs
             else -> options.syncedUfs.maxOfOrNull { it.syncedAtMs } ?: 0L
         }
-        if (ts <= 0L) "Not downloaded yet"
+        if (ts <= 0L) ""
         else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(ts))
-    }
-
-    val importEquipment = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { store.importEquipmentJson(it) }
-                    ?: error("Could not read file")
-            }.onSuccess { count ->
-                Toast.makeText(context, "Imported $count equipment records", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(context, "Import failed: ${err.message}", Toast.LENGTH_LONG).show()
-            }
-        }
     }
 
     GlassModalSheet(visible = visible, onDismiss = onDismiss) {
@@ -94,16 +68,14 @@ fun AnatelSyncSheet(
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Anatel Licenciamento Database", style = AppType.lg, color = colors.foreground)
-                    Text(
-                        if (options.totalSites > 0) {
-                            "${options.syncedUfs.size} states · ${options.totalSites} sites · Updated $lastUpdatedLabel"
-                        } else {
-                            "Preprocessed all-Brazil cache (~118k sites, updated daily)"
-                        },
-                        style = AppType.xs,
-                        color = colors.mutedForeground,
-                    )
+                    Text("Anatel Database", style = AppType.lg, color = colors.foreground)
+                    if (options.totalSites > 0) {
+                        Text(
+                            "${options.syncedUfs.size} states · ${options.totalSites} sites · Updated $lastUpdatedLabel",
+                            style = AppType.xs,
+                            color = colors.mutedForeground,
+                        )
+                    }
                 }
                 if (options.totalSites > 0 && !sync.running) {
                     Text(
@@ -189,8 +161,7 @@ fun AnatelSyncSheet(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        if (options.totalSites > 0) "Update preloaded database (all 27 UFs)"
-                        else "Download preloaded database (all 27 UFs)",
+                        "Download database",
                         style = AppType.smSemibold,
                         color = colors.onPrimary,
                     )
@@ -240,33 +211,6 @@ fun AnatelSyncSheet(
                             )
                         }
                     }
-                }
-            }
-
-            // Equipment catalog (equipments.json) import section
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(colors.muted.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text("Equipment catalog (RRU / Antennas)", style = AppType.smSemibold, color = colors.foreground)
-                Text(
-                    "$equipmentCount homologation codes loaded · enables Vendor & Massive MIMO filters",
-                    style = AppType.xs,
-                    color = colors.mutedForeground,
-                )
-                Row(
-                    Modifier
-                        .background(colors.muted, RoundedCornerShape(8.dp))
-                        .pressable({ importEquipment.launch(arrayOf("application/json", "*/*")) }, shape = RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    AppIcon(R.drawable.ic_upload, tint = colors.primary, size = 15.dp)
-                    Text("Import updated equipments.json", style = AppType.xsSemibold, color = colors.primary)
                 }
             }
         }

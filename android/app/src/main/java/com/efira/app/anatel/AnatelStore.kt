@@ -14,7 +14,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -26,7 +25,7 @@ class AnatelStore(
 ) {
     val prefs = AnatelPrefs(context)
     val db = AnatelDb(context)
-    val catalog = EquipmentCatalog(context)
+    val catalog = EquipmentCatalog()
 
     private val _filterOptions = MutableStateFlow(AnatelFilterOptions())
     val filterOptions: StateFlow<AnatelFilterOptions> = _filterOptions.asStateFlow()
@@ -36,9 +35,6 @@ class AnatelStore(
 
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
-
-    private val _equipmentCount = MutableStateFlow(0)
-    val equipmentCount: StateFlow<Int> = _equipmentCount.asStateFlow()
 
     @Volatile
     var pinCache: AnatelPinCache = AnatelPinCache.EMPTY
@@ -50,16 +46,7 @@ class AnatelStore(
 
     init {
         scope.launch(Dispatchers.IO) {
-            catalog.load()
-            _equipmentCount.value = catalog.size
-            // If bundled equipments.json was updated since last run, re-index existing sites automatically
-            if (catalog.size > 0 && prefs.indexedEquipmentCount != catalog.size) {
-                val optsBefore = db.queryFilterOptions()
-                if (optsBefore.totalSites > 0) {
-                    db.reindexEquipment(catalog)
-                }
-                prefs.indexedEquipmentCount = catalog.size
-            }
+            catalog.replaceAll(db.queryAllEquipments())
             _filterOptions.value = db.queryFilterOptions()
             pinCache = AnatelPinCache.loadFrom(db)
             _revision.value = _revision.value + 1L
@@ -143,12 +130,13 @@ class AnatelStore(
                         var totalExpected = manifest.siteCount
                         val result = db.replaceAllSitesStreaming(
                             catalog = catalog,
-                            streamSites = { onSite ->
+                            streamArchive = { onEquipment, onSite ->
                                 binFile.inputStream().use { input ->
                                     var seen = 0
                                     AnatelBinaryCodec.decodeXzStream(
                                         input = input,
                                         onHeader = { h -> totalExpected = h.siteCount },
+                                        onEquipment = onEquipment,
                                         onSite = { site ->
                                             seen++
                                             if ((seen and 0xFF) == 0 && downloadCancelled.get()) {
@@ -172,7 +160,6 @@ class AnatelStore(
                         )
                         prefs.lastCacheGeneratedAtSec = result.first.generatedAtSec
                         prefs.lastCacheUpdatedMs = System.currentTimeMillis()
-                        prefs.indexedEquipmentCount = catalog.size
                         _filterOptions.value = db.queryFilterOptions()
                         pinCache = AnatelPinCache.loadFrom(db)
                         _revision.value = _revision.value + 1L
@@ -217,6 +204,7 @@ class AnatelStore(
         scope.launch(Dispatchers.IO) {
             synchronized(dbWriteLock) {
                 db.clearAll()
+                catalog.clear()
                 prefs.lastCacheGeneratedAtSec = 0L
                 prefs.lastCacheUpdatedMs = 0L
                 _filterOptions.value = db.queryFilterOptions()
@@ -224,19 +212,6 @@ class AnatelStore(
                 _revision.value = _revision.value + 1L
             }
         }
-    }
-
-    suspend fun importEquipmentJson(input: InputStream): Int = withContext(Dispatchers.IO) {
-        val count = catalog.importJson(input)
-        _equipmentCount.value = count
-        synchronized(dbWriteLock) {
-            db.reindexEquipment(catalog)
-            prefs.indexedEquipmentCount = count
-            _filterOptions.value = db.queryFilterOptions()
-            pinCache = AnatelPinCache.loadFrom(db)
-            _revision.value = _revision.value + 1L
-        }
-        count
     }
 
     suspend fun queryCandidates(

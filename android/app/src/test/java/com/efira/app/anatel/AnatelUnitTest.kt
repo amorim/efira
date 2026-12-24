@@ -255,13 +255,22 @@ class AnatelUnitTest {
         )
         val site2 = site1.copy(stationId = 325129169L, uf = "AL", city = "Maceió", entity = "TIM", lat = -9.603056, lon = -35.723083)
 
+        val eq = EquipmentInfo(
+            anatelId = "116672103257",
+            names = listOf("AAU5613", "AAU5614"),
+            vendor = "Huawei",
+            mimo = "64T64R",
+            massiveMimo = true,
+        )
         val baos = java.io.ByteArrayOutputStream()
-        AnatelBinaryCodec.encodeXz(listOf(site2, site1), generatedAtSec = 1766500000L, out = baos)
+        AnatelBinaryCodec.encodeXz(listOf(site2, site1), generatedAtSec = 1766500000L, out = baos, equipments = listOf(eq))
         val decoded = AnatelBinaryCodec.decodeXz(baos.toByteArray().inputStream())
 
-        assertEquals(1, decoded.header.version)
+        assertEquals(2, decoded.header.version)
         assertEquals(1766500000L, decoded.header.generatedAtSec)
         assertEquals(2, decoded.header.siteCount)
+        assertEquals(1, decoded.equipments.size)
+        assertEquals(eq, decoded.equipments[0])
         assertEquals(listOf(8486L, 325129169L), decoded.sites.map { it.stationId })
 
         val out1 = decoded.sites[0]
