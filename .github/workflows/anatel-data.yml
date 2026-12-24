@@ -65,29 +65,32 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Notify on cache build failure
-        if: failure() && env.MAIL_SERVER != ''
+      - name: Notify on Telegram if cache build failed
+        if: failure() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
         env:
-          MAIL_SERVER: ${{ secrets.MAIL_SERVER }}
-          MAIL_PORT: ${{ secrets.MAIL_PORT }}
-          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
-          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
-          MAIL_TO: ${{ secrets.MAIL_TO }}
-          MAIL_FROM: ${{ secrets.MAIL_FROM }}
-        uses: dawidd6/action-send-mail@v3
-        with:
-          server_address: ${{ secrets.MAIL_SERVER }}
-          server_port: ${{ secrets.MAIL_PORT }}
-          username: ${{ secrets.MAIL_USERNAME }}
-          password: ${{ secrets.MAIL_PASSWORD }}
-          subject: "[Efira Anatel] Daily Anatel cache build FAILED"
-          to: ${{ secrets.MAIL_TO }}
-          from: ${{ secrets.MAIL_FROM }}
-          body: |
-            The daily Anatel preloaded cache build failed (one or more UFs failed after retries, or a suspicious site drop >= 200 was detected).
-            No file was published, so the previous valid cache remains intact.
-
-            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-
-            --- Build Log ---
-            ${{ steps.fail_log.outputs.log }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LOG_EXCERPT: ${{ steps.fail_log.outputs.log }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          log = os.environ.get("LOG_EXCERPT", "").strip()[-2800:]
+          text = (
+              "❌ Efira Anatel: Daily cache build FAILED\n"
+              "No file was published; previous valid cache remains intact.\n\n"
+              f"Run: {run_url}\n\n"
+              f"{log}"
+          )
+          payload = json.dumps({
+              "chat_id": os.environ["TELEGRAM_CHAT_ID"],
+              "text": text[:4096],
+              "disable_web_page_preview": True,
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          urllib.request.urlopen(req, timeout=20).read()
+          PY
