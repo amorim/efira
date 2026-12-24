@@ -52,6 +52,7 @@ class AnatelMapLayer {
     private var taRingJson: String = EMPTY
     private var estLinkJson: String = EMPTY
     private var estSectorJson: String = EMPTY
+    private var estUnknownJson: String = EMPTY
     private var selectedJson: String = EMPTY
     private var darkMode: Boolean = false
     private val registeredPinImages = HashSet<String>()
@@ -100,6 +101,7 @@ class AnatelMapLayer {
                 registeredPinImages.add(pinId)
             }
         }
+        style.addImage(IMG_UNKNOWN_TOWER, renderUnknownTowerPinBitmap(strokeInt, PIN_BMP_PX))
 
         // 1. Focused per-technology sector petals (only for connected + highlighted site)
         style.addSource(GeoJsonSource(SRC_SECTORS, sectorsJson, GeoJsonOptions().withSynchronousUpdate(true)))
@@ -174,6 +176,19 @@ class AnatelMapLayer {
                 PropertyFactory.lineWidth(2.2f),
                 PropertyFactory.lineDasharray(arrayOf(3f, 2f)),
                 PropertyFactory.lineOpacity(0.95f),
+            ),
+            aboveLayer,
+        )
+
+        // 3b. High-confidence trilaterated unknown tower ("?" marker when not in Anatel DB)
+        style.addSource(GeoJsonSource(SRC_EST_UNKNOWN, estUnknownJson))
+        style.addLayerBelow(
+            SymbolLayer(LYR_EST_UNKNOWN, SRC_EST_UNKNOWN).withProperties(
+                PropertyFactory.iconImage(IMG_UNKNOWN_TOWER),
+                PropertyFactory.iconSize(0.68f),
+                PropertyFactory.iconOpacity(1.0f),
+                PropertyFactory.iconAllowOverlap(true),
+                PropertyFactory.iconIgnorePlacement(true),
             ),
             aboveLayer,
         )
@@ -545,6 +560,7 @@ class AnatelMapLayer {
             taRingJson = EMPTY
             estLinkJson = EMPTY
             estSectorJson = EMPTY
+            estUnknownJson = EMPTY
         } else {
             taRingJson = if (showTaRing && result.taDistanceM > 20.0) {
                 buildCircleGeoJson(result.phoneLat, result.phoneLon, result.taDistanceM)
@@ -556,6 +572,7 @@ class AnatelMapLayer {
                 showLowAccuracy -> result.plausibleCandidates
                 else -> emptyList()
             }
+            val unknown = if (toDisplay.isEmpty()) result.unknownTowerGuess else null
             if (toDisplay.isNotEmpty()) {
                 val linkSb = StringBuilder(256 * toDisplay.size)
                 linkSb.append("""{"type":"FeatureCollection","features":[""")
@@ -569,15 +586,22 @@ class AnatelMapLayer {
                 linkSb.append("]}")
                 estLinkJson = linkSb.toString()
                 estSectorJson = EMPTY
+                estUnknownJson = EMPTY
+            } else if (unknown != null) {
+                estLinkJson = """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"LineString","coordinates":[[${result.phoneLon},${result.phoneLat}],[${unknown.lon},${unknown.lat}]]},"properties":{}}]}"""
+                estSectorJson = EMPTY
+                estUnknownJson = """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[${unknown.lon},${unknown.lat}]},"properties":{}}]}"""
             } else {
                 estLinkJson = EMPTY
                 estSectorJson = EMPTY
+                estUnknownJson = EMPTY
             }
         }
         style ?: return
         (style.getSource(SRC_TA_RING) as? GeoJsonSource)?.setGeoJson(taRingJson)
         (style.getSource(SRC_EST_LINK) as? GeoJsonSource)?.setGeoJson(estLinkJson)
         (style.getSource(SRC_EST_SECTOR) as? GeoJsonSource)?.setGeoJson(estSectorJson)
+        (style.getSource(SRC_EST_UNKNOWN) as? GeoJsonSource)?.setGeoJson(estUnknownJson)
     }
 
     fun clear(style: Style?) {
@@ -590,6 +614,7 @@ class AnatelMapLayer {
         taRingJson = EMPTY
         estLinkJson = EMPTY
         estSectorJson = EMPTY
+        estUnknownJson = EMPTY
         selectedJson = EMPTY
         style ?: return
         (style.getSource(SRC_SITES) as? GeoJsonSource)?.setGeoJson(EMPTY)
@@ -597,6 +622,7 @@ class AnatelMapLayer {
         (style.getSource(SRC_TA_RING) as? GeoJsonSource)?.setGeoJson(EMPTY)
         (style.getSource(SRC_EST_LINK) as? GeoJsonSource)?.setGeoJson(EMPTY)
         (style.getSource(SRC_EST_SECTOR) as? GeoJsonSource)?.setGeoJson(EMPTY)
+        (style.getSource(SRC_EST_UNKNOWN) as? GeoJsonSource)?.setGeoJson(EMPTY)
         (style.getSource(SRC_SELECTED) as? GeoJsonSource)?.setGeoJson(EMPTY)
     }
 
@@ -675,6 +701,38 @@ class AnatelMapLayer {
         val pad = (sizePx * 0.19f).toInt()
         drawable.setBounds(pad, pad, sizePx - pad, sizePx - pad)
         drawable.draw(canvas)
+        return bmp
+    }
+
+    /** Draws an amber circular pin with a bold white "?" for high-confidence unmapped tower guesses. */
+    private fun renderUnknownTowerPinBitmap(strokeColor: Int, sizePx: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val cx = sizePx / 2f
+        val cy = sizePx / 2f
+        val strokeW = sizePx * 0.08f
+        val r = (sizePx / 2f) - strokeW / 2f - 1f
+
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.parseColor("#F59E0B")
+        }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = strokeW
+            color = strokeColor
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textAlign = Paint.Align.CENTER
+            textSize = sizePx * 0.62f
+            isFakeBoldText = true
+        }
+        canvas.drawCircle(cx, cy, r, fillPaint)
+        canvas.drawCircle(cx, cy, r, strokePaint)
+        val fm = textPaint.fontMetrics
+        val textY = cy - (fm.ascent + fm.descent) / 2f
+        canvas.drawText("?", cx, textY, textPaint)
         return bmp
     }
 
@@ -832,6 +890,7 @@ class AnatelMapLayer {
         private const val SRC_TA_RING = "anatel-ta-ring"
         private const val SRC_EST_LINK = "anatel-est-link"
         private const val SRC_EST_SECTOR = "anatel-est-sector"
+        private const val SRC_EST_UNKNOWN = "anatel-est-unknown"
         private const val SRC_SELECTED = "anatel-selected"
 
         private const val LYR_SECTORS_FILL = "anatel-sectors-fill"
@@ -842,6 +901,8 @@ class AnatelMapLayer {
         private const val LYR_EST_SECTOR_LINE = "anatel-est-sector-line"
         private const val LYR_EST_LINK_CASING = "anatel-est-link-casing"
         private const val LYR_EST_LINK = "anatel-est-link"
+        private const val LYR_EST_UNKNOWN = "anatel-est-unknown"
+        private const val IMG_UNKNOWN_TOWER = "anatel-unknown-pin"
         private const val LYR_POINTS = "anatel-points"
         private const val LYR_POINT_PINS = "anatel-point-pins"
         private const val LYR_CLUSTERS = "anatel-clusters"

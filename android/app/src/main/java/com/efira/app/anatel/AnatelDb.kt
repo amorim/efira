@@ -66,13 +66,148 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             )
             """.trimIndent(),
         )
+
+        createTaMeasurementsTable(db)
+    }
+
+    private fun createTaMeasurementsTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS ta_measurements (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mcc TEXT NOT NULL,
+                mnc TEXT NOT NULL,
+                rat TEXT NOT NULL,
+                cell_id INTEGER NOT NULL,
+                node_id INTEGER NOT NULL,
+                lat REAL NOT NULL,
+                lon REAL NOT NULL,
+                ta_dist_m REAL NOT NULL,
+                ta_step_m REAL NOT NULL,
+                rsrp REAL,
+                gps_acc_m REAL,
+                recorded_at INTEGER NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_ta_node ON ta_measurements(mcc, mnc, rat, node_id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_ta_cell ON ta_measurements(mcc, mnc, rat, cell_id)")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS site_facets")
-        db.execSQL("DROP TABLE IF EXISTS sites")
-        db.execSQL("DROP TABLE IF EXISTS uf_meta")
-        onCreate(db)
+        if (oldVersion < 2) {
+            createTaMeasurementsTable(db)
+        }
+    }
+
+    /**
+     * Atomically replaces all active sites from the preloaded all-Brazil binary cache.
+     * Previously synced stations absent from the new cache are marked inactive (`active = 0`).
+     * Never touches `ta_measurements` so collected TA circles persist across daily DB updates.
+     */
+    fun replaceAllSitesFromCache(
+        sites: List<AnatelSite>,
+        generatedAtMs: Long,
+        catalog: EquipmentCatalog,
+        onProgress: ((Int, Int) -> Unit)? = null,
+    ) {
+        val db = writableDatabase
+        val ufCounts = HashMap<String, Int>(32)
+        db.beginTransaction()
+        try {
+            db.execSQL("UPDATE sites SET active = 0")
+            db.execSQL("UPDATE site_facets SET active = 0")
+
+            val siteStmt = db.compileStatement(
+                """
+                INSERT OR REPLACE INTO sites
+                (station_id, uf, city, city_norm, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                """.trimIndent(),
+            )
+            val delFacetStmt = db.compileStatement("DELETE FROM site_facets WHERE station_id = ?")
+            val facetStmt = db.compileStatement(
+                """
+                INSERT INTO site_facets
+                (station_id, uf, entity, tech, band, nr_mode, vendor, massive_mimo, active)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """.trimIndent(),
+            )
+
+            val total = sites.size
+            for (idx in 0 until total) {
+                val site = sites[idx]
+                ufCounts[site.uf] = (ufCounts[site.uf] ?: 0) + 1
+
+                val vendors = LinkedHashSet<String>()
+                var hasMassive = false
+                for (tech in site.techs) {
+                    for (band in tech.bands) {
+                        val eq = catalog.lookup(band.rruCode)
+                        if (eq != null) {
+                            if (eq.massiveMimo) hasMassive = true
+                            catalog.normalizedVendor(band.rruCode)?.let(vendors::add)
+                        }
+                    }
+                }
+                val cityNorm = AnatelCsvParser.stripAccents(site.city).lowercase(Locale.ROOT)
+                val payload = AnatelSitePayload(site.techs).toJsonString()
+
+                siteStmt.clearBindings()
+                siteStmt.bindLong(1, site.stationId)
+                siteStmt.bindString(2, site.uf)
+                siteStmt.bindString(3, site.city)
+                siteStmt.bindString(4, cityNorm)
+                siteStmt.bindString(5, site.address)
+                siteStmt.bindString(6, site.entity)
+                siteStmt.bindDouble(7, site.lat)
+                siteStmt.bindDouble(8, site.lon)
+                siteStmt.bindLong(9, site.techMask.toLong())
+                siteStmt.bindLong(10, if (hasMassive) 1L else 0L)
+                siteStmt.bindString(11, vendors.joinToString(","))
+                siteStmt.bindString(12, payload)
+                siteStmt.executeInsert()
+
+                delFacetStmt.clearBindings()
+                delFacetStmt.bindLong(1, site.stationId)
+                delFacetStmt.executeUpdateDelete()
+
+                for (tech in site.techs) {
+                    for (band in tech.bands) {
+                        val eq = catalog.lookup(band.rruCode)
+                        val vendor = catalog.normalizedVendor(band.rruCode).orEmpty()
+                        val massive = if (eq?.massiveMimo == true) 1L else 0L
+                        facetStmt.clearBindings()
+                        facetStmt.bindLong(1, site.stationId)
+                        facetStmt.bindString(2, site.uf)
+                        facetStmt.bindString(3, site.entity)
+                        facetStmt.bindString(4, tech.tech)
+                        facetStmt.bindString(5, band.band)
+                        facetStmt.bindString(6, band.nrMode.orEmpty())
+                        facetStmt.bindString(7, vendor)
+                        facetStmt.bindLong(8, massive)
+                        facetStmt.executeInsert()
+                    }
+                }
+
+                if (onProgress != null && ((idx + 1) and 0x7FF) == 0) {
+                    onProgress(idx + 1, total)
+                }
+            }
+
+            db.delete("uf_meta", null, null)
+            for ((uf, count) in ufCounts) {
+                val meta = ContentValues().apply {
+                    put("uf", uf)
+                    put("synced_at", generatedAtMs)
+                    put("site_count", count)
+                }
+                db.insertWithOnConflict("uf_meta", null, meta, SQLiteDatabase.CONFLICT_REPLACE)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /**
@@ -611,10 +746,114 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         return out
     }
 
+    /** One persisted TA measurement stored in `ta_measurements`. */
+    data class TaMeasurementRow(
+        val id: Long,
+        val cellId: Long,
+        val nodeId: Long,
+        val lat: Double,
+        val lon: Double,
+        val taDistM: Double,
+        val taStepM: Double,
+        val rsrp: Double?,
+        val gpsAccM: Double?,
+        val recordedAt: Long,
+    )
+
+    /** Queries persisted TA measurements for a node (eNB/gNB) or specific cell. */
+    fun queryTaMeasurements(
+        mcc: String,
+        mnc: String,
+        rat: String,
+        nodeId: Long,
+        limit: Int = 40,
+    ): List<TaMeasurementRow> {
+        val out = ArrayList<TaMeasurementRow>()
+        readableDatabase.rawQuery(
+            """
+            SELECT id, cell_id, node_id, lat, lon, ta_dist_m, ta_step_m, rsrp, gps_acc_m, recorded_at
+            FROM ta_measurements
+            WHERE mcc = ? AND mnc = ? AND rat = ? AND node_id = ?
+            ORDER BY recorded_at DESC
+            LIMIT ?
+            """.trimIndent(),
+            arrayOf(mcc, mnc, rat, nodeId.toString(), limit.toString()),
+        ).use { c ->
+            while (c.moveToNext()) {
+                out.add(
+                    TaMeasurementRow(
+                        id = c.getLong(0),
+                        cellId = c.getLong(1),
+                        nodeId = c.getLong(2),
+                        lat = c.getDouble(3),
+                        lon = c.getDouble(4),
+                        taDistM = c.getDouble(5),
+                        taStepM = c.getDouble(6),
+                        rsrp = if (c.isNull(7)) null else c.getDouble(7),
+                        gpsAccM = if (c.isNull(8)) null else c.getDouble(8),
+                        recordedAt = c.getLong(9),
+                    ),
+                )
+            }
+        }
+        return out
+    }
+
+    /** Inserts a new spatially-distinct TA measurement and prunes oldest excess rows for the node. */
+    fun insertTaMeasurement(
+        mcc: String,
+        mnc: String,
+        rat: String,
+        cellId: Long,
+        nodeId: Long,
+        lat: Double,
+        lon: Double,
+        taDistM: Double,
+        taStepM: Double,
+        rsrp: Double?,
+        gpsAccM: Double?,
+        recordedAt: Long,
+        maxPerNode: Int = 36,
+    ) {
+        val db = writableDatabase
+        val cv = ContentValues().apply {
+            put("mcc", mcc)
+            put("mnc", mnc)
+            put("rat", rat)
+            put("cell_id", cellId)
+            put("node_id", nodeId)
+            put("lat", lat)
+            put("lon", lon)
+            put("ta_dist_m", taDistM)
+            put("ta_step_m", taStepM)
+            if (rsrp != null) put("rsrp", rsrp) else putNull("rsrp")
+            if (gpsAccM != null) put("gps_acc_m", gpsAccM) else putNull("gps_acc_m")
+            put("recorded_at", recordedAt)
+        }
+        db.insert("ta_measurements", null, cv)
+        // Keep bounded per node (delete oldest beyond maxPerNode)
+        db.execSQL(
+            """
+            DELETE FROM ta_measurements
+            WHERE id IN (
+                SELECT id FROM ta_measurements
+                WHERE mcc = ? AND mnc = ? AND rat = ? AND node_id = ?
+                ORDER BY recorded_at DESC
+                LIMIT -1 OFFSET ?
+            )
+            """.trimIndent(),
+            arrayOf(mcc, mnc, rat, nodeId.toString(), maxPerNode.toString()),
+        )
+    }
+
+    fun clearTaMeasurements() {
+        writableDatabase.delete("ta_measurements", null, null)
+    }
+
     private fun placeholders(count: Int): String = Array(count) { "?" }.joinToString(",")
 
     companion object {
         private const val DB_NAME = "anatel_sites.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

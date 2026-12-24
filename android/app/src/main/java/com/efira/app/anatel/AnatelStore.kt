@@ -1,14 +1,21 @@
 package com.efira.app.anatel
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Central long-lived facade for the Anatel cell site feature (held by EfiraApp.Services).
@@ -37,6 +44,10 @@ class AnatelStore(
     var pinCache: AnatelPinCache = AnatelPinCache.EMPTY
         private set
 
+    private val dbWriteLock = Any()
+    private val downloadCancelled = AtomicBoolean(false)
+    private var downloadJob: Job? = null
+
     init {
         scope.launch(Dispatchers.IO) {
             catalog.load()
@@ -52,91 +63,155 @@ class AnatelStore(
             _filterOptions.value = db.queryFilterOptions()
             pinCache = AnatelPinCache.loadFrom(db)
             _revision.value = _revision.value + 1L
+
+            // Check scheduled auto-update after a short startup delay
+            delay(10_000L)
+            maybeAutoUpdateCache()
         }
     }
 
-    fun startSync(ufs: List<String>) {
-        if (ufs.isEmpty()) return
-        AnatelSyncService.start(context, ufs)
+    /** Checks auto-update schedule (Daily / Weekly / Never) and downloads a newer cache if due. */
+    private fun maybeAutoUpdateCache() {
+        val interval = prefs.autoUpdateInterval.value
+        if (interval == AnatelAutoUpdateInterval.NEVER) return
+        if (!prefs.enabled.value && _filterOptions.value.totalSites == 0) return
+        val now = System.currentTimeMillis()
+        val lastCheck = prefs.lastCacheCheckMs
+        if (lastCheck > 0L && now - lastCheck < interval.intervalMs) return
+        if (!hasValidatedInternet()) return
+        downloadPreloadedCache(force = false)
     }
 
-    fun cancelSync() {
-        AnatelSyncService.cancel(context)
-    }
+    /**
+     * Downloads and imports the preloaded all-Brazil Anatel binary cache from GitHub Releases.
+     * When [force] is false (auto-update), skips downloading if the remote cache is not newer.
+     */
+    fun downloadPreloadedCache(force: Boolean = true) {
+        if (downloadJob?.isActive == true) return
+        downloadCancelled.set(false)
+        downloadJob = scope.launch(Dispatchers.IO) {
+            val updater = AnatelCacheUpdater(context)
+            try {
+                if (force) {
+                    _syncProgress.value = AnatelSyncProgress(
+                        running = true,
+                        phase = "Checking latest Anatel cache…",
+                    )
+                }
+                val manifest = updater.fetchManifest()
+                prefs.lastCacheCheckMs = System.currentTimeMillis()
 
-    internal fun updateSyncProgress(progress: AnatelSyncProgress) {
-        _syncProgress.value = progress
-    }
+                if (!force &&
+                    manifest.generatedAtSec > 0L &&
+                    manifest.generatedAtSec <= prefs.lastCacheGeneratedAtSec &&
+                    _filterOptions.value.totalSites > 0
+                ) {
+                    return@launch
+                }
 
-    private val dbWriteLock = Any()
+                _syncProgress.value = AnatelSyncProgress(
+                    running = true,
+                    phase = "Downloading Anatel cache…",
+                    totalBytes = manifest.size,
+                )
 
-    internal fun saveUfSites(uf: String, sites: List<AnatelSite>, refreshCache: Boolean = true) {
-        synchronized(dbWriteLock) {
-            db.replaceUfSites(uf, sites, catalog)
-            _filterOptions.value = db.queryFilterOptions()
-            if (refreshCache) {
-                pinCache = AnatelPinCache.loadFrom(db)
-                _revision.value = _revision.value + 1L
+                val (header, sites) = updater.downloadAndDecode(
+                    manifest = manifest,
+                    listener = object : AnatelCacheUpdater.Listener {
+                        override fun onPhase(phase: String, downloadedBytes: Long, totalBytes: Long, processedSites: Int) {
+                            _syncProgress.value = AnatelSyncProgress(
+                                running = true,
+                                phase = phase,
+                                downloadedBytes = downloadedBytes,
+                                totalBytes = totalBytes,
+                                processedSites = processedSites,
+                            )
+                        }
+
+                        override fun isCancelled(): Boolean = downloadCancelled.get()
+                    },
+                )
+
+                if (downloadCancelled.get()) throw CancellationException("Cancelled")
+
+                _syncProgress.value = AnatelSyncProgress(
+                    running = true,
+                    phase = "Saving ${sites.size} sites to database…",
+                    processedSites = sites.size,
+                )
+
+                val generatedAtMs = if (header.generatedAtSec > 0L) header.generatedAtSec * 1000L else System.currentTimeMillis()
+                synchronized(dbWriteLock) {
+                    db.replaceAllSitesFromCache(sites, generatedAtMs, catalog) { done, total ->
+                        _syncProgress.value = AnatelSyncProgress(
+                            running = true,
+                            phase = "Indexing $done / $total sites…",
+                            processedSites = done,
+                        )
+                    }
+                    prefs.lastCacheGeneratedAtSec = header.generatedAtSec
+                    prefs.lastCacheUpdatedMs = System.currentTimeMillis()
+                    prefs.indexedEquipmentCount = catalog.size
+                    _filterOptions.value = db.queryFilterOptions()
+                    pinCache = AnatelPinCache.loadFrom(db)
+                    _revision.value = _revision.value + 1L
+                }
+
+                _syncProgress.value = AnatelSyncProgress(
+                    running = false,
+                    processedSites = sites.size,
+                    phase = "Updated (${sites.size} sites)",
+                )
+            } catch (_: CancellationException) {
+                _syncProgress.value = AnatelSyncProgress(
+                    running = false,
+                    cancelled = true,
+                    phase = "Cancelled",
+                )
+            } catch (t: Throwable) {
+                Log.w("AnatelCache", "Preloaded cache update failed", t)
+                if (force) {
+                    _syncProgress.value = AnatelSyncProgress(
+                        running = false,
+                        error = t.message ?: t.javaClass.simpleName,
+                        phase = "Update failed",
+                    )
+                } else {
+                    _syncProgress.value = AnatelSyncProgress(running = false)
+                }
             }
         }
     }
 
-    internal fun refreshPinCache() {
-        synchronized(dbWriteLock) {
-            _filterOptions.value = db.queryFilterOptions()
-            pinCache = AnatelPinCache.loadFrom(db)
-            _revision.value = _revision.value + 1L
-        }
-    }
-
-    fun deleteUf(uf: String) {
-        scope.launch(Dispatchers.IO) {
-            db.deleteUf(uf)
-            _filterOptions.value = db.queryFilterOptions()
-            pinCache = AnatelPinCache.loadFrom(db)
-            _revision.value = _revision.value + 1L
-        }
+    fun cancelSync() {
+        downloadCancelled.set(true)
+        downloadJob?.cancel()
     }
 
     fun clearAll() {
         scope.launch(Dispatchers.IO) {
-            db.clearAll()
-            _filterOptions.value = db.queryFilterOptions()
-            pinCache = AnatelPinCache.EMPTY
-            _revision.value = _revision.value + 1L
+            synchronized(dbWriteLock) {
+                db.clearAll()
+                prefs.lastCacheGeneratedAtSec = 0L
+                prefs.lastCacheUpdatedMs = 0L
+                _filterOptions.value = db.queryFilterOptions()
+                pinCache = AnatelPinCache.EMPTY
+                _revision.value = _revision.value + 1L
+            }
         }
     }
 
     suspend fun importEquipmentJson(input: InputStream): Int = withContext(Dispatchers.IO) {
         val count = catalog.importJson(input)
         _equipmentCount.value = count
-        db.reindexEquipment(catalog)
-        _filterOptions.value = db.queryFilterOptions()
-        pinCache = AnatelPinCache.loadFrom(db)
-        _revision.value = _revision.value + 1L
+        synchronized(dbWriteLock) {
+            db.reindexEquipment(catalog)
+            prefs.indexedEquipmentCount = count
+            _filterOptions.value = db.queryFilterOptions()
+            pinCache = AnatelPinCache.loadFrom(db)
+            _revision.value = _revision.value + 1L
+        }
         count
-    }
-
-    suspend fun queryPins(
-        minLat: Double,
-        maxLat: Double,
-        minLon: Double,
-        maxLon: Double,
-        filter: AnatelFilter,
-        sectorTech: AnatelTech?,
-    ): List<AnatelSitePin> = withContext(Dispatchers.IO) {
-        db.queryPinsInBounds(minLat, maxLat, minLon, maxLon, filter, sectorTech)
-    }
-
-    suspend fun queryClusters(
-        minLat: Double,
-        maxLat: Double,
-        minLon: Double,
-        maxLon: Double,
-        filter: AnatelFilter,
-        cellDeg: Double,
-    ): List<AnatelClusterCell> = withContext(Dispatchers.IO) {
-        db.queryClustersInBounds(minLat, maxLat, minLon, maxLon, filter, cellDeg)
     }
 
     suspend fun queryCandidates(
@@ -150,6 +225,45 @@ class AnatelStore(
         db.queryCandidatesInBounds(minLat, maxLat, minLon, maxLon, entity, tech)
     }
 
+    suspend fun queryTaMeasurements(
+        mcc: String,
+        mnc: String,
+        rat: String,
+        nodeId: Long,
+    ): List<AnatelDb.TaMeasurementRow> = withContext(Dispatchers.IO) {
+        db.queryTaMeasurements(mcc, mnc, rat, nodeId)
+    }
+
+    suspend fun recordTaMeasurement(
+        mcc: String,
+        mnc: String,
+        rat: String,
+        cellId: Long,
+        nodeId: Long,
+        lat: Double,
+        lon: Double,
+        taDistM: Double,
+        taStepM: Double,
+        rsrp: Double?,
+        gpsAccM: Double?,
+        recordedAt: Long,
+    ) = withContext(Dispatchers.IO) {
+        db.insertTaMeasurement(
+            mcc = mcc,
+            mnc = mnc,
+            rat = rat,
+            cellId = cellId,
+            nodeId = nodeId,
+            lat = lat,
+            lon = lon,
+            taDistM = taDistM,
+            taStepM = taStepM,
+            rsrp = rsrp,
+            gpsAccM = gpsAccM,
+            recordedAt = recordedAt,
+        )
+    }
+
     suspend fun getSite(stationId: Long): AnatelSite? = withContext(Dispatchers.IO) {
         db.getSite(stationId)
     }
@@ -160,5 +274,12 @@ class AnatelStore(
 
     suspend fun search(query: String): List<AnatelSearchHit> = withContext(Dispatchers.IO) {
         db.search(query)
+    }
+
+    private fun hasValidatedInternet(): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 }

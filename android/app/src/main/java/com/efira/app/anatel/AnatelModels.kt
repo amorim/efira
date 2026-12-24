@@ -52,6 +52,13 @@ enum class EstimationMode(val label: String) {
     OFF("Off"),
 }
 
+/** How often to automatically check and download the preloaded Anatel cache from GitHub. */
+enum class AnatelAutoUpdateInterval(val label: String, val intervalMs: Long) {
+    DAILY("Daily", 24L * 3600_000L),
+    WEEKLY("Weekly", 7L * 24L * 3600_000L),
+    NEVER("Never", Long.MAX_VALUE),
+}
+
 /** A contiguous carrier block after merging adjacent spectrum chunks in the same (station, tech, band). */
 data class MergedCarrier(
     val centerTxMhz: Double,
@@ -370,6 +377,16 @@ data class TowerCandidate(
     val reasons: List<String>,
 )
 
+/** High-confidence trilaterated position when no matching Anatel tower exists in the database. */
+data class UnknownTowerGuess(
+    val lat: Double,
+    val lon: Double,
+    val radiusM: Double,
+    val sampleCount: Int,
+    val entity: String?,
+    val rat: AnatelTech,
+)
+
 /** Full estimation output for the active serving cell. */
 data class TowerEstimationResult(
     val simSlot: Int,
@@ -381,6 +398,7 @@ data class TowerEstimationResult(
     val servingEntity: String?,
     val candidates: List<TowerCandidate>,
     val sampleCount: Int,
+    val unknownTowerGuess: UnknownTowerGuess? = null,
 ) {
     val best: TowerCandidate? get() = candidates.firstOrNull()
 

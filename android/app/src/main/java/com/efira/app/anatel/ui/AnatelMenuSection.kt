@@ -144,11 +144,11 @@ fun AnatelMenuSection(
                     }
                 }
 
-                // Database / Sync manager
+                // Database / Preloaded Cache manager
                 val dbStatus = when {
-                    sync.running -> sync.currentUf?.let { "Syncing $it…" } ?: "Syncing…"
-                    options.syncedUfs.isEmpty() -> "Download"
-                    else -> "${options.syncedUfs.size} UF · ${formatCount(options.totalSites)}"
+                    sync.running -> "Updating…"
+                    options.totalSites == 0 -> "Download"
+                    else -> "${formatCount(options.totalSites)} sites"
                 }
                 MenuActionRow(
                     icon = R.drawable.ic_download,

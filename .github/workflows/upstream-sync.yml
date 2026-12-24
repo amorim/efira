@@ -1,0 +1,210 @@
+name: Upstream Sync & Auto Release
+
+on:
+  schedule:
+    # Check upstream twice daily (06:00 and 18:00 UTC)
+    - cron: '0 6,18 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream & check for new commits
+        id: upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/reyzzxx/efira.git
+          git fetch upstream main
+          AHEAD=$(git rev-list --count HEAD..upstream/main)
+          echo "ahead=$AHEAD" >> "$GITHUB_OUTPUT"
+          echo "Upstream commits ahead of main: $AHEAD"
+          if [ "$AHEAD" -gt 0 ]; then
+            {
+              echo "commits<<EOF"
+              git log --oneline HEAD..upstream/main | head -n 30
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Attempt clean merge from upstream/main
+        id: merge
+        if: steps.upstream.outputs.ahead != '0'
+        run: |
+          if git merge --no-edit upstream/main; then
+            echo "status=ok" >> "$GITHUB_OUTPUT"
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            {
+              echo "conflicts<<EOF"
+              echo "$CONFLICTS"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "Merge conflict detected in: $CONFLICTS"
+          fi
+
+      - name: Set up JDK 21
+        if: steps.merge.outputs.status == 'ok'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android SDK platform 37.0, build-tools & NDK
+        if: steps.merge.outputs.status == 'ok'
+        run: |
+          SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          yes | "$SDKMANAGER" --channel=3 --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          [ -d "$NDK_DIR" ] || NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        if: steps.merge.outputs.status == 'ok'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run full unit test suite
+        id: tests
+        if: steps.merge.outputs.status == 'ok'
+        continue-on-error: true
+        working-directory: android
+        run: ./gradlew testDebugUnitTest
+
+      - name: Decode release keystore
+        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "ERROR: ANDROID_KEYSTORE_BASE64 secret is not set." >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/efira-anatel-release.jks
+          cat > android/keystore.properties <<EOF
+          storeFile=efira-anatel-release.jks
+          storePassword=${KEYSTORE_PASSWORD}
+          keyAlias=${KEY_ALIAS}
+          keyPassword=${KEY_PASSWORD}
+          EOF
+
+      - name: Build signed release APK
+        id: build
+        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success'
+        continue-on-error: true
+        working-directory: android
+        run: ./gradlew assembleRelease
+
+      - name: Push merged main, tag & prepare release files
+        id: release_prep
+        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success' && steps.build.outcome == 'success'
+        run: |
+          BUILD_NUM=$(git rev-list --count HEAD)
+          VER_LABEL=$(python3 -c 'import re; t=open("android/app/build.gradle.kts").read(); print(re.search(r"val\s+versionLabel\s*=\s*\"([^\"]+)\"", t).group(1))')
+          TAG="v${VER_LABEL}-anatel.${BUILD_NUM}"
+          OUT="efira-${TAG}.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
+          sha256sum "$OUT" > "${OUT}.sha256"
+          python3 scripts/generate_version_json.py --apk "$OUT" --out version.json
+          git push origin main
+          git tag "$TAG"
+          git push origin "$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+          echo "sha=${OUT}.sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        id: gh_release
+        if: steps.release_prep.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_prep.outputs.tag }}
+          name: Efira Anatel ${{ steps.release_prep.outputs.tag }}
+          generate_release_notes: true
+          make_latest: "true"
+          files: |
+            ${{ steps.release_prep.outputs.apk }}
+            ${{ steps.release_prep.outputs.sha }}
+            version.json
+
+      - name: Prepare email notification summary
+        id: notify
+        if: always() && steps.upstream.outputs.ahead != '0'
+        run: |
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "${{ steps.gh_release.outcome }}" = "success" ]; then
+            SUBJECT="[Efira Anatel] Upstream merged & released: ${{ steps.release_prep.outputs.tag }}"
+            BODY="Upstream changes from reyzzxx/efira were merged cleanly, all tests passed, and a new release was published.
+
+          Release: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${{ steps.release_prep.outputs.tag }}
+          Workflow run: ${RUN_URL}
+
+          Merged commits:
+          ${{ steps.upstream.outputs.commits }}"
+          elif [ "${{ steps.merge.outputs.status }}" = "conflict" ]; then
+            SUBJECT="[Efira Anatel] Upstream auto-merge FAILED (conflicts)"
+            BODY="Automatic merge from reyzzxx/efira failed due to merge conflicts. No build or release was created.
+
+          Conflicting files:
+          ${{ steps.merge.outputs.conflicts }}
+
+          Upstream commits pending:
+          ${{ steps.upstream.outputs.commits }}
+
+          Workflow run: ${RUN_URL}"
+          elif [ "${{ steps.tests.outcome }}" = "failure" ]; then
+            SUBJECT="[Efira Anatel] Upstream merge FAILED unit tests"
+            BODY="Upstream changes from reyzzxx/efira merged cleanly, but the unit test suite failed. Changes were NOT pushed and no release was created.
+
+          Upstream commits:
+          ${{ steps.upstream.outputs.commits }}
+
+          Workflow run: ${RUN_URL}"
+          else
+            SUBJECT="[Efira Anatel] Upstream auto-release FAILED (build/publish error)"
+            BODY="Upstream changes merged and passed tests, but building or publishing the release failed.
+
+          Workflow run: ${RUN_URL}"
+          fi
+          echo "subject=$SUBJECT" >> "$GITHUB_OUTPUT"
+          {
+            echo "body<<EOF"
+            echo "$BODY"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Send result email
+        if: always() && steps.upstream.outputs.ahead != '0' && env.MAIL_SERVER != ''
+        env:
+          MAIL_SERVER: ${{ secrets.MAIL_SERVER }}
+          MAIL_PORT: ${{ secrets.MAIL_PORT }}
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: ${{ steps.notify.outputs.subject }}
+          to: ${{ secrets.MAIL_TO }}
+          from: ${{ secrets.MAIL_FROM }}
+          body: ${{ steps.notify.outputs.body }}

@@ -138,11 +138,6 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Reading the phone's modem (cells, signal levels, signalling) for the user's own network diagnostics while the app runs, as a drive-test tool does." />
         </service>
-        <!-- Downloads and processes Anatel Licenciamento cell site files in the background. -->
-        <service
-            android:name=".anatel.AnatelSyncService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
         <!-- Home screen widgets (widget/), drawn while the app reads the modem. -->
         <receiver
             android:name=".widget.CellWidget"

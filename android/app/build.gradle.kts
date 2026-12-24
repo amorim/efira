@@ -135,10 +135,14 @@ android {
         release {
             applicationIdSuffix = ".anatel"
             versionNameSuffix = "-anatel"
-            val channel = if (updateFolder != null) "release" else ""
-            buildConfigField("String", "UPDATE_CHANNEL", "\"$channel\"")
-            buildConfigField("String", "UPDATE_BASE", "\"${if (updateFolder != null) "https://efira.app/android/$updateFolder/" else ""}\"")
-            manifestPlaceholders["updateChannel"] = channel
+            val updateBase = if (updateFolder != null) {
+                "https://efira.app/android/$updateFolder/"
+            } else {
+                "https://github.com/amorim/efira/releases/latest/download/"
+            }
+            buildConfigField("String", "UPDATE_CHANNEL", "\"release\"")
+            buildConfigField("String", "UPDATE_BASE", "\"$updateBase\"")
+            manifestPlaceholders["updateChannel"] = "release"
             isMinifyEnabled = profileCapture == null
             isShrinkResources = profileCapture == null
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

@@ -1,0 +1,43 @@
+name: Daily Anatel Data Cache
+
+on:
+  schedule:
+    # 12:00 PM GMT-3 (America/Sao_Paulo) = 15:00 UTC every day
+    - cron: '0 15 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download & build compressed Anatel binary cache
+        run: |
+          python3 scripts/build_anatel_cache.py --out-dir dist --workers 4 --min-sites 50000 --preset 6
+          ls -lh dist/
+          cat dist/anatel-manifest.json
+
+      - name: Publish rolling anatel-data release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: anatel-data
+          name: Anatel Preloaded Database (Daily Cache)
+          body: |
+            Automatically generated daily at 12:00 (GMT-3) from Anatel Licenciamento for all 27 Brazilian states.
+            Used by Efira Anatel to load all ~118k cell sites in seconds.
+          prerelease: true
+          make_latest: "false"
+          files: |
+            dist/anatel-sites.bin.xz
+            dist/anatel-manifest.json

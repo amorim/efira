@@ -36,6 +36,16 @@ class AnatelPrefs(context: Context) {
     private val _filter = MutableStateFlow(loadFilter())
     val filter: StateFlow<AnatelFilter> = _filter.asStateFlow()
 
+    private val _autoUpdateInterval = MutableStateFlow(
+        runCatching {
+            AnatelAutoUpdateInterval.valueOf(
+                prefs.getString(KEY_AUTO_UPDATE, AnatelAutoUpdateInterval.WEEKLY.name)
+                    ?: AnatelAutoUpdateInterval.WEEKLY.name,
+            )
+        }.getOrDefault(AnatelAutoUpdateInterval.WEEKLY),
+    )
+    val autoUpdateInterval: StateFlow<AnatelAutoUpdateInterval> = _autoUpdateInterval.asStateFlow()
+
     fun setEnabled(value: Boolean) {
         _enabled.value = value
         prefs.edit().putBoolean(KEY_ENABLED, value).apply()
@@ -68,6 +78,23 @@ class AnatelPrefs(context: Context) {
 
     fun resetFilter() = setFilter(AnatelFilter())
 
+    fun setAutoUpdateInterval(value: AnatelAutoUpdateInterval) {
+        _autoUpdateInterval.value = value
+        prefs.edit().putString(KEY_AUTO_UPDATE, value.name).apply()
+    }
+
+    var lastCacheGeneratedAtSec: Long
+        get() = prefs.getLong(KEY_CACHE_GEN_AT, 0L)
+        set(value) = prefs.edit().putLong(KEY_CACHE_GEN_AT, value).apply()
+
+    var lastCacheUpdatedMs: Long
+        get() = prefs.getLong(KEY_CACHE_UPDATED_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_CACHE_UPDATED_MS, value).apply()
+
+    var lastCacheCheckMs: Long
+        get() = prefs.getLong(KEY_CACHE_CHECK_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_CACHE_CHECK_MS, value).apply()
+
     var indexedEquipmentCount: Int
         get() = prefs.getInt(KEY_INDEXED_EQ_COUNT, -1)
         set(value) = prefs.edit().putInt(KEY_INDEXED_EQ_COUNT, value).apply()
@@ -86,5 +113,9 @@ class AnatelPrefs(context: Context) {
         private const val KEY_LOW_ACCURACY = "show_low_accuracy"
         private const val KEY_FILTER = "filter_json"
         private const val KEY_INDEXED_EQ_COUNT = "indexed_eq_count"
+        private const val KEY_AUTO_UPDATE = "auto_update_interval"
+        private const val KEY_CACHE_GEN_AT = "cache_generated_at_sec"
+        private const val KEY_CACHE_UPDATED_MS = "cache_updated_ms"
+        private const val KEY_CACHE_CHECK_MS = "cache_check_ms"
     }
 }

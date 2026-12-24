@@ -195,4 +195,188 @@ class AnatelUnitTest {
         assertEquals("BC0", com.efira.app.anatel.ui.formatFilterBandLabel("BC0", setOf("CDMA")))
         assertEquals("7", AnatelCsvParser.frequencyToBand(AnatelTech.LTE, 2625.0))
     }
+
+    @Test
+    fun binaryCodec_xzRoundTripPreservesAllSiteFields() {
+        val site1 = AnatelSite(
+            stationId = 8486L,
+            uf = "SP",
+            city = "São Paulo",
+            address = "Av. Paulista, 1000",
+            entity = "Vivo",
+            lat = -23.561414,
+            lon = -46.655881,
+            active = true,
+            techMask = AnatelTech.LTE.bit or AnatelTech.NR.bit,
+            hasMassiveMimo = false,
+            vendors = emptyList(),
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "NR",
+                    bands = listOf(
+                        AnatelBandInfo(
+                            band = "78",
+                            carriers = listOf(MergedCarrier(3550.0, 100.0, 3500.0, 3600.0, 3550.0, "SA-NSA")),
+                            powerW = 200.0,
+                            rruCode = "116672103257",
+                            antennaCode = "116672103257",
+                            licensingDate = "2025-11-24",
+                            nrMode = "SA-NSA",
+                        ),
+                    ),
+                    sectors = listOf(
+                        AnatelSector(
+                            azimuthDeg = 120,
+                            beamwidthDeg = 65.0,
+                            heightM = 42.5,
+                            tiltDeg = -4.5,
+                            gainDbi = 24.5,
+                            powerW = 200.0,
+                            rruCode = "116672103257",
+                            antennaCode = "116672103257",
+                            bands = listOf("78"),
+                        ),
+                    ),
+                ),
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(
+                        AnatelBandInfo(
+                            band = "7",
+                            carriers = listOf(MergedCarrier(2660.0, 20.0, 2650.0, 2670.0, 2540.0)),
+                            powerW = 40.0,
+                            rruCode = "058221803257",
+                            licensingDate = "2023-09-26",
+                        ),
+                    ),
+                    sectors = listOf(AnatelSector(azimuthDeg = 0, bands = listOf("7"))),
+                ),
+            ),
+        )
+        val site2 = site1.copy(stationId = 325129169L, uf = "AL", city = "Maceió", entity = "TIM", lat = -9.603056, lon = -35.723083)
+
+        val baos = java.io.ByteArrayOutputStream()
+        AnatelBinaryCodec.encodeXz(listOf(site2, site1), generatedAtSec = 1766500000L, out = baos)
+        val decoded = AnatelBinaryCodec.decodeXz(baos.toByteArray().inputStream())
+
+        assertEquals(1, decoded.header.version)
+        assertEquals(1766500000L, decoded.header.generatedAtSec)
+        assertEquals(2, decoded.header.siteCount)
+        assertEquals(listOf(8486L, 325129169L), decoded.sites.map { it.stationId })
+
+        val out1 = decoded.sites[0]
+        assertEquals("SP", out1.uf)
+        assertEquals("São Paulo", out1.city)
+        assertEquals("Av. Paulista, 1000", out1.address)
+        assertEquals("Vivo", out1.entity)
+        assertEquals(-23.561414, out1.lat, 1e-6)
+        assertEquals(-46.655881, out1.lon, 1e-6)
+        assertEquals(-4.5, out1.techs[0].sectors[0].tiltDeg!!, 0.01)
+        assertEquals("SA-NSA", out1.techs[0].bands[0].nrMode)
+        assertEquals(100.0, out1.techs[0].bands[0].carriers[0].bwMhz, 0.001)
+    }
+
+    @Test
+    fun towerEstimator_persistedTaCirclesTrilaterateUnknownTower() {
+        // True unmapped tower at (-23.5500, -46.6330)
+        val trueLat = -23.5500
+        val trueLon = -46.6330
+        val spots = listOf(
+            // 4 spatially well-separated TA measurements around the true tower (north, east, south, west)
+            TowerEstimator.SpotSample(-23.5446, -46.6330, 600.0, -88.0),
+            TowerEstimator.SpotSample(-23.5500, -46.6252, 800.0, -92.0),
+            TowerEstimator.SpotSample(-23.5563, -46.6330, 700.0, -90.0),
+            TowerEstimator.SpotSample(-23.5500, -46.6389, 600.0, -89.0),
+        )
+
+        val obs = TowerEstimator.Observation(
+            simSlot = 0,
+            phoneLat = spots[0].lat,
+            phoneLon = spots[0].lon,
+            gpsAccuracyM = 10.0,
+            entity = "Claro",
+            rat = AnatelTech.LTE,
+            taDistanceM = 600.0,
+            taStepM = 78.12,
+            rsrp = -88.0,
+            pathlossDb = null,
+            carriers = emptyList(),
+            history = spots,
+            mcc = "724",
+            mnc = "05",
+            cellId = 123456L,
+        )
+
+        val guess = TowerEstimator.estimateUnknownTower(obs)
+        assertNotNull("Expected high-confidence unknown tower guess from 4 separated TA circles", guess)
+        val errM = com.efira.app.modem.Geo.distance(trueLat, trueLon, guess!!.lat, guess.lon)
+        assertTrue("Expected trilateration error < 120 m, got ${errM.toInt()} m", errM < 120.0)
+        assertTrue("Expected tight radius <= 350 m, got ${guess.radiusM}", guess.radiusM <= 350.0)
+        assertEquals(4, guess.sampleCount)
+
+        // Closely clustered measurements (< 150m apart) must NOT produce a high-confidence unknown guess
+        val closeSpots = listOf(
+            TowerEstimator.SpotSample(-23.5446, -46.6330, 600.0, -88.0),
+            TowerEstimator.SpotSample(-23.5447, -46.6330, 600.0, -88.0),
+            TowerEstimator.SpotSample(-23.5448, -46.6330, 600.0, -88.0),
+        )
+        assertNull(TowerEstimator.estimateUnknownTower(obs.copy(history = closeSpots)))
+
+        // LTE nodeId groups sectors of same eNB
+        assertEquals(12345L, TowerEstimator.nodeIdFor(AnatelTech.LTE, (12345L shl 8) or 1L))
+        assertEquals(12345L, TowerEstimator.nodeIdFor(AnatelTech.LTE, (12345L shl 8) or 2L))
+        assertTrue(TowerEstimator.isFarFromAll(-23.5500, -46.6330, listOf(spots[0]), 150.0))
+        assertFalse(TowerEstimator.isFarFromAll(-23.5447, -46.6330, listOf(spots[0]), 150.0))
+    }
+
+    @Test
+    fun towerEstimator_hybridEfiraSitePlacerResolvesAmbiguityAndRejectsWrongAnatelSite() {
+        // True tower is at (-23.5500, -46.6330); mirror/wrong tower is at (-23.5392, -46.6330) (~1.2 km north)
+        val trueSite = AnatelSite(
+            stationId = 2001L, uf = "SP", city = "São Paulo", address = "True Site", entity = "TIM",
+            lat = -23.5500, lon = -46.6330, active = true,
+            techMask = AnatelTech.LTE.bit, hasMassiveMimo = false, vendors = emptyList(),
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(AnatelBandInfo("3", listOf(MergedCarrier(1820.0, 20.0, 1810.0, 1830.0)))),
+                    sectors = emptyList(),
+                ),
+            ),
+        )
+        // Mirror site is also ~600m from the first phone spot (-23.5446, -46.6330), identical bands
+        val mirrorSite = trueSite.copy(stationId = 2002L, address = "Mirror Site", lat = -23.5392)
+
+        val spots = listOf(
+            TowerEstimator.SpotSample(-23.5446, -46.6330, 600.0, -90.0, cellId = 5001L),
+            TowerEstimator.SpotSample(-23.5500, -46.6252, 800.0, -94.0, cellId = 5001L),
+            TowerEstimator.SpotSample(-23.5563, -46.6330, 700.0, -92.0, cellId = 5001L),
+            TowerEstimator.SpotSample(-23.5500, -46.6389, 600.0, -89.0, cellId = 5001L),
+        )
+        val obs = TowerEstimator.Observation(
+            simSlot = 0,
+            phoneLat = spots[0].lat,
+            phoneLon = spots[0].lon,
+            gpsAccuracyM = 10.0,
+            entity = "TIM",
+            rat = AnatelTech.LTE,
+            taDistanceM = 600.0,
+            taStepM = 78.12,
+            rsrp = -90.0,
+            pathlossDb = null,
+            carriers = listOf(TowerEstimator.ObservedCarrier(AnatelTech.LTE, "3", 1820.0, 20.0, isPrimary = true)),
+            history = spots,
+            mcc = "724",
+            mnc = "02",
+            cellId = 5001L,
+        )
+
+        // With both sites present, hybrid SitePlacer rejects the mirror site and selects trueSite with high confidence
+        val ranked = TowerEstimator.scoreCandidates(obs, listOf(mirrorSite, trueSite))
+        assertEquals(1, ranked.size)
+        assertEquals(2001L, ranked[0].site.stationId)
+
+        // If trueSite is missing from Anatel DB, mirrorSite (outside converged SitePlacer disk) is rejected -> empty -> "?" marker
+        assertTrue(TowerEstimator.scoreCandidates(obs, listOf(mirrorSite)).isEmpty())
+    }
 }
