@@ -23,12 +23,14 @@ jobs:
           python-version: '3.12'
 
       - name: Download & build compressed Anatel binary cache
+        id: build_cache
         run: |
-          python3 scripts/build_anatel_cache.py --out-dir dist --workers 4 --min-sites 50000 --preset 6
+          python3 scripts/build_anatel_cache.py --out-dir dist --workers 2 --retries 5 --min-sites 50000 --preset 6
           ls -lh dist/
           cat dist/anatel-manifest.json
 
       - name: Publish rolling anatel-data release
+        if: success()
         uses: softprops/action-gh-release@v2
         with:
           tag_name: anatel-data
@@ -41,3 +43,27 @@ jobs:
           files: |
             dist/anatel-sites.bin.xz
             dist/anatel-manifest.json
+
+      - name: Notify on cache build failure
+        if: failure() && env.MAIL_SERVER != ''
+        env:
+          MAIL_SERVER: ${{ secrets.MAIL_SERVER }}
+          MAIL_PORT: ${{ secrets.MAIL_PORT }}
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USERNAME }}
+          password: ${{ secrets.MAIL_PASSWORD }}
+          subject: "[Efira Anatel] Daily Anatel cache build FAILED"
+          to: ${{ secrets.MAIL_TO }}
+          from: ${{ secrets.MAIL_FROM }}
+          body: |
+            The daily Anatel preloaded cache build failed (one or more UFs failed after retries, or validation failed).
+            No file was published, so the previous valid cache remains intact.
+
+            Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
