@@ -40,13 +40,18 @@ mkdir -p "$out"
 sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 jar="$(ls -d "$sdk"/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -1)"
 d8="$(ls -d "$sdk"/build-tools/*/d8 2>/dev/null | sort -V | tail -1)"
+[ -n "$d8" ] || d8="$(ls -d "$sdk"/build-tools/*/d8.bat 2>/dev/null | sort -V | tail -1)"
 javac="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
 [ -n "$jar" ] && [ -n "$d8" ] || { echo "No android.jar or d8 under $sdk" >&2; exit 1; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-"$javac" -nowarn -d "$work/stubs" -cp "$jar" "$here"/eng/stubs/android/os/*.java
-"$javac" -nowarn --release 17 -d "$work/classes" -cp "$work/stubs:$jar" $(find "$here/eng/src" -name '*.java')
-"$d8" --min-api 26 --output "$work" $(find "$work/classes" -name '*.class')
+case "$(uname -s 2>/dev/null || true)" in
+  MINGW*|MSYS*|CYGWIN*) cpsep=";"; work_cp="$(cygpath -w "$work")" ;;
+  *) cpsep=":"; work_cp="$work" ;;
+esac
+"$javac" -nowarn -d "$work_cp/stubs" -cp "$jar" "$here"/eng/stubs/android/os/*.java
+"$javac" -nowarn --release 17 -d "$work_cp/classes" -cp "$work_cp/stubs${cpsep}$jar" $(find "$here/eng/src" -name '*.java')
+"$d8" --min-api 26 --output "$work_cp" $(find "$work/classes" -name '*.class')
 cp "$work/classes.dex" "$out/efira-engd.dex"
 
 ls -l "$out/efira-qmid" "$out/efira-diagd" "$out/efira-sdmd" "$out/efira-mtkd" "$out/efira-mtkd-arm" "$out/efira-unisocd" "$out/efira-unisocd-arm" "$out/efira-engd.dex" >&2
