@@ -68,9 +68,10 @@ class AnatelCacheUpdater(private val context: Context) {
     }
 
     /**
-     * Downloads, verifies SHA-256, and decodes the preloaded binary cache into [AnatelSite] records.
+     * Downloads and verifies SHA-256 of the preloaded binary cache, returning the temp file.
+     * Caller is responsible for deleting the returned [File] after streaming it into SQLite.
      */
-    fun downloadAndDecode(manifest: Manifest, listener: Listener): Pair<AnatelBinaryCodec.Header, List<AnatelSite>> {
+    fun downloadVerifiedArchive(manifest: Manifest, listener: Listener): File {
         checkCancelled(listener)
         listener.onPhase("Downloading Anatel cache…", 0L, manifest.size)
 
@@ -119,29 +120,10 @@ class AnatelCacheUpdater(private val context: Context) {
             }
 
             checkCancelled(listener)
-            listener.onPhase("Decompressing & decoding sites…")
-            val sites = ArrayList<AnatelSite>(manifest.siteCount.coerceAtLeast(1024))
-            var lastReport = 0L
-            val header = binFile.inputStream().use { input ->
-                AnatelBinaryCodec.decodeXzStream(
-                    input = input,
-                    onSite = { site ->
-                        sites.add(site)
-                        val count = sites.size
-                        if ((count and 0x3FF) == 0) {
-                            checkCancelled(listener)
-                            val now = System.currentTimeMillis()
-                            if (now - lastReport >= 250L) {
-                                lastReport = now
-                                listener.onPhase("Decoding sites ($count)…", processedSites = count)
-                            }
-                        }
-                    },
-                )
-            }
-            return header to sites
-        } finally {
+            return binFile
+        } catch (t: Throwable) {
             binFile.delete()
+            throw t
         }
     }
 

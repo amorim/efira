@@ -143,13 +143,15 @@ fun AnatelSyncSheet(
                         )
                     }
                     if (sync.totalBytes > 0L) {
-                        val mb = sync.downloadedBytes / (1024.0 * 1024.0)
-                        val tot = sync.totalBytes / (1024.0 * 1024.0)
-                        Text(
-                            String.format(Locale.ROOT, "%.1f / %.1f MB", mb, tot),
-                            style = AppType.xs,
-                            color = colors.mutedForeground,
-                        )
+                        if (sync.processedSites == 0) {
+                            val mb = sync.downloadedBytes / (1024.0 * 1024.0)
+                            val tot = sync.totalBytes / (1024.0 * 1024.0)
+                            Text(
+                                String.format(Locale.ROOT, "%.1f / %.1f MB", mb, tot),
+                                style = AppType.xs,
+                                color = colors.mutedForeground,
+                            )
+                        }
                         val frac = (sync.downloadedBytes.toFloat() / sync.totalBytes.toFloat()).coerceIn(0f, 1f)
                         LinearProgressIndicator(
                             progress = { frac },

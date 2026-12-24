@@ -101,18 +101,20 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
     }
 
     /**
-     * Atomically replaces all active sites from the preloaded all-Brazil binary cache.
+     * Atomically replaces all active sites by streaming directly from a decoded binary cache into SQLite
+     * one site at a time (constant ~O(1) RAM instead of buffering ~118k site objects in heap).
      * Previously synced stations absent from the new cache are marked inactive (`active = 0`).
      * Never touches `ta_measurements` so collected TA circles persist across daily DB updates.
      */
-    fun replaceAllSitesFromCache(
-        sites: List<AnatelSite>,
-        generatedAtMs: Long,
+    fun replaceAllSitesStreaming(
         catalog: EquipmentCatalog,
+        streamSites: (onSite: (AnatelSite) -> Unit) -> AnatelBinaryCodec.Header,
         onProgress: ((Int, Int) -> Unit)? = null,
-    ) {
+    ): Pair<AnatelBinaryCodec.Header, Int> {
         val db = writableDatabase
         val ufCounts = HashMap<String, Int>(32)
+        var inserted = 0
+        var header: AnatelBinaryCodec.Header? = null
         db.beginTransaction()
         try {
             db.execSQL("UPDATE sites SET active = 0")
@@ -134,12 +136,11 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                 """.trimIndent(),
             )
 
-            val total = sites.size
-            for (idx in 0 until total) {
-                val site = sites[idx]
+            val vendors = LinkedHashSet<String>(4)
+            header = streamSites { site ->
                 ufCounts[site.uf] = (ufCounts[site.uf] ?: 0) + 1
 
-                val vendors = LinkedHashSet<String>()
+                vendors.clear()
                 var hasMassive = false
                 for (tech in site.techs) {
                     for (band in tech.bands) {
@@ -190,11 +191,13 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                     }
                 }
 
-                if (onProgress != null && ((idx + 1) and 0x7FF) == 0) {
-                    onProgress(idx + 1, total)
+                inserted++
+                if (onProgress != null && (inserted and 0x3FF) == 0) {
+                    onProgress(inserted, header?.siteCount ?: 0)
                 }
             }
 
+            val generatedAtMs = if (header.generatedAtSec > 0L) header.generatedAtSec * 1000L else System.currentTimeMillis()
             db.delete("uf_meta", null, null)
             for ((uf, count) in ufCounts) {
                 val meta = ContentValues().apply {
@@ -208,6 +211,7 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         } finally {
             db.endTransaction()
         }
+        return header!! to inserted
     }
 
     /**

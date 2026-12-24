@@ -115,7 +115,7 @@ class AnatelStore(
                     totalBytes = manifest.size,
                 )
 
-                val (header, sites) = updater.downloadAndDecode(
+                val binFile = updater.downloadVerifiedArchive(
                     manifest = manifest,
                     listener = object : AnatelCacheUpdater.Listener {
                         override fun onPhase(phase: String, downloadedBytes: Long, totalBytes: Long, processedSites: Int) {
@@ -132,35 +132,60 @@ class AnatelStore(
                     },
                 )
 
-                if (downloadCancelled.get()) throw CancellationException("Cancelled")
+                val (header, insertedCount) = try {
+                    if (downloadCancelled.get()) throw CancellationException("Cancelled")
+                    _syncProgress.value = AnatelSyncProgress(
+                        running = true,
+                        phase = "Importing ${manifest.siteCount} sites…",
+                    )
 
-                _syncProgress.value = AnatelSyncProgress(
-                    running = true,
-                    phase = "Saving ${sites.size} sites to database…",
-                    processedSites = sites.size,
-                )
-
-                val generatedAtMs = if (header.generatedAtSec > 0L) header.generatedAtSec * 1000L else System.currentTimeMillis()
-                synchronized(dbWriteLock) {
-                    db.replaceAllSitesFromCache(sites, generatedAtMs, catalog) { done, total ->
-                        _syncProgress.value = AnatelSyncProgress(
-                            running = true,
-                            phase = "Indexing $done / $total sites…",
-                            processedSites = done,
+                    synchronized(dbWriteLock) {
+                        var totalExpected = manifest.siteCount
+                        val result = db.replaceAllSitesStreaming(
+                            catalog = catalog,
+                            streamSites = { onSite ->
+                                binFile.inputStream().use { input ->
+                                    var seen = 0
+                                    AnatelBinaryCodec.decodeXzStream(
+                                        input = input,
+                                        onHeader = { h -> totalExpected = h.siteCount },
+                                        onSite = { site ->
+                                            seen++
+                                            if ((seen and 0xFF) == 0 && downloadCancelled.get()) {
+                                                throw CancellationException("Cancelled")
+                                            }
+                                            onSite(site)
+                                        },
+                                    )
+                                }
+                            },
+                            onProgress = { done, _ ->
+                                val tot = totalExpected.coerceAtLeast(done)
+                                _syncProgress.value = AnatelSyncProgress(
+                                    running = true,
+                                    phase = "Importing $done / $tot sites…",
+                                    downloadedBytes = done.toLong(),
+                                    totalBytes = tot.toLong(),
+                                    processedSites = done,
+                                )
+                            },
                         )
+                        prefs.lastCacheGeneratedAtSec = result.first.generatedAtSec
+                        prefs.lastCacheUpdatedMs = System.currentTimeMillis()
+                        prefs.indexedEquipmentCount = catalog.size
+                        _filterOptions.value = db.queryFilterOptions()
+                        pinCache = AnatelPinCache.loadFrom(db)
+                        _revision.value = _revision.value + 1L
+                        result
                     }
-                    prefs.lastCacheGeneratedAtSec = header.generatedAtSec
-                    prefs.lastCacheUpdatedMs = System.currentTimeMillis()
-                    prefs.indexedEquipmentCount = catalog.size
-                    _filterOptions.value = db.queryFilterOptions()
-                    pinCache = AnatelPinCache.loadFrom(db)
-                    _revision.value = _revision.value + 1L
+                } finally {
+                    binFile.delete()
                 }
 
                 _syncProgress.value = AnatelSyncProgress(
                     running = false,
-                    processedSites = sites.size,
-                    phase = "Updated (${sites.size} sites)",
+                    processedSites = insertedCount,
+                    phase = "Updated ($insertedCount sites)",
                 )
             } catch (_: CancellationException) {
                 _syncProgress.value = AnatelSyncProgress(
