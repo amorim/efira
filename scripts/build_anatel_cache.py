@@ -20,6 +20,7 @@ import lzma
 import math
 import os
 import re
+import tempfile
 import struct
 import sys
 import time
@@ -736,9 +737,11 @@ def parse_csv_stream(stream: io.TextIOBase, fallback_uf: str) -> List[dict]:
     return out
 
 
-def download_and_parse_uf(uf: str, retries: int = 5) -> Tuple[str, List[dict]]:
+def download_uf_zip(uf: str, tmp_dir: Path, retries: int = 5) -> Tuple[Path, int]:
+    """Downloads one UF ZIP sequentially (one request at a time) to a temp file."""
     last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
+        zip_path = tmp_dir / f"anatel_{uf}_{attempt}.zip"
         try:
             cj = http.cookiejar.CookieJar()
             opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
@@ -769,39 +772,72 @@ def download_and_parse_uf(uf: str, retries: int = 5) -> Tuple[str, List[dict]]:
                 zip_url,
                 headers={"User-Agent": USER_AGENT, "Connection": "close"},
             )
-            buf = io.BytesIO()
-            with opener.open(req2, timeout=300) as resp2:
+            written = 0
+            with opener.open(req2, timeout=300) as resp2, open(zip_path, "wb") as out_f:
                 expected_len = resp2.headers.get("Content-Length")
                 while True:
                     chunk = resp2.read(64 * 1024)
                     if not chunk:
                         break
-                    buf.write(chunk)
+                    out_f.write(chunk)
+                    written += len(chunk)
                 if expected_len is not None and expected_len.isdigit():
-                    if buf.tell() < int(expected_len):
+                    if written < int(expected_len):
                         raise RuntimeError(
-                            f"Truncated ZIP for {uf}: got {buf.tell()} of {expected_len} bytes"
+                            f"Truncated ZIP for {uf}: got {written} of {expected_len} bytes"
                         )
-            zip_bytes = buf.getvalue()
-
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            # Quick integrity check before handing off to parser
+            with zipfile.ZipFile(zip_path) as zf:
                 names = [n for n in zf.namelist() if not n.endswith("/")]
                 if not names:
                     raise RuntimeError(f"Empty ZIP for {uf}")
-                with zf.open(names[0]) as raw_f:
-                    text_stream = io.TextIOWrapper(raw_f, encoding="utf-8", errors="replace")
-                    sites = parse_csv_stream(text_stream, uf)
-            if not sites:
-                raise RuntimeError(f"Parsed 0 sites for {uf}")
-            print(f"[{uf}] OK: {len(sites)} sites (zip {len(zip_bytes) / 1048576:.1f} MB)", flush=True)
-            return uf, sites
+            return zip_path, written
         except Exception as e:
             last_err = e
-            print(f"[{uf}] attempt {attempt}/{retries} failed: {e}", file=sys.stderr, flush=True)
+            zip_path.unlink(missing_ok=True)
+            print(f"[{uf}] download attempt {attempt}/{retries} failed: {e}", file=sys.stderr, flush=True)
             if attempt < retries:
                 backoff = min(60, 5 * (2 ** (attempt - 1)))
                 time.sleep(backoff)
-    raise RuntimeError(f"Failed to download/parse {uf} after {retries} attempts: {last_err}")
+    raise RuntimeError(f"Failed to download {uf} after {retries} attempts: {last_err}")
+
+
+def parse_uf_zip_file(uf: str, zip_path_str: str, zip_size: int) -> Tuple[str, List[dict]]:
+    """Parses a downloaded UF ZIP file in a worker process and deletes the temp ZIP."""
+    zip_path = Path(zip_path_str)
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = [n for n in zf.namelist() if not n.endswith("/")]
+            if not names:
+                raise RuntimeError(f"Empty ZIP for {uf}")
+            with zf.open(names[0]) as raw_f:
+                text_stream = io.TextIOWrapper(raw_f, encoding="utf-8", errors="replace")
+                sites = parse_csv_stream(text_stream, uf)
+        if not sites:
+            raise RuntimeError(f"Parsed 0 sites for {uf}")
+        print(f"[{uf}] OK: {len(sites)} sites (zip {zip_size / 1048576:.1f} MB)", flush=True)
+        return uf, sites
+    finally:
+        zip_path.unlink(missing_ok=True)
+
+
+def fetch_previous_uf_counts(manifest_url: str) -> Optional[Dict[str, int]]:
+    """Fetches previous `ufCounts` from the currently published `anatel-manifest.json`."""
+    if not manifest_url:
+        return None
+    try:
+        req = urllib.request.Request(
+            manifest_url,
+            headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        counts = data.get("ufCounts")
+        if isinstance(counts, dict) and counts:
+            return {str(k): int(v) for k, v in counts.items()}
+    except Exception as e:
+        print(f"[check] Could not fetch previous manifest ({manifest_url}): {e}", file=sys.stderr, flush=True)
+    return None
 
 
 def encode_uvarint(n: int) -> bytes:
@@ -1009,21 +1045,45 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Build compressed Anatel binary cache for Efira")
     parser.add_argument("--out-dir", type=Path, default=Path("dist"), help="Output directory")
     parser.add_argument("--ufs", nargs="*", default=ALL_UFS, help="UFs to fetch (default: all 27)")
-    parser.add_argument("--workers", type=int, default=2, help="Concurrent Anatel download workers")
+    parser.add_argument("--parse-workers", type=int, default=os.cpu_count() or 4, help="Parallel CSV parsing workers")
     parser.add_argument("--retries", type=int, default=5, help="Retries per UF on transient errors")
-    parser.add_argument("--min-sites", type=int, default=50000, help="Minimum expected site count")
+    parser.add_argument("--min-sites", type=int, default=50000, help="Minimum expected total site count")
+    parser.add_argument("--max-uf-drop", type=int, default=200, help="Abort if any UF drops by >= this many sites vs previous manifest")
+    parser.add_argument(
+        "--prev-manifest-url",
+        type=str,
+        default="https://github.com/amorim/efira/releases/download/anatel-data/anatel-manifest.json",
+        help="Previous anatel-manifest.json URL for per-UF drop validation (empty to disable)",
+    )
     parser.add_argument("--preset", type=int, default=6, help="XZ compression preset (0..9)")
     args = parser.parse_args()
 
     t0 = time.time()
+    prev_uf_counts = fetch_previous_uf_counts(args.prev_manifest_url)
+    if prev_uf_counts:
+        print(f"[check] Loaded previous manifest baseline ({sum(prev_uf_counts.values())} sites across {len(prev_uf_counts)} UFs)", flush=True)
+
     all_sites: List[dict] = []
     uf_counts: Dict[str, int] = {}
     failed_ufs: Dict[str, str] = {}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(download_and_parse_uf, uf, args.retries): uf for uf in args.ufs}
-        for fut in concurrent.futures.as_completed(futures):
-            uf = futures[fut]
+    # Download strictly one UF at a time (gentle on Anatel's server), while offloading
+    # CPU-heavy CSV parsing to a multi-process pool in parallel.
+    with tempfile.TemporaryDirectory(prefix="anatel_dl_") as tmp_name, \
+            concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.parse_workers)) as pool:
+        tmp_dir = Path(tmp_name)
+        parse_futures: Dict[concurrent.futures.Future, str] = {}
+
+        for uf in args.ufs:
+            try:
+                zip_path, zip_size = download_uf_zip(uf, tmp_dir, args.retries)
+                fut = pool.submit(parse_uf_zip_file, uf, str(zip_path), zip_size)
+                parse_futures[fut] = uf
+            except Exception as e:
+                failed_ufs[uf] = str(e)
+
+        for fut in concurrent.futures.as_completed(parse_futures):
+            uf = parse_futures[fut]
             try:
                 _, sites = fut.result()
                 uf_counts[uf] = len(sites)
@@ -1043,6 +1103,21 @@ def main() -> int:
     if zero_ufs:
         print(f"ERROR: Aborting cache publish — 0 sites parsed for UFs: {', '.join(sorted(zero_ufs))}", file=sys.stderr)
         return 1
+
+    if prev_uf_counts and args.max_uf_drop > 0:
+        drops = []
+        for uf, new_cnt in sorted(uf_counts.items()):
+            prev_cnt = prev_uf_counts.get(uf)
+            if prev_cnt is not None and (prev_cnt - new_cnt) >= args.max_uf_drop:
+                drops.append((uf, prev_cnt, new_cnt, prev_cnt - new_cnt))
+        if drops:
+            print(
+                f"ERROR: Aborting cache publish — suspicious site drop (>= {args.max_uf_drop}) detected (likely incomplete Anatel CSV):",
+                file=sys.stderr,
+            )
+            for uf, prev_cnt, new_cnt, diff in drops:
+                print(f"  - {uf}: {prev_cnt} -> {new_cnt} (-{diff} sites)", file=sys.stderr)
+            return 1
 
     unique_ids = {s["id"] for s in all_sites}
     print(f"Total unique sites: {len(unique_ids)} across {len(uf_counts)} UFs in {time.time() - t0:.1f}s", flush=True)

@@ -25,7 +25,14 @@ jobs:
       - name: Download & build compressed Anatel binary cache
         id: build_cache
         run: |
-          python3 scripts/build_anatel_cache.py --out-dir dist --workers 2 --retries 5 --min-sites 50000 --preset 6
+          set -o pipefail
+          python3 scripts/build_anatel_cache.py \
+            --out-dir dist \
+            --parse-workers 4 \
+            --retries 5 \
+            --min-sites 50000 \
+            --max-uf-drop 200 \
+            --preset 6 2>&1 | tee build.log
           ls -lh dist/
           cat dist/anatel-manifest.json
 
@@ -43,6 +50,20 @@ jobs:
           files: |
             dist/anatel-sites.bin.xz
             dist/anatel-manifest.json
+
+      - name: Prepare failure log excerpt
+        id: fail_log
+        if: failure()
+        run: |
+          {
+            echo "log<<EOF"
+            if [ -f build.log ]; then
+              tail -n 80 build.log
+            else
+              echo "(build.log not created)"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Notify on cache build failure
         if: failure() && env.MAIL_SERVER != ''
@@ -63,7 +84,10 @@ jobs:
           to: ${{ secrets.MAIL_TO }}
           from: ${{ secrets.MAIL_FROM }}
           body: |
-            The daily Anatel preloaded cache build failed (one or more UFs failed after retries, or validation failed).
+            The daily Anatel preloaded cache build failed (one or more UFs failed after retries, or a suspicious site drop >= 200 was detected).
             No file was published, so the previous valid cache remains intact.
 
             Workflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            --- Build Log ---
+            ${{ steps.fail_log.outputs.log }}
