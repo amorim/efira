@@ -35,8 +35,8 @@
  *   {"cmd":"nv_write","item":N,"hex":H[,"sim":1]} -> {"ok":true,"status":S}
  *   {"cmd":"spc","code":"000000"}             -> {"ok":true,"unlocked":true|false}
  *   {"cmd":"packet","hex":H}                  -> {"ok":true,"hex":"<the reply>"}
- * A failure answers {"ok":false,"error":...,"errno":N} (2: no such file, i.e. an item at its default); a command the
- * modem rejected answers {"ok":false,"error":"refused","code":C} (C its first byte; 0x42: locked until the SPC). */
+ * A failure answers {"ok":false,"error":...,"errno":N} (2: no such file, i.e. an item at its default), with
+ * "silent":true when the modem sent no reply; a command the modem rejected answers {"ok":false,"error":"refused","code":C} (C its first byte; 0x42: locked until the SPC). */
 #ifndef DIAG_EFS_H
 #define DIAG_EFS_H
 
@@ -196,6 +196,14 @@ static int said_send(int fd, struct said *o) {
 
 static int efs_done(int fd) { return write_all(fd, "{\"ok\":true}\n", 12); }
 
+/* A file system call that did not succeed: the modem's errno, or that it sent no reply ([err] -1). */
+static int efs_refused(int fd, const char *what, int err) {
+    if (err != -1) return efs_fail(fd, what, err < 0 ? 0 : err);
+    char msg[160];
+    int n = snprintf(msg, sizeof msg, "{\"ok\":false,\"error\":\"%s\",\"errno\":0,\"silent\":true}\n", what);
+    return write_all(fd, msg, (size_t)n);
+}
+
 /* ── File system calls: 0 on success, else the modem's errno; below 0 on no reply ───────────────────────────── */
 
 /* A command that takes a path and replies with an errno only. */
@@ -239,6 +247,8 @@ static void efs_mkdirs(const char *path) {
     }
 }
 
+/* 0 with the [file], else the modem's errno; EFS_NO_FILE: a reply with neither, -1: no reply. */
+#define EFS_NO_FILE (-2)
 static int efs_open(const char *path, int32_t flags, int32_t mode, int32_t *file) {
     struct efs_req q;
     req_begin(&q, EFS_OPEN);
@@ -248,7 +258,7 @@ static int efs_open(const char *path, int32_t flags, int32_t mode, int32_t *file
     if (efs_ask(&q) < 12) return -1;
     *file = efs_i32(4);
     int err = efs_i32(8);
-    return *file >= 0 ? 0 : err ? err : -1;
+    return *file >= 0 ? 0 : err ? err : EFS_NO_FILE;
 }
 
 static void efs_close(int32_t file) {
@@ -346,7 +356,7 @@ static int write_efs_ls(int fd, const char *in) {
     struct efs_req q;
     req_begin(&q, EFS_OPENDIR);
     req_text(&q, path);
-    if (efs_ask(&q) < 12) return efs_fail(fd, "no answer", 0);
+    if (efs_ask(&q) < 12) return efs_refused(fd, "list", -1);
     uint32_t dir = (uint32_t)efs_i32(4);
     if (efs_i32(8)) return efs_fail(fd, "opendir", efs_i32(8));
     struct said o = { 0 };
@@ -395,7 +405,7 @@ static int write_efs_stat(int fd, const char *in) {
     int err = efs_stat(EFS_LSTAT, path, &st);
     if (err) {
         how = "stat";
-        if ((err = efs_stat(EFS_STAT, path, &st)) != 0) return efs_fail(fd, "stat", err < 0 ? 0 : err);
+        if ((err = efs_stat(EFS_STAT, path, &st)) != 0) return efs_refused(fd, "stat", err);
     } else if (efs_stat(EFS_STAT, path, &through) == 0) {
         st.size = through.size;
         st.links = through.links;
@@ -434,7 +444,7 @@ static int write_efs_space(int fd, const char *in) {
     req_begin(&q, EFS_STATFS);
     req_text(&q, path);
     int n = efs_ask(&q);
-    if (n < 8) return efs_fail(fd, "no answer", 0);
+    if (n < 8) return efs_refused(fd, "space", -1);
     if (efs_i32(4)) return efs_fail(fd, "statfs", efs_i32(4));
     int at = efs_space_at(n);
     struct said o = { 0 };
@@ -487,6 +497,10 @@ static int write_efs_read(int fd, const char *in) {
         got = efs_read_open(file, at, max, data, &end);
         efs_close(file);
         if (got < 0) { free(data); return efs_fail(fd, "read", 0); }
+    } else if (err == -1) {
+        /* No reply at all: each further command would wait as long for none. */
+        free(data);
+        return efs_refused(fd, "open", -1);
     } else {
         /* Not openable: an item file on a modem that returns items only whole (GET, with the item's exact length as
          * listed, else from STAT). The errno reported is the open's: 2 when there is no such file at all. */
@@ -495,7 +509,7 @@ static int write_efs_read(int fd, const char *in) {
         if (size < 0 && efs_stat(EFS_STAT, path, &st) == 0) size = st.size;
         if (at != 0 || size < 0 || size > max || efs_get(path, size, data, &bytes) != 0) {
             free(data);
-            return efs_fail(fd, "open", err < 0 ? 0 : err);
+            return efs_refused(fd, "open", err);
         }
         how = "get";
         got = bytes;
@@ -562,7 +576,7 @@ static int write_efs_write(int fd, const char *in) {
     }
     err = regular ? efs_write_open(path, at, (int)mode & 0777, data, size) : efs_put(path, data, size);
     free(data);
-    if (err) return efs_fail(fd, regular ? "write" : "put", err < 0 ? 0 : err);
+    if (err) return efs_refused(fd, regular ? "write" : "put", err);
     char msg[64];
     int len = snprintf(msg, sizeof msg, "{\"ok\":true,\"size\":%d}\n", size);
     return write_all(fd, msg, (size_t)len);
@@ -575,10 +589,10 @@ static int write_efs_delete(int fd, const char *in) {
     if (!efs_write_path(in, path, sizeof path, &wide)) return efs_fail(fd, "path not allowed", 0);
     if (wide && asked_true(in, "\"dir\":")) {
         int err = efs_rmdir(path);
-        return err ? efs_fail(fd, "rmdir", err < 0 ? 0 : err) : efs_done(fd);
+        return err ? efs_refused(fd, "rmdir", err) : efs_done(fd);
     }
     int err = efs_unlink(path);
-    return err != 0 && err != 2 ? efs_fail(fd, "unlink", err < 0 ? 0 : err) : efs_done(fd);
+    return err != 0 && err != 2 ? efs_refused(fd, "unlink", err) : efs_done(fd);
 }
 
 /* Creates a directory and its parents; an existing one is not a failure. */
@@ -588,7 +602,7 @@ static int write_efs_mkdir(int fd, const char *in) {
     if (!efs_write_path(in, path, sizeof path, &wide) || !wide) return efs_fail(fd, "path not allowed", 0);
     efs_mkdirs(path);
     int err = efs_mkdir(path);
-    return err != 0 && err != 17 ? efs_fail(fd, "mkdir", err < 0 ? 0 : err) : efs_done(fd);
+    return err != 0 && err != 17 ? efs_refused(fd, "mkdir", err) : efs_done(fd);
 }
 
 /* Sets the permission bits of whatever is at the path. */
@@ -599,7 +613,7 @@ static int write_efs_chmod(int fd, const char *in) {
     if (!efs_write_path(in, path, sizeof path, &wide) || !wide) return efs_fail(fd, "path not allowed", 0);
     if (mode < 0 || mode > EFS_PERMISSIONS) return efs_fail(fd, "bad mode", 0);
     int err = efs_chmod(path, (int)mode);
-    return err ? efs_fail(fd, "chmod", err < 0 ? 0 : err) : efs_done(fd);
+    return err ? efs_refused(fd, "chmod", err) : efs_done(fd);
 }
 
 /* Syncs the file system and tells the modem to re-read its items, as after every write (traced on an X52): the

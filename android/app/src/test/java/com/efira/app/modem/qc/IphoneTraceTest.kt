@@ -188,6 +188,28 @@ class IphoneTraceTest {
     }
 
     @Test
+    fun aLegWithoutLteAndLevelsIsNoStandaloneCell() {
+        fun radio(mode: String?, carriers: String = "", level: String = "") = IphoneTrace.sim(
+            0,
+            DiagStats.parse(
+                JSONObject(
+                    IphoneTrace.served(
+                        """{"ms":1000${mode?.let { ",\"nr_mode\":\"$it\"" }.orEmpty()},"carriers":[$carriers],""" +
+                            """"nr":[{"cc":0,"pcell":true,"pci":354,"arfcn":431070,"band":1,"bw":20$level}]}""",
+                    ),
+                ),
+            ),
+            emptyMap(),
+        )
+        assertNull(radio("NSA"))
+        // Measured alone, or beside LTE, or SA by its configuration: it serves.
+        assertEquals(NetworkMode.NR_SA, radio("NSA", level = ",\"rsrp\":-98.5")!!.mode)
+        assertEquals(NetworkMode.NR_NSA, radio("NSA", carriers = """{"slot":0,"earfcn":1579,"pci":383}""")!!.mode)
+        assertEquals(NetworkMode.NR_SA, radio("SA")!!.mode)
+        assertEquals(NetworkMode.NR_SA, radio(null)!!.mode)
+    }
+
+    @Test
     fun lteLeftFor3gIsNotKept() {
         fun json(rsrp: String?, cells: String, nr: String = "") =
             """{"ms":1000,"carriers":[{"slot":0,"earfcn":6300,"pci":103,"state":2${rsrp?.let { ",\"rsrp\":$it" }.orEmpty()}}],"nr":[$nr],"wcdma":{"cell":{"dl":3086,"psc":322},"cells":[$cells]}}"""

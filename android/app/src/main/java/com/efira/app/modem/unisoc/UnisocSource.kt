@@ -8,11 +8,14 @@ import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SourceKind
-import com.efira.app.modem.qc.RawStream
 import com.efira.app.modem.qc.RootAccess
 import com.efira.app.modem.qc.RootFailure
 import com.efira.app.modem.qc.RootHelper
 import com.efira.app.modem.qc.RootShell
+import com.efira.app.modem.shizuku.ShellReading
+import com.efira.app.modem.shizuku.UnisocAtBridge
+import com.efira.app.modem.shizuku.atLines
+import com.efira.app.modem.shizuku.isAtVerdict
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,23 +38,25 @@ data class UnisocStatus(
     val frames: Long,
     /** Why the helper could not start on its nodes. */
     val error: String,
-    /** Why the log session (raw recording) could not start; empty while it runs or is not asked for. */
+    /** Why the log session could not start; empty while it runs or is not asked for. */
     val logError: String,
 )
 
 /**
- * UNISOC / Spreadtrum modem source with root (`modemd/efira-unisocd.c`).
+ * UNISOC / Spreadtrum modem source with root. The phone is read as without root, with root's shell in Shizuku's place ([shell]):
+ * the same registry, the same events and the same log of the modem, so that root never has less.
  *
- * Wraps [AndroidSource] readings and overlays the modem's engineering measurements queried via `AT+SPENGMD` (LTE
- * serving cell and carriers, LTE neighbours, 5G NR serving cell, GSM) over a free AT ring. The modem's log stream is
- * read only while raw recording runs; the helper switches the modem's log output on for it and back as it found it.
- * The helper is given only the nodes the phone's vendor properties declare ([UnisocDevices]); a phone that declares
- * none is not UNISOC ([ruledOut]).
+ * The root helper (`modemd/efira-unisocd.c`) adds what only root reaches: the log straight from the modem's node
+ * ([UnisocNodeLog]), with nothing written to storage, and an AT ring of its own, for Forcing ([bridge]) and, while there is no
+ * log, for the engineering measurements of `AT+SPENGMD` (LTE serving cell and carriers, LTE neighbours, 5G NR serving cell,
+ * GSM). It is given only the nodes the phone's vendor properties declare ([UnisocDevices]); a phone that declares none is not
+ * UNISOC ([ruledOut]).
  */
 class UnisocSource(
     private val context: Context,
     private val android: AndroidSource,
-    private val rawDiag: () -> Int = { 0 },
+    rawDiag: () -> Int = { 0 },
+    rateMs: () -> Long = { 1_000 },
 ) {
     private val helper = RootHelper(
         context,
@@ -61,20 +66,37 @@ class UnisocSource(
         version = HELPER_VERSION,
         startupMs = 8_000,
         arguments = { devices?.arguments().orEmpty() },
+        leaves = true,
     )
 
     /** The declared nodes, read once per process before the helper first starts ([ensureHelper]). */
     @Volatile
     private var devices: UnisocDevices? = null
 
+    /** Why the phone is read without the helper in this run of [readings]; null while it is there. */
+    @Volatile
+    private var noHelper: String? = null
+
     @Volatile
     var status: UnisocStatus? = null
         private set
 
-    @Volatile
-    var onDiag: ((com.efira.app.modem.log.DiagRecord) -> Unit)? = null
+    /** The modem's figures come over the helper's AT ring. */
+    val readsRing: Boolean get() = shell.running && status?.at?.isNotEmpty() == true
 
-    private val rawStream = RawStream(com.efira.app.modem.log.DiagRecord.UNISOC)
+    /** Root's shell in the place of Shizuku's, with the modem's own log node. */
+    val shell: ShellReading = ShellReading(context, rawDiag, rateMs, byRoot = true).also {
+        it.node = UnisocNodeLog({ devices?.log }, ::requestBytes, { body -> request(body) })
+    }
+
+    /** AT lines over the helper's ring. It names no SIM: a ring is a session of the first SIM's. */
+    internal val bridge = UnisocAtBridge { _, line ->
+        val reply = request(JSONObject().put("cmd", "at").put("line", line))
+        if (!reply.optBoolean("ok")) throw IOException(reply.optString("error").ifEmpty { "the modem did not answer $line" })
+        val said = reply.optString("reply")
+        // AT over DIAG may leave the final result to the frame's end.
+        if (atLines(said, line).any(::isAtVerdict)) said else said + "\n" + reply.optString("final", "OK")
+    }
 
     /** A cell mismatch between the modem's replies and Android was journaled in this run of [readings]. */
     @Volatile
@@ -82,31 +104,35 @@ class UnisocSource(
 
     fun readings(intervalMs: () -> Long = { 1_000 }): Flow<Reading> = flow {
         mismatchSaid = false
-        ensureHelper()
+        noHelper = null
+        try {
+            ensureHelper()
+        } catch (failure: RootFailure) {
+            // Root works and the phone declares a UNISOC modem: its log is there without the helper too.
+            if (failure.reason != RootFailure.Reason.NO_HELPER || ruledOut.value) throw failure
+            noHelper = failure.message.orEmpty()
+            status = null
+            ModemJournal.add("UNISOC: no AT ring (${failure.message}); the modem is read through the phone's logger alone")
+        }
         pollState()
         status?.let { s ->
             ModemJournal.add("UNISOC: mode ${s.mode}, AT ${s.at.ifEmpty { "none" }}" + s.firmware.takeIf { it.isNotEmpty() }?.let { ", fw $it" }.orEmpty())
         }
         try {
-            android.readings { intervalMs().coerceAtLeast(500) }.collect { reading ->
+            shell.readings(android.readings { if (shell.unisocLogSays) BESIDE_LOG_MS else intervalMs().coerceAtLeast(500) }).collect { reading ->
                 pollState()
-                runCatching {
-                    val level = rawDiag()
-                    rawStream.pull(helper, level > 0, all = level >= 2, sink = onDiag)
-                }
-                val enriched = if (reading is Reading.Cells) {
-                    runCatching { enrich(reading) }.getOrElse {
-                        reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.UNISOC))
-                    }
-                } else {
-                    reading
-                }
-                emit(enriched)
+                emit(if (reading is Reading.Cells) shown(reading) else reading)
             }
         } finally {
             synchronized(helper) { helper.close() }
         }
     }.flowOn(Dispatchers.IO)
+
+    /** [reading] as this source's: the log's cells as they are, and without a log the modem's replies over the ring laid over Android's. */
+    private fun shown(reading: Reading.Cells): Reading.Cells {
+        val own = reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.UNISOC))
+        return if (shell.unisocLogOn) own else runCatching { enrich(reading) }.getOrDefault(own)
+    }
 
     fun shutdown() {
         Thread { runCatching { synchronized(helper) { helper.stop() } } }.start()
@@ -126,12 +152,18 @@ class UnisocSource(
         helper.ensure()
     }
 
-    private fun request(body: JSONObject): JSONObject = synchronized(helper) {
+    private fun request(body: JSONObject): JSONObject = asked { helper.request(body) }
+
+    private fun requestBytes(body: JSONObject): Pair<JSONObject, ByteArray> = asked { helper.requestBytes(body) }
+
+    /** One [exchange] with the helper, started again if it is gone; one that could not start in this run is not tried anew. */
+    private fun <T> asked(exchange: () -> T): T = synchronized(helper) {
+        noHelper?.let { throw IOException(it.ifEmpty { "the root helper did not start" }) }
         try {
-            helper.request(body)
+            exchange()
         } catch (_: IOException) {
             ensureHelper()
-            helper.request(body)
+            exchange()
         }
     }
 
@@ -173,7 +205,7 @@ class UnisocSource(
     fun stateJson(): String? = runCatching { request(JSONObject().put("cmd", "state")).toString() }.getOrNull()
 
     companion object {
-        const val HELPER_VERSION = "3"
+        const val HELPER_VERSION = "4"
 
         /**
          * [reading] with the modem's replies overlaid where they are the cells of the SIM in slot 0 (else the first).
@@ -198,6 +230,9 @@ class UnisocSource(
         }
 
         private const val SHELL_MS = 10_000L
+
+        /** Between Android's readings beside a modem log that has every SIM's cells: they were most of the app's work then. What changes it tells at once. */
+        const val BESIDE_LOG_MS = 4_000L
 
         /**
          * The phone's declared modem nodes, read as root through [run] once [ask] grants it. A phone that declares none
@@ -237,7 +272,7 @@ class UnisocSource(
          * `ro.board.platform` of UNISOC phones with Android 9 to 11, where Android names no SoC maker: SC7731E,
          * SC9832E, SC9863A, T310, T610 / T618, T606 / T612 / T616, and the 5G ums9620 and ud710. Exact values only.
          */
-        internal val PLATFORMS = setOf("sp7731e", "sp9832e", "sp9863a", "ums312", "ums512", "ums9230", "ums9620", "ud710")
+        internal val PLATFORMS = setOf("sp7731e", "sp9832e", "sp9863a", "ums312", "ums512", "ums9230", "ums9620", "ums9632", "ud710", "uds710")
 
         /**
          * `ro.board.platform`, read once per process. Apps may read it: Android 9 to 11 give it the default label, 12

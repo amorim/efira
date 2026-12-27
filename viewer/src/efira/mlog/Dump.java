@@ -7,6 +7,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
@@ -86,7 +87,7 @@ final class Dump {
             } catch (ReflectiveOperationException | RuntimeException failed) {
                 continue;
             }
-            Object item = of(field, depth + 1, seen);
+            Object item = field instanceof Double d && fine(value, getter) ? hundredthsOfKbps(d) : of(field, depth + 1, seen);
             if (item != null) out.put(name(getter), item);
             // An enum's words beside its name (RachResult.NO_RESPONSE → «Failure at Msg2», RanVendor.HUAWEI → «Huawei»):
             // the page writes what the app writes.
@@ -97,6 +98,15 @@ final class Dump {
         }
         seen.remove(value);
         return out;
+    }
+
+    /** A 3G rate: the page writes it in whole kbps below 1 Mbps, two decimals of a Mbps are too few. */
+    private static boolean fine(Object owner, Method getter) {
+        return owner.getClass().getSimpleName().contains("Wcdma") && getter.getName().toLowerCase(Locale.ROOT).contains("mbps");
+    }
+
+    private static Object hundredthsOfKbps(double mbps) {
+        return Double.isFinite(mbps) ? Math.round(mbps * 1e5) / 1e5 : null;
     }
 
     /** The app's words for an enum value: its {@code label} or {@code title}, where it has one. */

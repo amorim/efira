@@ -4,8 +4,13 @@ import android.content.Context
 import android.os.Build
 import com.efira.app.BuildConfig
 import com.efira.app.modem.ModemJournal
+import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
+import com.efira.app.modem.SecondaryLevels
+import com.efira.app.modem.nrArfcnMhz
+import com.efira.app.modem.qc.toJson
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 /** What the service mode reader has now, for the background window's state. */
 internal data class ServiceModeReading(
@@ -35,7 +40,16 @@ internal class ShellSamsung(
     private val clock: () -> Long = System::currentTimeMillis,
     /** The SIM slot the background window opened the menu on; null without the window. */
     private val opened: () -> Int? = { null },
+    /** Slots of the SIMs with a call; empty if the phone doesn't tell which. */
+    private val calling: () -> Set<Int> = { emptySet() },
+    /** A row was logged: [settle] is due once they stop. Called for each, on the follower's thread. */
+    private val onRow: () -> Unit = {},
+    /** A complete screen gave a report. */
+    private val onScreen: () -> Unit = {},
+    model: String = Build.MODEL.orEmpty(),
 ) {
+    private val knownUnits = ServiceModeParser.printsKnownUnits(model)
+
     private val log = ServiceModeLog()
 
     @Volatile
@@ -50,8 +64,22 @@ internal class ShellSamsung(
     @Volatile
     private var mergedSlot: Int? = null
 
+    /** Slots of the SIMs in the call the menu shows; empty while it shows none, or where the phone doesn't tell the SIM. */
+    @Volatile
+    private var callers: Set<Int> = emptySet()
+
+    private val levels = SecondaryLevels()
+
+    /** The NR neighbours of the last page with any, whether an NR cell was in use on it, and when they last moved between two pages of LTE alone. */
+    private var near: List<ServiceModeNrNeighbour> = emptyList()
+    private var nearOnNr = false
+    private var nearMovedAt = 0L
+
     /** Technology of the page last journaled; null while the menu gives none. */
     private var journaled: String? = null
+
+    /** When the menu was closed after [journaled]; 0 while it is open, or once that is said. */
+    private var closedAt = 0L
 
     @Volatile
     private var tail: Running? = null
@@ -101,29 +129,41 @@ internal class ShellSamsung(
             drop()
             // The closed screen's kind no longer describes what is on screen.
             lastKind = null
-            if (journaled != null) {
-                journaled = null
-                ModemJournal.add("Samsung ServiceMode closed")
-            }
+            if (journaled != null && closedAt == 0L) closedAt = clock()
             return
         }
         if (!log.rowNow) return
         ServiceModeTrace.rowHeard(clock())
         done?.let(::consume)
+        onRow()
     }
 
     /** Enriches [reading] with the freshest service mode report when exactly one SIM's serving cell matches it. */
     fun apply(reading: Reading.Cells): Reading.Cells {
         val report = fresh(reading.snapshot.takenAt) ?: return reading
-        val merge = report.mergeInto(reading, opened())
+        val merge = report.mergeInto(reading, opened(), callersOf(report), levels)
         mergedSlot = merge.slot
         ServiceModeTrace.merged(merge.slot, merge.reason)
         return merge.reading
     }
 
+    /** [reading] with the serving NR cell's own channel, which only the radio's [carriers] (by slot) name: seen on an Exynos. */
+    fun withChannels(reading: Reading.Cells, carriers: Map<Int, List<ShellCarrier>>): Reading.Cells =
+        if (lastKind == ServiceModeKind.EXYNOS_NR || lastKind == ServiceModeKind.EXYNOS_LTE) reading.withNrChannels(carriers) else reading
+
+    /**
+     * The SIMs whose call [report] shows. Its rows outlive the call's own state by a screen or two: until a screen comes
+     * without them, they stay the last caller's.
+     */
+    private fun callersOf(report: ServiceModeReport): Set<Int> {
+        callers = if (report.call == null) emptySet() else calling().ifEmpty { callers }
+        return callers
+    }
+
     fun stop() {
         tail?.stop()
         tail = null
+        callers = emptySet()
         synchronized(this) {
             log.reset()
             latest = null
@@ -131,17 +171,25 @@ internal class ShellSamsung(
             lastKind = null
             mergedSlot = null
             journaled = null
+            closedAt = 0L
         }
     }
 
+    /** Takes the screen whose rows have stopped coming, rather than waiting for the next one's. */
     @Synchronized
-    private fun settle(now: Long) {
+    fun settle(now: Long = clock()) {
         log.settle(now)?.let(::consume)
+        // Opened for the other SIM, the menu closes and is back within a second or two: no news.
+        if (closedAt != 0L && now - closedAt >= CLOSED_MS) {
+            closedAt = 0L
+            journaled = null
+            ModemJournal.add("Samsung ServiceMode closed")
+        }
     }
 
     /** One complete screen: the report it gives replaces the last; a screen without one ends the last. */
     private fun consume(screen: ServiceModeScreen) {
-        val read = ServiceModeParser.read(screen)
+        val read = ServiceModeParser.read(screen, knownUnits)
         lastKind = read.kind
         val now = clock()
         val reason = when {
@@ -158,8 +206,9 @@ internal class ShellSamsung(
             if (reason != "stale") drop()
             return
         }
-        latest = report
+        latest = report.withLiveNeighbours(now)
         heardAt = now
+        closedAt = 0L
         // One line per technology; the figures of the last screen are in [ServiceModeTrace].
         val technology = when {
             report.gsm != null -> "GSM"
@@ -171,9 +220,25 @@ internal class ShellSamsung(
             journaled = technology
             ModemJournal.add("Samsung ServiceMode: $technology")
         }
+        onScreen()
+    }
+
+    /**
+     * On LTE alone an Exynos keeps the rows of the last NR cell's neighbours for as long as it measures none: they count only
+     * once their figures have moved there, and [NEAR_MS] on.
+     */
+    private fun ServiceModeReport.withLiveNeighbours(now: Long): ServiceModeReport {
+        if (nrNeighbours.isEmpty()) return this
+        val onNr = nr != null
+        if (onNr || nearOnNr || near.isEmpty()) nearMovedAt = 0L else if (nrNeighbours != near) nearMovedAt = now
+        near = nrNeighbours
+        nearOnNr = onNr
+        return if (onNr || nearMovedAt != 0L && now - nearMovedAt < NEAR_MS) this else copy(nrNeighbours = emptyList())
     }
 
     private fun drop() {
+        near = emptyList()
+        nearMovedAt = 0L
         latest = null
         heardAt = 0L
         mergedSlot = null
@@ -218,7 +283,7 @@ internal class ShellSamsung(
         }
         report.gsm?.let { g -> if (g.rssiDbm != null) what += "RSSI" }
         when {
-            report.secondaries.values.any { it.active } || report.nrSecondaries.any { it.active } -> what += "CA"
+            report.secondaries.values.any { it.active } || report.nrSecondaries.any { it.active == true } -> what += "CA"
             report.secondaries.isNotEmpty() || report.nrSecondaries.isNotEmpty() -> what += "CA configured"
         }
         val head = if (bands.isEmpty()) "Samsung ServiceMode" else "Samsung ServiceMode: ${bands.joinToString("+")}"
@@ -233,6 +298,12 @@ internal class ShellSamsung(
 
         /** Reports older than this are dropped (the menu refreshes about every second while resumed). */
         const val FRESH_MS = 10_000L
+
+        /** A measured neighbour's figures move within this: at rest the pauses reach 40 s. */
+        const val NEAR_MS = 60_000L
+
+        /** Closed for this long, the menu is said to be closed. */
+        const val CLOSED_MS = 10_000L
 
         /** Tolerance for minor wall-clock differences between logcat epoch and System.currentTimeMillis(). */
         private const val CLOCK_SKEW_MS = 5_000L
@@ -255,4 +326,24 @@ internal class ShellSamsung(
             Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "debug.efira.samsung") == "1"
         }.getOrDefault(false)
     }
+}
+
+/**
+ * The reading with the NR PCell's or PSCell's own channel from the radio's [carriers] (by slot): on an Exynos they name the carrier's
+ * middle (373020 on a 20 MHz n3 carrier whose uplink its service mode puts on 354020), the cells the SSB.
+ */
+internal fun Reading.Cells.withNrChannels(carriers: Map<Int, List<ShellCarrier>>): Reading.Cells {
+    val told = HashMap<Int, String>()
+    val sims = snapshot.sims.map { sim ->
+        val diag = sim.diag?.takeIf { !it.ratesMeasured } ?: return@map sim
+        val pcell = diag.nr.firstOrNull { it.pcell == true && it.dlArfcn == null } ?: return@map sim
+        val own = carriers[sim.slot]?.firstOrNull { it.rat == Rat.NR && it.pci == pcell.pci && (it.primary || sim.primary?.rat == Rat.LTE) }?.arfcn ?: return@map sim
+        val halfMhz = (pcell.bandwidthMhz ?: return@map sim) / 2.0
+        // The same number: the SSB's again, not the carrier's.
+        if (own.toLong() == pcell.arfcn || abs(nrArfcnMhz(own) - nrArfcnMhz(pcell.arfcn.toInt())) >= halfMhz) return@map sim
+        val filled = diag.copy(nr = diag.nr.map { if (it === pcell) it.copy(dlArfcn = own.toLong()) else it })
+        told[sim.slot] = filled.toJson().toString()
+        sim.copy(diag = filled)
+    }
+    return if (told.isEmpty()) this else copy(snapshot = snapshot.copy(sims = sims), stats = stats + told)
 }

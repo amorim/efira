@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
@@ -74,9 +75,40 @@ internal fun TickBox(checked: Boolean, partly: Boolean = false) {
 /** Transition time for ticks and for chip frames and text. */
 private const val TICK_MS = 150
 
+/** A menu's choices that go together: their [title] over a row of [TickLabel]s. */
+@Composable
+internal fun TicksRow(title: String, ticks: @Composable RowScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 10.dp, bottom = 6.dp)) {
+        Text(title, style = AppType.sm, color = appColors.foreground, maxLines = 1, modifier = Modifier.padding(start = 6.dp, bottom = 2.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(TICKS_GAP), content = ticks)
+    }
+}
+
+/** Between two [TickLabel]s. */
+internal val TICKS_GAP = 12.dp
+
+/** A checkbox with its [label], no frame. */
+@Composable
+internal fun TickLabel(checked: Boolean, label: String, onClick: () -> Unit) {
+    val ink by animateColorAsState(if (checked) appColors.foreground else appColors.mutedForeground, tween(TICK_MS), label = "tickLabel")
+    Row(
+        Modifier.height(32.dp).pressable(onClick, shape = RoundedCornerShape(6.dp), pressedScale = 0.96f).padding(horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        TickBox(checked)
+        Text(label, style = AppType.xsMedium, color = ink, maxLines = 1)
+    }
+}
+
 /** Multi-select chip with a checkbox. */
 @Composable
-internal fun ToggleChip(active: Boolean, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ToggleChip(active: Boolean, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) =
+    ToggleChip(active, onClick, modifier) { ink -> Text(label, style = AppType.xsMedium, color = ink, maxLines = 1) }
+
+/** The chip with contents of its own, in the text colour they are given. */
+@Composable
+internal fun ToggleChip(active: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier, content: @Composable RowScope.(Color) -> Unit) {
     val colors = appColors
     val shape = RoundedCornerShape(8.dp)
     val fill by animateColorAsState(colors.primary.copy(alpha = if (!active) 0f else if (colors.isDark) 0.1f else 0.05f), tween(TICK_MS), label = "chipFill")
@@ -92,7 +124,7 @@ internal fun ToggleChip(active: Boolean, label: String, onClick: () -> Unit, mod
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         TickBox(active)
-        Text(label, style = AppType.xsMedium, color = ink, maxLines = 1)
+        content(ink)
     }
 }
 

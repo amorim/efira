@@ -116,12 +116,33 @@ data class NrVendorClues(
     val t301: Int? = null,
     val t311: Int? = null,
     val t319: Int? = null,
+    val layout: NrSib1Layout? = null,
 ) {
     val broadcastSeen: Boolean get() = targetPower != null || t300 != null
 }
 
+/** How a base station's software lays out SIB1. Operators set powers and timers, but hardly any of this. */
+data class NrSib1Layout(
+    /** SIB types as si-SchedulingInfo lists them, message by message. */
+    val sibs: List<Int>,
+    /** pdcch-ConfigCommon repeats the MIB's CORESET 0 (controlResourceSetZero). */
+    val coresetZero: Boolean,
+    /** Identities of commonSearchSpaceList. */
+    val searchSpaces: List<Int>,
+    /** pucch-GroupHopping is enabled. */
+    val pucchHopping: Boolean,
+)
+
 /**
- * Guesses an NR cell's vendor from SIB1: a point per value matching a vendor's default; the top vendor needs at least
+ * Guesses an NR cell's vendor from SIB1. Its layout ([NrSib1Layout]) comes first: it is the same in every network of a
+ * vendor, whatever values the operator sets.
+ * - Nokia lists SIB3 before SIB2 and has search spaces 1, 2 and 3: O2.de, Orange F, Free, T-Mobile US, Finnish Shared
+ *   Network.
+ * - Ericsson leaves CORESET 0 to the MIB, has search space 1 alone and enables PUCCH group hopping: Vodafone.de, EE,
+ *   Bouygues, SFR, SoftBank, NTT Docomo; AT&T, T-Mobile US and Verizon in one market.
+ * - Huawei has search spaces 1 and 8: Telekom.de, Vodafone.de.
+ *
+ * Where the layout is none of these, a point per value matching a vendor's default; the top vendor needs at least
  * [MIN_POINTS] of nine and a lead of [MIN_LEAD]. Defaults come from logs where the vendor was known otherwise:
  * - Huawei: Telekom.de and Vodafone.de SA, whose LTE cells read as Huawei ([VendorGuess]); both operators share all
  *   nine values, only operator-set fields (p-Max, PRACH configuration) differ.
@@ -145,6 +166,20 @@ object NrVendorGuess {
         Defaults(RanVendor.NOKIA, NrVendorClues(-104, 4, 20, 37, -90, 2000, 400, 3000, 400)),
     )
 
+    /** The vendor whose software lays SIB1 out so; null if none is known to. */
+    fun of(layout: NrSib1Layout): RanVendor? = with(layout) {
+        when {
+            pucchHopping && !coresetZero && searchSpaces == listOf(1) -> RanVendor.ERICSSON
+            pucchHopping || !coresetZero -> null
+            searchSpaces == listOf(1, 8) -> RanVendor.HUAWEI
+            searchSpaces.sorted() == listOf(1, 2, 3) && 3 in sibs.before(2) -> RanVendor.NOKIA
+            else -> null
+        }
+    }
+
+    /** What the list has before [value]; nothing if it lacks it. */
+    private fun List<Int>.before(value: Int): List<Int> = take(indexOf(value).coerceAtLeast(0))
+
     private fun NrVendorClues.values() = listOf(targetPower, rampingStep, transMax, ssbThreshold, pucchP0, t300, t301, t311, t319)
 
     /** Each vendor's score for [clues]: one point per matching default (missing values score nothing). */
@@ -155,6 +190,7 @@ object NrVendorGuess {
     /** The likely vendor; null if none stands out or no SIB1 was read. */
     fun of(clues: NrVendorClues): RanVendor? {
         if (!clues.broadcastSeen) return null
+        clues.layout?.let { of(it) }?.let { return it }
         val ranked = scores(clues).entries.sortedByDescending { it.value }
         val best = ranked[0]
         val next = ranked.getOrNull(1)?.value ?: 0
@@ -275,6 +311,7 @@ class VendorTracker(private val decode: (L3Message) -> AsnNode?) {
             t301 = timers.number("t301", "ms"),
             t311 = timers.number("t311", "ms"),
             t319 = timers.number("t319", "ms"),
+            layout = layoutOf(sib1),
         )
         if (!clues.broadcastSeen) return false
         var changed = false
@@ -285,6 +322,19 @@ class VendorTracker(private val decode: (L3Message) -> AsnNode?) {
             changed = true
         }
         return changed
+    }
+
+    /** Null without the initial BWPs' common settings. */
+    private fun layoutOf(sib1: AsnNode): NrSib1Layout? {
+        val pdcch = sib1.find("pdcch-ConfigCommon") ?: return null
+        val hopping = sib1.find("pucch-ConfigCommon")?.find("pucch-GroupHopping")?.value ?: return null
+        val messages = sib1.find("si-SchedulingInfo")?.child("schedulingInfoList")?.children.orEmpty()
+        return NrSib1Layout(
+            sibs = messages.flatMap { it.child("sib-MappingInfo")?.children.orEmpty() }.mapNotNull { it.child("type")?.value?.removePrefix("sibType")?.toIntOrNull() },
+            coresetZero = pdcch.find("controlResourceSetZero") != null,
+            searchSpaces = pdcch.find("commonSearchSpaceList")?.children.orEmpty().mapNotNull { it.child("searchSpaceId")?.value?.toIntOrNull() },
+            pucchHopping = hopping == "enable",
+        )
     }
 
     /** Current state by [key] and [nrKey]. */

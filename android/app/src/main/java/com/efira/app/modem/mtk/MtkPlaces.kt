@@ -8,7 +8,7 @@ import com.efira.app.modem.SimRadio
 /**
  * Where each SIM is registered, as the modem's NAS names it on change (EM 251): network, location or tracking area and
  * cell identity with the technology, but no channel or PCI. It names a serving cell that neither RRC, which names one
- * only when it changes, nor Android has named.
+ * only when it changes, nor Android has named, and the SIM's network on a cell they have.
  *
  * NAS follows RRC by up to 0.8 s after a change of cell, so an identity already seen on another cell is not given to
  * the new one.
@@ -55,8 +55,9 @@ class MtkPlaces(private val stacks: MtkStacks) {
         cell.cellId?.let { id ->
             seen[cell.rat to id] = on
             if (named?.cellId != id) return cell
-            val network = if (cell.mcc == null) named.mcc to named.mnc else cell.mcc to cell.mnc
-            return if (cell.mcc != null && cell.tac != null) cell else cell.copy(mcc = network.first, mnc = network.second, tac = cell.tac ?: named.area)
+            // On a cell several networks share, RRC and Android may name another one than the SIM is registered in.
+            return if (cell.mcc == named.mcc && cell.mnc == named.mnc && cell.tac != null) cell
+            else cell.copy(mcc = named.mcc, mnc = named.mnc, tac = cell.tac ?: named.area)
         }
         if (named == null || seen.getOrPut(named.rat to named.cellId) { on } != on) return cell
         return cell.copy(mcc = named.mcc, mnc = named.mnc, tac = named.area, cellId = named.cellId)

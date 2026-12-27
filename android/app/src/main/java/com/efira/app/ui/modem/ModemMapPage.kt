@@ -61,6 +61,7 @@ import com.efira.app.EfiraApp
 import com.efira.app.core.CellFiles
 import com.efira.app.core.FileSite
 import com.efira.app.core.GpsSource
+import com.efira.app.core.MastJoin
 import com.efira.app.core.TrackMetric
 import com.efira.app.map.FileSiteLayer
 import com.efira.app.map.MapEngine
@@ -80,10 +81,16 @@ import com.efira.app.ui.files.FileSearchButton
 import com.efira.app.ui.files.FileSearchPanel
 import com.efira.app.ui.files.FileSiteCard
 import com.efira.app.ui.files.FilesMenuSection
+import com.efira.app.ui.filters.TickLabel
+import com.efira.app.ui.filters.TicksRow
 import com.efira.app.ui.files.OpenFileSite
+import com.efira.app.ui.files.AimingSite
+import com.efira.app.ui.files.AzimuthRay
 import com.efira.app.ui.files.PlacingSite
+import com.efira.app.ui.files.SiteAimingBar
 import com.efira.app.ui.files.SitePin
 import com.efira.app.ui.files.SitePlacingBar
+import com.efira.app.ui.files.aimable
 import com.efira.app.ui.files.rememberFileActions
 import com.efira.app.ui.glass.GlassState
 import com.efira.app.ui.glass.LocalGlass
@@ -282,7 +289,7 @@ internal fun ModemMapPage(
                 val samples = shown.samplesUpTo(slot)
                 // Each dot by its technology's legend (the NR leg's in NSA, unless turned off).
                 val built = ModemTrack.build(places, samples, metric, { value, measured ->
-                    val key = LegendKey.of(levelOf(metric), measured)
+                    val key = LegendKey.of(levelOf(metric, measured), measured)
                     legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
                 }, noData, nsaLeg, nrOnly)
                 val number: ((com.efira.app.modem.Sample) -> Double?)? = if (valued) { sample -> ModemTrack.valueOf(sample, metric, nsaLeg)?.first } else null
@@ -294,7 +301,7 @@ internal fun ModemMapPage(
             val latitude = state.location?.lat ?: view.bounds?.get(1) ?: 0.0
             val beside = if (slot2 == null) null else withContext(Dispatchers.Default) {
                 val other = ModemTrack.build(shown.placesUpTo(), shown.samplesUpTo(slot2), metric, { value, measured ->
-                    val key = LegendKey.of(levelOf(metric), measured)
+                    val key = LegendKey.of(levelOf(metric, measured), measured)
                     legends2.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
                 }, noData, nsaLeg, nrOnly)
                 val metres = CAR_TRACK_ASIDE_DP * EQUATOR_METRES * kotlin.math.cos(Math.toRadians(latitude)) / (512.0 * Math.pow(2.0, zoom))
@@ -328,7 +335,7 @@ internal fun ModemMapPage(
     val fileIndex by services.cellFiles.index.collectAsStateWithLifecycle()
     LaunchedEffect(session, slot, fileIndex) {
         val naming = namings[slot] ?: return@LaunchedEffect
-        withContext(Dispatchers.Default) { naming.match(if (session?.meta?.anonymous == true) FileCellIndex.EMPTY else fileIndex) }
+        withContext(Dispatchers.Default) { naming.match(if (session?.meta?.anonymous == true) FileCellIndex.EMPTY else fileIndex, services.cellFiles.details.value) }
         naming.known().let { (found, all) -> names = found; seen = all }
     }
     val servingKey = sim?.primary?.file?.let(::mastKey)
@@ -632,11 +639,17 @@ internal fun ModemMapPage(
     }
     val fileAzimuths by cellFiles.azimuths.collectAsStateWithLifecycle()
     LaunchedEffect(engine, fileAzimuths) { engine.setFileAzimuths(fileAzimuths) }
+    val fileDetails by cellFiles.details.collectAsStateWithLifecycle()
+    LaunchedEffect(engine, fileDetails, fileIndex, fileTechs, fileHidden) {
+        engine.setFileEstimates(withContext(Dispatchers.Default) { com.efira.app.map.Sectors.estimated(fileIndex, fileDetails.values, fileTechs, fileHidden) })
+    }
     var fileOpen by remember { mutableStateOf<OpenFileSite?>(null) }
     val fileSearch = com.efira.app.ui.files.rememberFileSearch()
     var placing by remember { mutableStateOf<PlacingSite?>(null) }
+    var aiming by remember { mutableStateOf<AimingSite?>(null) }
     fun openGpsTest(open: Boolean) {
         placing = null
+        aiming = null
         gpsTest = open
         if (open) {
             cellsOpen = false
@@ -648,10 +661,13 @@ internal fun ModemMapPage(
     val searchFrom by androidx.compose.runtime.rememberUpdatedState(phone)
     // Fly once the site's card is laid out, so the map padding includes it.
     var fileFly by remember { mutableStateOf<FileSite?>(null) }
+    // The open site is about to stand elsewhere, by its card's own buttons: the map goes there with it.
+    var fileMoves by remember { mutableStateOf(false) }
     fun openFile(entry: CellFiles.Entry, index: Int, site: FileSite, found: List<com.efira.app.core.FileCell> = emptyList()) {
         fileOpen = OpenFileSite(entry, index, site, found)
         if (bareThen) told = true
         fileFly = site
+        fileMoves = false
         gpsTest = false
         host.following = false
     }
@@ -685,15 +701,28 @@ internal fun ModemMapPage(
     }
     // The site whose card opens once the map has it.
     var awaited by remember { mutableStateOf<com.efira.app.core.NodeKey?>(null) }
-    fun place(site: PlacingSite) {
+    fun onlyMap() {
         dress()
-        placing = site
         fileOpen = null
         cellsOpen = false
         gpsTest = false
         layersOpen = false
         host.following = false
         host.fitWanted = false
+    }
+    fun place(site: PlacingSite) {
+        onlyMap()
+        aiming = null
+        placing = site
+    }
+    fun aim(site: AimingSite) {
+        onlyMap()
+        placing = null
+        aiming = site
+    }
+    fun aimed(site: AimingSite) {
+        aiming = null
+        awaited = site.cells.first().node
     }
     fun placed(site: PlacingSite, there: Boolean) {
         placing = null
@@ -713,7 +742,25 @@ internal fun ModemMapPage(
         openCollected(host.collectedWanted ?: return@LaunchedEffect)
         host.collectedWanted = null
     }
-    LaunchedEffect(car != null) { if (car != null) placing = null }
+    LaunchedEffect(car != null) {
+        if (car != null) {
+            placing = null
+            aiming = null
+        }
+    }
+    DisposableEffect(engine, aiming) {
+        val site = aiming
+        if (site != null) engine.onPlaceClick = { lat, lon -> site.turnTo(lat, lon) }
+        onDispose { if (site != null) engine.onPlaceClick = null }
+    }
+    LaunchedEffect(aiming) {
+        val site = aiming ?: return@LaunchedEffect
+        // As for the pin below: once the bar is laid out.
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        snapshotFlow { bottom }.filter { it > 0 }.mapLatest { delay(FILE_FLY_SETTLE_MS) }.first()
+        while (engine.cameraPosition() == null) delay(100)
+        engine.flyTo(site.mast.lat, site.mast.lon, minZoom = AIM_ZOOM, speed = 0.9)
+    }
     DisposableEffect(engine, placing) {
         val site = placing
         if (site != null) {
@@ -753,6 +800,7 @@ internal fun ModemMapPage(
         openFile(entry, on.siteIndex, on.site)
     }
     androidx.activity.compose.BackHandler(placing != null) { placing?.let { placed(it, there = it.cell.placed) } }
+    androidx.activity.compose.BackHandler(aiming != null) { aiming?.let(::aimed) }
     // From one to another at once: a site may move as its place is worked out, with its card open.
     LaunchedEffect(engine, fileOpen) { engine.setFileSelected(fileOpen?.site) }
     DisposableEffect(engine) { onDispose { engine.setFileSelected(null) } }
@@ -765,6 +813,11 @@ internal fun ModemMapPage(
         // The file has changed, or a file has a collected site by now: the card goes on with the same site there.
         fileOpen = (if (entry != null) listOf(entry) else if (open.entry.id == FileCellIndex.OWN) keptFiles.filter { it.enabled } else emptyList())
             .firstNotNullOfOrNull { now -> now.data?.siteAs(open.site)?.let { OpenFileSite(now, it.index, it) } }
+            // Collected cells may have been put on a file's site.
+            ?: cellFiles.index.value.collected.firstOrNull { on -> open.site.cells.any { it.id == on.cell.id && it.tech == on.cell.tech } && on.cell.key.network == open.site.mcc * 1000 + open.site.mnc }
+                ?.let { on -> keptFiles.firstOrNull { it.id == on.fileId }?.let { OpenFileSite(it, on.siteIndex, on.site) } }
+        if (fileMoves) fileFly = fileOpen?.site
+        fileMoves = false
     }
     val hiddenLast = remember { arrayOf(fileHidden) }
     LaunchedEffect(fileHidden) {
@@ -909,6 +962,7 @@ internal fun ModemMapPage(
                         gpsTest = false
                         fileOpen = null
                         placing = null
+                        aiming = null
                         fileSearch.close()
                     }
                 },
@@ -971,31 +1025,67 @@ internal fun ModemMapPage(
             val lastFile = remember { arrayOf(fileShown) }
             if (fileShown != null) lastFile[0] = fileShown
             // Reads the bars' height (which changes every frame of a bar's animation) only while a panel sits on them.
-            val barsRoom = if (fileShown != null || anatel.hasCardOpen || placing != null || cellsOpen || gpsTest || searching) overBars() else overBar
+            val setting = placing != null || aiming != null
+            val barsRoom = if (fileShown != null || anatel.hasCardOpen || setting || cellsOpen || gpsTest || searching) overBars() else overBar
             val room = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - barsRoom - 8.dp - GPS_TEST_MAP_STRIP
             val panelPlace = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(start = 12.dp, end = 12.dp, bottom = barsRoom + 8.dp)
                 .then(dropped)
+            // Above the keyboard while the list's search or a site's name has it up.
+            val keyboard = with(density) { WindowInsets.ime.getBottom(this).toDp() }
+            val cellsLift = maxOf(barsRoom, keyboard)
+            // As the keyboard rises the map strip closes first, then the list gets shorter.
+            val cellsRoom = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - cellsLift - 8.dp -
+                (GPS_TEST_MAP_STRIP - (cellsLift - barsRoom)).coerceAtLeast(0.dp)
+            val cellsPlace = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(start = 12.dp, end = 12.dp, bottom = cellsLift + 8.dp)
+                .then(dropped)
             // What tells of a tapped dot or site: under the other panels, which open over it.
             if (tells) Box(Modifier.fillMaxSize().graphicsLayer { alpha = telling.value }) {
-            PanelSlot(fileShown != null, panelPlace) {
+            PanelSlot(fileShown != null, cellsPlace) {
                 val shown = lastFile[0] ?: return@PanelSlot
                 GlassBox(
                     colors.glassPanel, RoundedCornerShape(16.dp),
                     Modifier
-                        .heightIn(max = room.coerceAtLeast(GPS_TEST_MIN))
+                        // Clear of the speed under the title card, which this one is drawn under.
+                        .heightIn(max = if (keyboard > barsRoom) (cellsRoom - SPEED_ROOM).coerceAtLeast(120.dp) else room.coerceAtLeast(GPS_TEST_MIN))
                         .onGloballyPositioned { if (fileShown != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                     shadow = 8.dp,
                     cached = true,
                 ) {
-                    val collected = remember(fileIndex, shown) { fileIndex.collected.filter { it.fileId == shown.entry.id && it.site in shown.mast } }
+                    // The index has a site's new place a moment before the site is opened anew: until then the card goes by
+                    // the last one that had it as it is shown.
+                    val ofShown = remember(shown) { arrayOf(fileIndex) }
+                    val shownNow = if (shown.entry.id == FileCellIndex.OWN) fileIndex.own else fileIndex.entries.firstOrNull { it.id == shown.entry.id }
+                    if (shownNow?.data === shown.entry.data) ofShown[0] = fileIndex
+                    val index = ofShown[0]
+                    val collected = remember(index, shown) { index.collected.filter { it.fileId == shown.entry.id && it.site in shown.mast } }
                     val own = collected.filter { it.fileId == FileCellIndex.OWN }
                     val onPlace = {
                         val first = own.first()
                         place(PlacingSite(own.mapTo(LinkedHashSet()) { it.cell.nodeKey }, own.map { it.site.name }.distinct().joinToString(" · "), first.cell))
                     }
-                    FileSiteCard(shown, collected, cellFiles::setLook, onPlace.takeIf { own.isNotEmpty() }, onClose = { fileOpen = null })
+                    val nodes = remember(own) { own.mapTo(LinkedHashSet()) { it.cell.nodeKey } }
+                    val near = remember(index, shown, nodes) { if (nodes.isEmpty()) emptyList() else MastJoin.near(index, shown.site.mast, nodes) }
+                    val joined = remember(collected) { collected.filter { it.cell.joined != null } }
+                    val several = joined.distinctBy { it.cell.nodeKey }.size > 1 || joined.any { it.cell.joined == MastJoin.ON_FILE }
+                    val onApart = {
+                        fileMoves = own.isNotEmpty()
+                        cellFiles.apart(joined.mapTo(LinkedHashSet()) { it.cell.nodeKey })
+                    }
+                    FileSiteCard(
+                        shown, collected, fileDetails, near, cellFiles::setLook, onPlace.takeIf { own.isNotEmpty() },
+                        onJoin = {
+                            fileMoves = true
+                            cellFiles.join(nodes, it)
+                        },
+                        onApart.takeIf { several },
+                        onName = { name: String -> cellFiles.setName(nodes, name) }.takeIf { own.isNotEmpty() },
+                        onAim = { aim(AimingSite(shown.site.mast, shown.mast.map { it.name }.distinct().joinToString(" · "), collected, fileDetails)) }.takeIf { collected.any { it.aimable } },
+                        onClose = { fileOpen = null },
+                    )
                 }
             }
             PanelSlot(fileShown == null && anatel.hasCardOpen, panelPlace) {
@@ -1103,6 +1193,24 @@ internal fun ModemMapPage(
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)) + androidx.compose.animation.slideInVertically(tween(PANEL_IN_MS)) { -it / 2 },
                 exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
             ) { lastPlacing[0]?.let { SitePin(engine, it.network, { pin() - Offset(pageLeft.toFloat(), pageTop.toFloat()) }) } }
+            val aimingNow = aiming
+            val lastAiming = remember { arrayOf(aimingNow) }
+            if (aimingNow != null) lastAiming[0] = aimingNow
+            androidx.compose.animation.AnimatedVisibility(
+                aimingNow != null && top > 0 && bottom > top,
+                enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)), exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
+            ) {
+                // As long as the free part of the map has room for, with the handle.
+                val free = with(density) { minOf(pageEnd - pageLeft, bottom - top).toDp() }
+                lastAiming[0]?.let { AzimuthRay(engine, it, { Offset(pageLeft.toFloat(), pageTop.toFloat()) }, (free / 2 - 36.dp).coerceIn(64.dp, 150.dp)) }
+            }
+            PanelSlot(aimingNow != null, panelPlace) {
+                val site = lastAiming[0] ?: return@PanelSlot
+                SiteAimingBar(
+                    site, onSet = cellFiles::setAzimuth, onClose = { aimed(site) },
+                    Modifier.onGloballyPositioned { if (aiming != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                )
+            }
             PanelSlot(placingNow != null, panelPlace) {
                 val site = lastPlacing[0] ?: return@PanelSlot
                 SitePlacingBar(
@@ -1115,16 +1223,6 @@ internal fun ModemMapPage(
                     Modifier.onGloballyPositioned { if (placing != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                 )
             }
-            // Above the keyboard while the list's search has it up.
-            val keyboard = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-            val cellsLift = maxOf(barsRoom, keyboard)
-            // As the keyboard rises the map strip closes first, then the list gets shorter.
-            val cellsRoom = with(density) { (rootHeight - top).coerceAtLeast(0).toDp() } - cellsLift - 8.dp -
-                (GPS_TEST_MAP_STRIP - (cellsLift - barsRoom)).coerceAtLeast(0.dp)
-            val cellsPlace = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(start = 12.dp, end = 12.dp, bottom = cellsLift + 8.dp)
-                .then(dropped)
             PanelSlot(fileShown == null && cellsOpen, cellsPlace) {
                 CompositionLocalProvider(LocalPciFormat provides pciFormat, LocalNciShow provides nciShow, LocalIdFormats provides idFormats) {
                     TrackCellsPanel(
@@ -1152,13 +1250,13 @@ internal fun ModemMapPage(
                     )
                 }
             }
-            PanelSlot(fileShown == null && placing == null && !cellsOpen && searching, cellsPlace) {
+            PanelSlot(fileShown == null && !setting && !cellsOpen && searching, cellsPlace) {
                 FileSearchPanel(
                     fileSearch, keptFiles, fileTechs, fileHidden,
                     from = { searchFrom },
                     onSite = { found -> openFile(found.entry, found.index, found.site, found.cells) },
                     room = if (keyboard > barsRoom) cellsRoom.coerceAtLeast(120.dp) else cellsRoom.coerceAtLeast(GPS_TEST_MIN),
-                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && placing == null && searching && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    modifier = Modifier.onGloballyPositioned { if (fileShown == null && !setting && searching && !inShot()) bottom = it.boundsInRoot().top.toInt() },
                 )
             }
             PanelSlot(fileShown == null && !cellsOpen && !searching && gpsTest, panelPlace) {
@@ -1172,7 +1270,7 @@ internal fun ModemMapPage(
                     )
                 }
             }
-            val plain = fileShown == null && !anatel.hasCardOpen && placing == null && !cellsOpen && !gpsTest && !searching
+            val plain = fileShown == null && !anatel.hasCardOpen && !setting && !cellsOpen && !gpsTest && !searching
             var legendAt by remember { mutableStateOf(0f to 0f) }
             var buttonsAt by remember { mutableStateOf(0f to 0f) }
             // The credits line stands over the flag button, whose height animates; a panel in their place has none.
@@ -1260,7 +1358,7 @@ internal fun ModemMapPage(
                         MenuToggle(stringResource(R.string.modem_map_nsa_leg), nsaLeg, enabled = !nrOnly) { settings.modemMapNsaLeg.set(!nsaChoice) }
                         LabelsRow(values, speedDown, speedUp, settings)
                         MenuSeparator()
-                        FilesMenuSection(cellFiles, fileActions)
+                        FilesMenuSection(cellFiles, fileActions, settings.modemOnMap)
                         MenuSeparator()
                         com.efira.app.anatel.ui.AnatelMenuSection(
                             store = services.anatel,
@@ -1297,8 +1395,8 @@ internal fun ModemMapPage(
                     ) {
                         if (menuUi != null) Column {
                             IndoorMenu(menuUi, settings, onExport = {
-                                val title = if (metric == TrackMetric.CELL) indoorContext.getString(R.string.modem_map_cell) else LegendKey.of(levelOf(metric), rat).title
-                                val legend = if (metric == TrackMetric.CELL) null else legends.of(LegendKey.of(levelOf(metric), rat))
+                                val title = if (metric == TrackMetric.CELL) indoorContext.getString(R.string.modem_map_cell) else LegendKey.of(levelOf(metric, rat), rat).title
+                                val legend = if (metric == TrackMetric.CELL) null else legends.of(LegendKey.of(levelOf(metric, rat), rat))
                                 menuUi.export(title, legend, menuUi.walkCells.map(cellTitle), pinsShown)
                             }) { layersOpen = false }
                             MenuSeparator()
@@ -1348,6 +1446,12 @@ private const val CHROME_MS = 180
 /** The map's move to a place tapped while a site is put in its place, ms; and how near it starts. */
 private const val PLACE_TAP_MS = 260
 private const val PLACE_ZOOM = 17.0
+
+/** The phone's speed over the map, with the gap under it. */
+private val SPEED_ROOM = 34.dp
+
+/** Close enough to tell the streets a sector looks along. */
+private const val AIM_ZOOM = 16.0
 
 /** Panel enter and exit, ms. */
 private const val PANEL_IN_MS = 240
@@ -1400,12 +1504,16 @@ private fun MapTitleBar(
     val colors = appColors
     val fade = LocalSimFade.current
     val turn by androidx.compose.animation.core.animateFloatAsState(if (listOpen) 0f else 180f, androidx.compose.animation.core.tween(160), label = "title-chevron")
+    // A tap opens the list, so the only SIM's menu has the hold.
+    val only = onlySim(title.slots)
+    val bounds = remember { arrayOf(androidx.compose.ui.geometry.Rect.Zero) }
     // 6 dp sides plus 8 dp insets (the title's padding, the 36 dp button's own): both ends sit 14 dp in.
     Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 6.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(
             Modifier
                 .weight(1f)
-                .pressable(onTitle, shape = RoundedCornerShape(10.dp), pressedScale = 0.98f)
+                .onGloballyPositioned { bounds[0] = it.boundsInRoot() }
+                .pressable(onTitle, shape = RoundedCornerShape(10.dp), pressedScale = 0.98f, onLongClick = only?.let { open -> { open(bounds[0]) } })
                 .padding(start = 8.dp, end = 2.dp, top = 4.dp, bottom = 4.dp)
                 .then(fade?.title ?: Modifier)
                 // Grows to the page title's size while the head moves to or from the page.
@@ -1574,7 +1682,7 @@ internal fun TrackLegend(
                         if (cells.size > MAX_CELLS) Text(stringResource(R.string.modem_map_more_cells, cells.size - MAX_CELLS), style = LEGEND_TEXT, color = colors.mutedForeground)
                         if (cells.isEmpty() && trackCells.isNotEmpty()) Text(stringResource(R.string.modem_map_none_in_view), style = LEGEND_TEXT, color = colors.mutedForeground)
                     } else {
-                        val legend = legends.of(LegendKey.of(levelOf(metric), rat))
+                        val legend = legends.of(LegendKey.of(levelOf(metric, rat), rat))
                         for (index in legend.colors.indices) LegendRow(legend.colors[index], rangeText(legend, index))
                         // A rate's track is mostly grey between tests: say what grey means.
                         if (metric == TrackMetric.DOWN || metric == TrackMetric.UP) {
@@ -1599,7 +1707,7 @@ internal fun TrackLegend(
 private fun MetricChoice(metric: TrackMetric, rat: Rat, legends: Legends, picked: Boolean, onClick: () -> Unit) {
     val colors = appColors
     val strip = if (metric == TrackMetric.CELL) List(5) { Color(ModemTrack.cellColor(it)) }
-    else legends.of(LegendKey.of(levelOf(metric), rat)).colors
+    else legends.of(LegendKey.of(levelOf(metric, rat), rat)).colors
     Row(
         Modifier.fillMaxWidth().height(34.dp).pressable(onClick, shape = RoundedCornerShape(7.dp), pressedScale = 0.98f).padding(start = 8.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1618,23 +1726,27 @@ private fun MetricChoice(metric: TrackMetric, rat: Rat, legends: Legends, picked
     }
 }
 
-/** The level whose legend colours [metric] (CELL needs none; RSRP stands in). */
-internal fun levelOf(metric: TrackMetric): Level = when (metric) {
-    TrackMetric.RSRQ -> Level.RSRQ
-    TrackMetric.SINR -> Level.SINR
-    TrackMetric.RSSI -> Level.RSSI
-    TrackMetric.TX_POWER -> Level.TX_POWER
+/** The level whose legend colours [metric] on [rat]: the older RATs have their own (CELL needs none; RSRP stands in). */
+internal fun levelOf(metric: TrackMetric, rat: Rat): Level = when (metric) {
+    TrackMetric.RSRQ -> if (rat == Rat.WCDMA || rat == Rat.CDMA || rat == Rat.EVDO) Level.ECN0 else Level.RSRQ
+    TrackMetric.SINR -> if (rat == Rat.GSM) Level.C2I else Level.SINR
+    TrackMetric.RSSI -> if (rat == Rat.GSM) Level.RXLEV else Level.RSSI
+    TrackMetric.TX_POWER -> if (rat == Rat.GSM) Level.GSM_TX_POWER else Level.TX_POWER
     TrackMetric.DOWN -> Level.DOWN
     TrackMetric.UP -> Level.UP
-    TrackMetric.RSRP, TrackMetric.CELL -> Level.RSRP
+    TrackMetric.RSRP, TrackMetric.CELL -> when (rat) {
+        Rat.WCDMA -> Level.RSCP
+        Rat.GSM -> Level.RXLEV
+        else -> Level.RSRP
+    }
 }
 
 @Composable
 private fun metricTitle(metric: TrackMetric, rat: Rat): String =
-    if (metric == TrackMetric.CELL) stringResource(R.string.modem_map_cell) else LegendKey.of(levelOf(metric), rat).title
+    if (metric == TrackMetric.CELL) stringResource(R.string.modem_map_cell) else LegendKey.of(levelOf(metric, rat), rat).title
 
 private fun metricUnit(metric: TrackMetric, rat: Rat): String? =
-    if (metric == TrackMetric.CELL) null else LegendKey.of(levelOf(metric), rat).unit
+    if (metric == TrackMetric.CELL) null else LegendKey.of(levelOf(metric, rat), rat).unit
 
 @Composable
 private fun LegendRow(color: Color, text: String) {
@@ -1725,26 +1837,10 @@ private fun MenuToggle(title: String, checked: Boolean, enabled: Boolean = true,
 
 @Composable
 private fun LabelsRow(values: Boolean, down: Boolean, up: Boolean, settings: com.efira.app.core.Settings) {
-    Column(Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp, top = 10.dp, bottom = 6.dp)) {
-        Text(stringResource(R.string.modem_map_labels), style = AppType.sm, color = appColors.foreground, maxLines = 1, modifier = Modifier.padding(start = 6.dp, bottom = 2.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            LabelTick(values, stringResource(R.string.modem_map_label_values)) { settings.modemMapValues.set(!values) }
-            LabelTick(down, stringResource(R.string.modem_map_label_down)) { settings.modemMapSpeedDown.set(!down) }
-            LabelTick(up, stringResource(R.string.modem_map_label_up)) { settings.modemMapSpeedUp.set(!up) }
-        }
-    }
-}
-
-@Composable
-private fun LabelTick(checked: Boolean, label: String, onClick: () -> Unit) {
-    val ink by androidx.compose.animation.animateColorAsState(if (checked) appColors.foreground else appColors.mutedForeground, tween(150), label = "label-tick")
-    Row(
-        Modifier.height(32.dp).pressable(onClick, shape = RoundedCornerShape(6.dp), pressedScale = 0.96f).padding(horizontal = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        com.efira.app.ui.filters.TickBox(checked)
-        Text(label, style = AppType.xsMedium, color = ink, maxLines = 1)
+    TicksRow(stringResource(R.string.modem_map_labels)) {
+        TickLabel(values, stringResource(R.string.modem_map_label_values)) { settings.modemMapValues.set(!values) }
+        TickLabel(down, stringResource(R.string.modem_map_label_down)) { settings.modemMapSpeedDown.set(!down) }
+        TickLabel(up, stringResource(R.string.modem_map_label_up)) { settings.modemMapSpeedUp.set(!up) }
     }
 }
 
@@ -1857,10 +1953,11 @@ private class CellNaming {
     private val places = HashMap<Long, com.efira.app.modem.LatLon>()
 
     /** Names the cells read so far by [files], which have changed: a site may be gone, or stand elsewhere by now. */
-    fun match(files: FileCellIndex) = synchronized(this) {
+    fun match(files: FileCellIndex, details: Map<com.efira.app.core.CellKey, com.efira.app.core.CellDetails>) = synchronized(this) {
         for ((id, was) in read.entries.map { it.key to it.value }) {
-            val file = files.resolve(was.cell, FileCellIndex.networkOf(was.cell.mcc, was.cell.mnc), places[id])
-            val now = com.efira.app.modem.ResolvedCell(was.cell, file?.cell?.azimuth?.takeIf { it >= 0 }?.let { com.efira.app.modem.Azimuth(it, estimated = false) }, file)
+            val network = FileCellIndex.networkOf(was.cell.mcc, was.cell.mnc)
+            val file = files.resolve(was.cell, network, places[id])
+            val now = com.efira.app.modem.ResolvedCell(was.cell, com.efira.app.modem.Azimuth.of(file, network, details), file)
             read[id] = now
             if (file != null) named[id] = now else named -= id
         }

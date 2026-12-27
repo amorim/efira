@@ -121,13 +121,30 @@ int main(void) {
     ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
     heard_now(got, sizeof got);
     check(strstr(reply, "\"ok\":true") != NULL, "diag answered from the stream");
-    check(strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|") == 0, "AT+ARMLOG? then AT+ARMLOG=1 reach the modem");
+    check(strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|AT+SPCAPLOG=1|") == 0, "AT+ARMLOG?, AT+ARMLOG=1 and AT+SPCAPLOG=1 reach the modem");
     check(log_running && log_session.ours && access(MARKER_FILE, F_OK) == 0, "the session holds the log output, marked");
     ask("{\"cmd\":\"state\"}", reply, sizeof reply);
     check(strstr(reply, "\"mode\":\"at+log\"") != NULL && strstr(reply, "\"log\":\"/dev/null\"") != NULL, "state names the log session");
     ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
     heard_now(got, sizeof got);
     check(got[0] == '\0', "a second poll sends no AT");
+
+    /* The version answer heads the stream, in a frame of its own, once a session. */
+    ask("{\"cmd\":\"diag\",\"on\":false}", reply, sizeof reply);
+    memcpy(ver_rsp, "\xff\xff\xff\xff\x0c\0\0\0UMS1", 12);
+    ver_len = 12;
+    ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
+    uint8_t entry[STREAM_ENTRY + 24];
+    ring_get(stream_tail, entry, sizeof entry);
+    unisoc_smp_head_t vh;
+    check(strstr(reply, "\"bytes\":38") != NULL && entry[0] == KIND_UNISOC_SMP
+              && unisoc_smp_parse_head(entry + STREAM_ENTRY, 24, &vh) == 0 && vh.lcn == 1 && vh.type == 0x9D
+              && memcmp(entry + STREAM_ENTRY + 12, ver_rsp, 12) == 0,
+          "the version answer is the stream's first frame");
+    ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
+    check(stream_seq == stream_first, "it comes once");
+    ver_len = 0;
+    heard_now(got, sizeof got);
 
     /* (b) A signal ends the loop: the exit still writes AT+ARMLOG=0. */
     quit = 1;
@@ -160,7 +177,7 @@ int main(void) {
     armlog_answer = "\r\n+ARMLOG: 0\r\n\r\nOK\r\n";
     ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
     heard_now(got, sizeof got);
-    check(strstr(reply, "\"ok\":true") != NULL && strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|") == 0, "after the app let go, a new start");
+    check(strstr(reply, "\"ok\":true") != NULL && strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|AT+SPCAPLOG=1|") == 0, "after the app let go, a new start");
     finish();
     heard_now(got, sizeof got);
     check(strcmp(got, "AT+ARMLOG=0|") == 0 && access(MARKER_FILE, F_OK) != 0, "put back, marker cleared");
@@ -169,7 +186,7 @@ int main(void) {
     /* (d) The app stops polling: after STREAM_IDLE_MS the session ends and the output goes back. */
     ask("{\"cmd\":\"diag\",\"since\":0}", reply, sizeof reply);
     heard_now(got, sizeof got);
-    check(log_running && strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|") == 0, "a new session for the idle check");
+    check(log_running && strcmp(got, "AT+ARMLOG?|AT+ARMLOG=1|AT+SPCAPLOG=1|") == 0, "a new session for the idle check");
     stream_idle_check(stream_last_poll + STREAM_IDLE_MS);
     heard_now(got, sizeof got);
     check(log_running && got[0] == '\0', "polled within STREAM_IDLE_MS: the session runs on");

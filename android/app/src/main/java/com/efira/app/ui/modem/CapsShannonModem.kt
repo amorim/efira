@@ -75,7 +75,7 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
             return@Column
         }
         CapsHeading(stringResource(R.string.modem_caps_modem))
-        CapsLine(stringResource(R.string.shannon_firmware), read.baseband.ifEmpty { "–" })
+        CapsLine(stringResource(R.string.shannon_firmware), read.baseband.ifEmpty { "–" }, AsShown)
         read.ril?.let { CapsLine("RIL", it) }
         read.confpack?.let { CapsLine(stringResource(R.string.shannon_confpack), it) }
 

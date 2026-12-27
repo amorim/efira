@@ -25,6 +25,9 @@ import org.json.JSONObject
  * Stored in the log as small JSON under own codes (0x9120–0x9123), so reading a log back needs no md1_mdmlayout, and
  * mapped to the same RACH logs as Qualcomm's. The trigger reason is known only for leaving idle (0, seen on every
  * access of an attach and a service request); others stay blank.
+ *
+ * A Helio's trigger names the reason and the contention of the access before it, on either SIM. The
+ * end names its own: contended always beside an RRC request, free always after a handover with a dedicated preamble.
  */
 object MtkRach {
     const val TRIGGER = "MSG_ID_EM_EMAC_RACH_TRIGGER_IND"
@@ -107,7 +110,8 @@ object MtkRach {
                 FINISH -> {
                     val o = JSONObject()
                     byte("preamble_cnt")?.takeIf { it in 1..255 }?.let { o.put("counter", it) }
-                    byte("preamble_index")?.takeIf { it in 0..63 }?.let { o.put("preamble", it) }
+                    // Left at 0 by a Helio, also where the network had assigned another.
+                    byte("preamble_index")?.takeIf { it in 1..63 }?.let { o.put("preamble", it) }
                     byte("contention")?.let { o.put("contention", it) }
                     message.unsigned(bytes, "ra_rnti")?.takeIf { it in 1..0xFFFF }?.let { o.put("ra_rnti", it) }
                     message.unsigned(bytes, "rar_ul_grant")?.takeIf { it in 1..0xFFFFF }?.let { o.put("grant", it) }
@@ -154,6 +158,13 @@ object MtkRach {
         }
     }
 
+    /**
+     * An end record of a Helio's: some logs hold its unfilled preamble as 0. A Dimensity's 0 is real,
+     * and so is that of another modem's access in an anonymous copy, kept under this code: both have more in the record.
+     */
+    private fun ofHelio(end: JSONObject): Boolean =
+        listOf("target", "asked", "tx", "rnti", "ta").none(end::has) && end.optJSONObject("config")?.has("group_a_bytes") ?: !end.has("counter")
+
     /** Converts a log with one of the [isRach] codes into a RACH log. */
     fun log(raw: QcLogRaw): ModemLog? {
         val o = runCatching { JSONObject(String(raw.payload, Charsets.UTF_8)) }.getOrNull() ?: return null
@@ -161,12 +172,15 @@ object MtkRach {
         fun tick(of: String = "") = int("${of}frame")?.let { frame -> int("${of}subframe")?.let { RadioTick(frame, it) } }
         return when (raw.code) {
             // On Helio only reason 0 is known; a Dimensity's are Qualcomm MAC codes ("known").
-            CODE_TRIGGER -> RachTrigger(raw.number, raw.at, raw.sim, int("reason")?.takeIf { it == 0 || o.optBoolean("known") }, int("contention")?.let { it != 0 }, int("path_loss"), config(o.optJSONObject("config")), o.optBoolean("retry"))
+            CODE_TRIGGER -> RachTrigger(
+                raw.number, raw.at, raw.sim, int("reason")?.takeIf { it == 0 || o.optBoolean("known") }, int("contention")?.takeIf { o.optBoolean("known") }?.let { it != 0 },
+                int("path_loss"), config(o.optJSONObject("config")), o.optBoolean("retry"), before = o.optBoolean("before") || !o.optBoolean("known"),
+            )
             CODE_MSG2 -> RachMsg2(raw.number, raw.at, raw.sim, tick(), int("ta"), int("rnti"))
             CODE_MSG4 -> RachMsg4(raw.number, raw.at, raw.sim, tick(), if (o.has("passed")) o.optBoolean("passed") else null)
             CODE_END -> RachAttemptEnd(
                 raw.number, raw.at, raw.sim,
-                counter = int("counter"), result = int("result"), contention = int("contention")?.let { it != 0 }, preamble = int("preamble"),
+                counter = int("counter"), result = int("result"), contention = int("contention")?.let { it != 0 }, preamble = int("preamble")?.takeIf { it != 0 || !ofHelio(o) },
                 targetPower = int("target"), backoffMs = int("backoff"), temporaryRnti = int("rnti"), timingAdvance = int("ta"),
                 grant = int("grant")?.let { RachLogs.grant(it) }, grantBytes = int("grant_bytes"), uplinkEarfcn = int("ul_earfcn"),
                 txPower = int("asked"), actualTxPower = int("tx"), raRnti = int("ra_rnti"), config = config(o.optJSONObject("config")), pathLoss = int("path_loss"),

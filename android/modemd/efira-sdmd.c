@@ -3,6 +3,7 @@
  * Exynos modem, Samsung phones with an Exynos chip. GPL-3.0, like the app.
  *
  *   efira-sdmd -uid <app uid> [-name <abstract socket name>]
+ *   efira-sdmd -follow <folder>          without root, as the shell user: silent_log.h
  *
  * The modem's diagnostic monitor (DM) speaks Samsung's SDM framing over /dev/umts_dm0 (/dev/nr_dm0 where a phone has only
  * that, DM_PORTS): 0x7F, two lengths, a stamp, the direction (0xA0 to the modem, 0xA1 from it), a group (high three
@@ -12,12 +13,14 @@
  *
  * The helper decodes nothing. It starts a DM session, selects the items the app reads, and keeps what comes: the last
  * packet of every periodic item (by radio, group and command) and, in a ring, the signalling (LTE and NR RRC and NAS)
- * as it passes, with RRC fragments joined (NR, and LTE messages too long for one packet). The app asks over an
+ * as it passes, with RRC fragments joined (NR, NB-IoT, and LTE messages too long for one packet). The app asks over an
  * abstract socket, one JSON line each way, only from its own uid (SO_PEERCRED):
  *
  *   {"cmd":"version"}           → {"ok":true,"version":"1","fw":"<modem firmware>","icd":"9.0"}
  *   {"cmd":"state"}             → {"ok":true,"items":[{"r":1,"g":2,"c":25,"age":120,"hex":"…"},…]}
- *                                 (metrics, common 0xF1 / 0xF2 numbered by their first word, as g 0x81 / 0x82, c = number)
+ *                                 (metrics, common 0xF1 / 0xF2 numbered by their first word, as g 0x81 / 0x82, c = number;
+ *                                 from v66 also "quiet": ms since the modem last sent an item, "asks" and "answers": sessions
+ *                                 asked for and answered since the helper began, "dmd": the vendor's daemon runs)
  *   {"cmd":"l3","since":N}      → {"ok":true,"last":M,"msgs":[{"n":…,"t":<ms>,"k":<tick>,"r":1,"g":2,"c":82,"hex":"…"},…]}
  *                                 (k, from v34: the modem's own packet time, the u32 of its SDM header in 1/32768 s;
  *                                 a fragmented RRC message has the last fragment's)
@@ -62,20 +65,23 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "60"
+#define VERSION "71"
 #define DMD_SERVICE "DM-daemon"
 #define IDLE_MS 20000
-#define RING 256
+#define RING 1024
 #define MAX_MSG 16384
 #define MAX_ITEMS 256
 #define MAX_CLIENTS 4
 
 #include "stream_ring.h"
 #include "sip_cap.h"
+#include "ims_log.h"
 #define STREAM_IDLE_MS 20000
 #define MENU_WAIT_MS 4000
 #define MENU_QUIET_MS 40
 #define DM_ERROR_MS 100
+#define SILENT_MS 8000               /* no item this long: the session is asked for again */
+#define SILENT_MOST_MS 30000         /* ... and again, the wait doubling up to this */
 
 static int dm = -1;
 static struct sip_cap sip_cap;
@@ -86,24 +92,48 @@ static int dmd_was_running = 0;
 static volatile sig_atomic_t quit = 0;
 static char firmware[96] = "";
 static int icd_major = 0, icd_minor = 0;
+static int item_came;                /* read_dm() met an item: anything but an answer to our own commands */
+static int64_t item_at;              /* when one last came (monotonic) */
+static int64_t session_at;           /* when the session was last asked for */
+static int64_t session_wait = SILENT_MS;
+static int session_asks, session_answers;
+
+static int64_t real_mono(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Without root (silent_log.h) the log is read from the files Samsung's logger writes, and the helper's clock is the log's:
+ * the newest record's wall time, standing still between two writes of the logger for FOLLOW_HOLD_MS, or twice the time
+ * between the last two where a quiet modem fills them slower (at most FOLLOW_HOLD_MOST_MS). */
+#define FOLLOW_HOLD_MS 5000
+#define FOLLOW_HOLD_MOST_MS 20000
+static const char *follow_dir = NULL;
+static int64_t follow_newest = 0, follow_newest_real = 0, follow_hold = FOLLOW_HOLD_MS;
+static int64_t follow_now(void) {
+    if (!follow_newest) return 0;
+    int64_t pause = real_mono() - follow_newest_real;
+    return follow_newest + (pause > follow_hold ? pause - follow_hold : 0);
+}
 
 static int64_t now_ms(void) {
+    if (follow_dir) return follow_now();
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
     return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int64_t mono_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    if (follow_dir) return follow_now();
+    return real_mono();
 }
 
 /* ── Talking to the modem ─────────────────────────────────────────────── */
 
 static void send_frame(uint8_t group, uint8_t command, const uint8_t *payload, int n) {
     uint8_t b[128];
-    if (n < 0 || n > (int)sizeof b - 16) return;
+    if (dm < 0 || n < 0 || n > (int)sizeof b - 16) return;
     int inner = 2 + 3 + 4 + n + 2, i = 0;
     b[i++] = 0x7f;
     b[i++] = (inner + 3) & 0xff; b[i++] = (inner + 3) >> 8;
@@ -167,9 +197,10 @@ static void select_groups(void) {
      * RRC messages (0x54: those too long for one packet, in fragments), RACH messages, NAS EMM and ESM, and the VoLTE
      * RTP packets sent and received (without a SIM, summed below). From v24 also 0x15 L1 events (random access: trigger
      * and failure point; kept as messages, each counts) and 0x75, the modem's own RTP receive statistics in a call.
+     * From v64 also 0x81, NB-IoT RRC messages: a phone with satellite messaging is on such a cell while it uses it.
      * 0x58 (the SIM's IMSI) is not requested: the app reads the IMSI from the card. */
     static const uint8_t lte[] = {0x01, 0x02, 0x05, 0x06, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x19, 0x1b, 0x35, 0x36, 0x37,
-                                  0x38, 0x4b, 0x4c, 0x50, 0x51, 0x52, 0x54, 0x55, 0x57, 0x5a, 0x5f, 0x70, 0x71, 0x75};
+                                  0x38, 0x4b, 0x4c, 0x50, 0x51, 0x52, 0x54, 0x55, 0x57, 0x5a, 0x5f, 0x70, 0x71, 0x75, 0x81};
     if (stream_level) send_control(0x20, &all, 1);
     else select_items(0x20, lte, sizeof lte);
     /* EDGE (2G): the serving cell, the 2G neighbours (those identified with their BSIC, then the list's levels) and
@@ -205,6 +236,7 @@ static void select_groups(void) {
 }
 
 static void start_session(void) {
+    session_asks++;
     static const uint8_t trace_off[4] = {1, 0, 0, 0};
     static const uint8_t period = 3;         /* the modem's update period, the value usually requested */
     send_control(0x52, trace_off, 4);        /* trace stop */
@@ -243,8 +275,8 @@ static int dmd_running(void) {
 }
 
 static void dmd_stop(void) {
-    dmd_was_running = dmd_running();
-    if (!dmd_was_running) return;
+    if (!dmd_running()) return;
+    dmd_was_running = 1;
     if (__system_property_set("ctl.stop", DMD_SERVICE) != 0) system("/system/bin/stop " DMD_SERVICE " >/dev/null 2>&1");
     for (int i = 0; i < 60 && dmd_running(); i++) usleep(50000);
 }
@@ -328,9 +360,10 @@ static void clock_seen(uint32_t tick) {
     clock_set = 1;
 }
 
-/* RRC fragments being joined, by radio and message id: NR's (common 0x08) and LTE's long messages (LTE 0x54). */
+/* RRC fragments being joined, by radio and message id: NR's (common 0x08), LTE's long messages (LTE 0x54) and
+ * NB-IoT's (LTE 0x81). */
 typedef struct { int radio, id, total, have; int len; uint8_t data[MAX_MSG]; } Frag;
-static Frag nr_frag = {.id = -1}, lte_frag = {.id = -1}, sip_frag = {.id = -1};
+static Frag nr_frag = {.id = -1}, lte_frag = {.id = -1}, nb_frag = {.id = -1}, sip_frag = {.id = -1};
 
 static void keep_item(int key, const uint8_t *p, int n) {
     while (n > 1 && p[n - 1] == 0) n--;      /* the modem's padding */
@@ -368,7 +401,7 @@ static void keep_msg(int key, const uint8_t *p, int n) {
  * An RRC message in fragments: total fragments, this one's number (from 1), message id, channel, direction, length
  * (u16), bytes. NR RRC (common 0x08) and likewise an LTE RRC message too long for one LTE 0x52 packet (LTE 0x54: the
  * phone's UE Capability Information; older modems send their RRC ASN.1 version under 0x54, a packet under 7 bytes).
- * Kept joined, as one fragment of one.
+ * NB-IoT RRC (LTE 0x81) comes the same way. Kept joined, as one fragment of one.
  */
 static void rrc_fragment(Frag *frag, int key, int radio, const uint8_t *p, int n) {
     if (n < 7) return;
@@ -819,6 +852,7 @@ static int64_t sched_started = 0;
 
 static uint32_t rd32(const uint8_t *p) { return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24); }
 static uint32_t rd16(const uint8_t *p) { return p[0] | (p[1] << 8); }
+static void wr16(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; }
 static void wr32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 
 /*
@@ -983,9 +1017,10 @@ static void nr_phy_sinr_record(int radio, const uint8_t *b, int len) {
  * (40 bytes); 7.03 packs an element into a word (28 bytes): four signed 7-bit SINRs from the low bits, the index in
  * the top four. Item 9 ends with a word of 1 (from v44); the app takes an older
  * interface's sums only with it. Records of all carriers come mixed, and not even the
- * chains tell them apart (one n1 carrier on four chains sent as many records on two, with the same values). Summed
+ * chains tell them apart (each occasion repeats a resource on two chains; by resource: item 16 below). Summed
  * by chain count (the best chain's SINR) and reported once a second as item 9 under 0x83 (v27): the span, then for
- * 1…4 chains the element measurement count and their sum (dB). The app uses it only while there is one NR carrier.
+ * 1…4 chains the element measurement count and their sum (dB). The app uses it only while there is one NR carrier and
+ * no item 16.
  */
 typedef struct { int seen; uint32_t count[4]; int32_t sum[4]; uint32_t rx_count[4]; int32_t rx_sum[4]; } CsiSinr;
 static CsiSinr csi_sinr[3];
@@ -1014,6 +1049,137 @@ static void csi_sinr_record(int radio, const uint8_t *b, int len) {
             s->rx_sum[i] += sinr[i];
         }
     }
+}
+
+/*
+ * v65: the SINR by CSI-RS resource. 0xF1 10 names no carrier, but it comes in occasions, all records within half a
+ * millisecond: one 10 for each resource measured, one more with the first resource on two chains only, then as many 0xF1 30
+ * (CSI-RS RSRP, 22 bytes: NZP-CSI-RS-ResourceId u16 at 4, four RSRPs) in the same order. The resource, its place in its
+ * set (10's index) and its slot in the frame are what RRC configures per cell, so the app finds the carrier by them.
+ * An occasion with other counts is left out.
+ *
+ * The frame time is that of the primary cell's uplink records (0xF1 11, 21, 27; word at 4: carrier in 4 bits, SFN in 10,
+ * subframe in 4, slot in the subframe) against their header's tick: equal within a slot on interfaces 7.00 to 9.00.
+ * Their difference jumps when the primary cell changes; what was summed before then belongs to the former cells.
+ * Times are in 1/32 ms.
+ *
+ * Reported once a second as item 16 under 0x83: the span, the number of groups, then 26 bytes each: resource u16, index u8,
+ * whether the frame time was known u8, time of the record within 40 ms u16, count u16, sum of the best chain's SINR s16
+ * (dB), then for RX 0...3 four counts u16 and four sums s16.
+ */
+#define CSI_GROUPS 48
+#define CSI_GROUP_SIZE 26
+#define CSI_OCCASION 9            /* records 10 of an occasion: up to eight resources and the repeated one */
+#define CSI_TOGETHER 16           /* ticks between records of an occasion */
+#define CSI_MOST 400              /* measurements in a group, for its sums to fit 16 bits */
+#define FRAMES_PERIOD 327680      /* 1024 frames */
+#define CSI_PERIOD 1280           /* 40 ms */
+#define FRAME_CLOCK_TICKS (5 * 32768)
+typedef struct { uint16_t resource; uint8_t index, timed; int at; uint32_t count; int32_t sum; uint32_t rx_count[4]; int32_t rx_sum[4]; } CsiGroup;
+typedef struct {
+    int seen, groups;
+    CsiGroup group[CSI_GROUPS];
+    uint32_t tick;                /* the open occasion */
+    int sinrs, levels, spoilt;
+    struct { int index, chains, sinr[4]; } sinr[CSI_OCCASION];
+    uint16_t resource[CSI_OCCASION];
+    int clocked;                  /* the frame time: tick time less frame time, and the tick it was read at */
+    int32_t base;
+    uint32_t clock_tick;
+} CsiResources;
+static CsiResources csi_resources[3];
+
+static int64_t tick_time(uint32_t tick) { return (int64_t)tick * 125 / 128; }
+
+/* [value] taken into -period/2 ... period/2. */
+static int32_t around(int64_t value, int32_t period) {
+    int32_t v = (int32_t)(value % period);
+    if (v < 0) v += period;
+    return v > period / 2 ? v - period : v;
+}
+
+static void frame_clock_record(int radio, uint32_t id, const uint8_t *b, int len) {
+    if (radio < 0 || radio > 2 || len != (id == 11 ? 36 : 20)) return;
+    uint32_t w = rd32(b + 4), sfn = (w >> 4) & 0x3ff, sub = (w >> 14) & 0x0f, slot = w >> 18;
+    if ((w & 0x0f) || sub > 9 || slot > 1) return;
+    CsiResources *c = &csi_resources[radio];
+    int32_t base = (int32_t)((tick_time(packet_tick) - (int64_t)((sfn * 10 + sub) * 32 + slot * 16)) % FRAMES_PERIOD);
+    if (c->clocked && abs(around((int64_t)base - c->base, FRAMES_PERIOD)) > 38) c->groups = 0;
+    c->clocked = 1;
+    c->base = base;
+    c->clock_tick = packet_tick;
+}
+
+static void csi_occasion_close(CsiResources *c) {
+    int pairs = c->levels;
+    int whole = !c->spoilt && pairs > 0 && (c->sinrs == pairs || c->sinrs == pairs + 1);
+    int32_t age = (int32_t)(c->tick - c->clock_tick);
+    int timed = c->clocked && age > -FRAME_CLOCK_TICKS && age < FRAME_CLOCK_TICKS;
+    int at = timed ? (int)(((tick_time(c->tick) - c->base) % CSI_PERIOD + CSI_PERIOD) % CSI_PERIOD) : 0;
+    for (int k = 0; whole && k < pairs; k++) {
+        int best = -128, chains = c->sinr[k].chains;
+        for (int i = 0; i < chains; i++) if (c->sinr[k].sinr[i] > best) best = c->sinr[k].sinr[i];
+        if (!chains || best < -30 || best > 60) continue;
+        CsiGroup *g = NULL;
+        for (int i = 0; i < c->groups && !g; i++) {
+            CsiGroup *x = &c->group[i];
+            if (x->resource == c->resource[k] && x->index == c->sinr[k].index && x->timed == timed && (!timed || abs(around(x->at - at, CSI_PERIOD)) <= 16)) g = x;
+        }
+        if (!g) {
+            if (c->groups == CSI_GROUPS) continue;
+            g = &c->group[c->groups++];
+            memset(g, 0, sizeof *g);
+            g->resource = c->resource[k];
+            g->index = (uint8_t)c->sinr[k].index;
+            g->timed = (uint8_t)timed;
+        }
+        if (g->count >= CSI_MOST) continue;
+        g->at = at;
+        g->count++;
+        g->sum += best;
+        for (int i = 0; i < chains; i++) {
+            if (c->sinr[k].sinr[i] < -30 || c->sinr[k].sinr[i] > 60) continue;
+            g->rx_count[i]++;
+            g->rx_sum[i] += c->sinr[k].sinr[i];
+        }
+    }
+    c->sinrs = c->levels = c->spoilt = 0;
+}
+
+/* The record's occasion: the open one, or a new one once another time, or a SINR after the RSRPs, says so. */
+static CsiResources *csi_occasion(int radio, int sinr) {
+    CsiResources *c = &csi_resources[radio];
+    int32_t apart = (int32_t)(packet_tick - c->tick);
+    if ((c->sinrs || c->levels) && (apart > CSI_TOGETHER || apart < -CSI_TOGETHER || (sinr && c->levels))) csi_occasion_close(c);
+    if (!c->sinrs && !c->levels) c->tick = packet_tick;
+    return c;
+}
+
+static void csi_occasion_sinr(int radio, const uint8_t *b, int len) {
+    if (radio < 0 || radio > 2) return;
+    if (len != 44 && len != 40 && len != 28 && len != 24) return;
+    CsiResources *c = csi_occasion(radio, 1);
+    if (c->sinrs == CSI_OCCASION) { c->spoilt = 1; return; }
+    int packed = len == 28 || len == 24, size = packed ? 4 : 8, n = c->sinrs++;
+    memset(&c->sinr[n], 0, sizeof c->sinr[n]);
+    /* One element of the four is filled, at the resource's place in its set. */
+    for (int at = (len == 40 || len == 24) ? 8 : 12; at + size <= len && !c->sinr[n].chains; at += size) {
+        for (int i = 0; i < 4; i++) {
+            int v = packed ? (int)((rd32(b + at) >> (7 * i)) & 0x7f) : (int8_t)b[at + i];
+            if (packed && v > 63) v -= 128;
+            c->sinr[n].sinr[i] = v;
+            if (v) c->sinr[n].chains = i + 1;
+        }
+        c->sinr[n].index = packed ? (int)(rd32(b + at) >> 28) : (int)(rd32(b + at + 4) & 0xff);
+    }
+}
+
+static void csi_occasion_level(int radio, const uint8_t *b, int len) {
+    if (radio < 0 || radio > 2 || len != 22) return;
+    CsiResources *c = csi_occasion(radio, 0);
+    if (c->levels == CSI_OCCASION) { c->spoilt = 1; return; }
+    c->resource[c->levels++] = (uint16_t)rd16(b + 4);
+    c->seen = 1;
 }
 
 /* Bits a resource element carries, × 1024, by MCS: TS 38.214 table 5.1.3.1-1 (to 64QAM) and 5.1.3.1-2 (to 256QAM). */
@@ -1238,6 +1404,26 @@ static void sched_turn(int64_t mono) {
         memset(c->rx_count, 0, sizeof c->rx_count);
         memset(c->rx_sum, 0, sizeof c->rx_sum);
     }
+    /* v65: the SINR by CSI-RS resource (item 16). */
+    for (int radio = 0; radio <= 2; radio++) {
+        CsiResources *c = &csi_resources[radio];
+        if (!c->seen) continue;
+        uint8_t out[8 + CSI_GROUP_SIZE * CSI_GROUPS];
+        wr32(out, span);
+        wr32(out + 4, (uint32_t)c->groups);
+        for (int k = 0; k < c->groups; k++) {
+            const CsiGroup *g = &c->group[k];
+            uint8_t *at = out + 8 + CSI_GROUP_SIZE * k;
+            wr16(at, g->resource);
+            at[2] = g->index; at[3] = g->timed;
+            wr16(at + 4, (uint32_t)g->at);
+            wr16(at + 6, g->count);
+            wr16(at + 8, (uint32_t)g->sum);
+            for (int i = 0; i < 4; i++) { wr16(at + 10 + 2 * i, g->rx_count[i]); wr16(at + 18 + 2 * i, (uint32_t)g->rx_sum[i]); }
+        }
+        keep_item((radio << 16) | (0x83 << 8) | 16, out, 8 + CSI_GROUP_SIZE * c->groups);
+        c->groups = 0;
+    }
     /* v55: NR PHY SSB SINR (0xF1 8), best + per-antenna sums over the second (item 14). */
     for (int radio = 0; radio <= 2; radio++) {
         NrPhySinr *p = &nr_phy_sinr[radio];
@@ -1257,9 +1443,12 @@ static void sched_turn(int64_t mono) {
      * packet's size and (v41) the voice bearer's last counted window: PDUs, PDCP bytes, the RTP packets' bytes (kept
      * through silence). Sizes and bytes are whole RTP packets. Reported while packets arrive and for three seconds
      * after, so the app sees the call end. */
+    if (ims_log_wanted()) ims_log_second((rtp[0].seen && rtp[0].packets) || (rtp[1].seen && rtp[1].packets), mono_ms(), now_ms());
+    int call = 0;
     for (int sent = 0; sent < 2; sent++) {
         Rtp *r = &rtp[sent];
         if (!r->seen || r->quiet > 3) continue;
+        call = 1;
         /* The call left LTE. */
         if (r->voice_pdus && mono_ms() - r->voice_at > VOICE_GONE_MS) r->voice_pdus = r->voice_bytes = r->voice_rtp = 0;
         uint8_t out[4 * 15];
@@ -1269,6 +1458,13 @@ static void sched_turn(int64_t mono) {
         keep_item((0 << 16) | (0x83 << 8) | (sent ? 4 : 3), out, sizeof out);
         if (r->packets == 0) r->quiet++;
         r->packets = 0; r->bytes = 0; r->lost = 0;
+    }
+    /* Beside it what the IMS service logged (ims_log.h), group 0x86, 1: the codec's bandwidth (Hz) and rate (bit/s), and
+     * the round trip (ms); 0 where not told. */
+    if (call && (ims_log.band || ims_log.trip)) {
+        uint8_t out[4 * 3];
+        wr32(out, (uint32_t)ims_log.band); wr32(out + 4, (uint32_t)ims_log.rate); wr32(out + 8, (uint32_t)ims_log.trip);
+        keep_item((0x86 << 8) | 1, out, sizeof out);
     }
     /* NR uplink power per channel (PUSCH, PUCCH, SRS): the span, then for each the record count, their sum and the
      * last (dBm); then the primary cell's last rank (0: none this time), the record's layout and (v43) the primary
@@ -1377,11 +1573,15 @@ static void packet(const uint8_t *p, int n) {
     int radio = p[9] >> 5, group = p[9] & 0x1f, command = p[10];
     const uint8_t *body = p + 15;
     int len = n - 16;
+    /* A call's voice records (only in Samsung's logger's files): every 20 ms, numbered and timed by a clock of their own. */
+    if (group == 0x0c) return;
     /* An LTE RRC packet whose stated length is not its size holds bytes of something else, and a time as wrong. */
     int torn = group == 0x02 && command == 0x52 && (len < 4 || 4 + (body[2] | (body[3] << 8)) != len);
     if (!torn) clock_seen(packet_tick);
     if (group == 0x08 && command == 0x08) { menu_drawn(body, len); return; }
+    if (group != 0) item_came = 1;
     if (group == 0) {
+        if (command == 0x01) session_answers++;
         if (command == 0x01 && len > 57 && icd_major == 0) {
             /* The start answer: the firmware's name is the first field of its extra string (the rest names the IMEIs). */
             int extra = body[54];
@@ -1444,12 +1644,14 @@ static void packet(const uint8_t *p, int n) {
         /* NR random access step by step (0xF1 20 an attempt's steps, 12 the PRACH as sent, without a SIM; the C-RNTI
          * assigned): each record also goes to the ring, and the app reassembles the access. */
         if ((command == 0xf1 && (id == 20 || id == 12)) || rnti) keep_msg((radio << 16) | (0x01 << 8) | command, body, len);
+        if (command == 0xf1 && (id == 11 || id == 21 || id == 27)) frame_clock_record(radio, id, body, len);   /* v65 */
         if (wanted && command == 0xf2 && id == 28 && len > 7 && (body[7] != 0 || nr_cc(body) != 0)) keep_item((radio << 16) | (0x84 << 8) | body[7], body, len);
         else if (wanted) keep_item((radio << 16) | ((0x80 | (command & 0x0f)) << 8) | (int)id, body, len);
         else if (command == 0xf1 && (id == 3 || id == 5 || id == 6 || id == 11)) sched_record(radio, id, body, len);
         else if (command == 0xf1 && id == 1) nr_power_record(radio, body, len);
         else if (command == 0xf1 && id == 8) nr_phy_sinr_record(radio, body, len);   /* v55 */
-        else if (command == 0xf1 && id == 10) csi_sinr_record(radio, body, len);   /* v27 */
+        else if (command == 0xf1 && id == 10) { csi_sinr_record(radio, body, len); csi_occasion_sinr(radio, body, len); }   /* v27, v65 */
+        else if (command == 0xf1 && id == 30) csi_occasion_level(radio, body, len);   /* v65 */
         else if (command == 0xf1 && id == 29) nr_csi_report_record(radio, body, len);   /* v55 */
         return;
     }
@@ -1465,6 +1667,7 @@ static void packet(const uint8_t *p, int n) {
     int key = (radio << 16) | (group << 8) | command;
     if (group == 0x01 && command == 0x08) { rrc_fragment(&nr_frag, key, radio, body, len); return; }
     if (group == 0x02 && command == 0x54) { rrc_fragment(&lte_frag, key, radio, body, len); return; }
+    if (group == 0x02 && command == 0x81) { rrc_fragment(&nb_frag, key, radio, body, len); return; }   /* v64 */
     if (group == 0x01 && command == 0x06) { common_parts(&sip_frag, radio, body, len); return; }
     if (group == 0x02 && command == 0x12) lte_dl_record(radio, body, len);
     if (group == 0x02 && command == 0x13) lte_ul_record(radio, body, len);
@@ -1564,7 +1767,7 @@ static void stream_set(int level) {
 
 /* {"cmd":"diag","since":N} and {"cmd":"diag","on":false}: see the top. */
 static int write_stream(int fd, const char *line) {
-    stream_asked = mono_ms();
+    stream_asked = real_mono();
     if (strstr(line, "\"on\":false")) {
         stream_set(0);
         return write_all(fd, "{\"ok\":true,\"level\":0}\n", 23);
@@ -1778,6 +1981,30 @@ static int menu_request(int fd, const char *cmd, const char *line) {
     return 1;
 }
 
+/* "state"'s answer as of [mono], its object left open; items kept after that moment are left out (silent_log.h asks for
+ * earlier moments). Read from Samsung's logger's files, "now" is the log's moment, wall ms. */
+static void state_json(Out *o, int64_t mono) {
+    char tmp[160];
+    out_str(o, "{\"ok\":true,\"items\":[");
+    int any = 0;
+    for (int i = 0; i < item_count; i++) {
+        Item *it = &items[i];
+        if (it->at > mono) continue;
+        snprintf(tmp, sizeof tmp, "%s{\"r\":%d,\"g\":%d,\"c\":%d,\"age\":%lld,\"hex\":\"", any++ ? "," : "",
+                 it->key >> 16, (it->key >> 8) & 0xff, it->key & 0xff, (long long)(mono - it->at));
+        out_str(o, tmp);
+        out_hex(o, it->data, it->len);
+        out_str(o, "\"}");
+    }
+    snprintf(tmp, sizeof tmp, "],\"quiet\":%lld,\"asks\":%d,\"answers\":%d,\"dmd\":%s", (long long)(mono - item_at),
+             session_asks, session_answers, dmd_running() ? "true" : "false");
+    out_str(o, tmp);
+    if (follow_dir) {
+        snprintf(tmp, sizeof tmp, ",\"now\":%lld", (long long)mono);
+        out_str(o, tmp);
+    }
+}
+
 static int answer(int fd, const char *line) {
     Out o = {0};
     char tmp[160];
@@ -1788,17 +2015,8 @@ static int answer(int fd, const char *line) {
         snprintf(tmp, sizeof tmp, "{\"ok\":true,\"version\":\"%s\",\"fw\":\"%s\",\"icd\":\"%d.%d\"}\n", VERSION, firmware, icd_major, icd_minor);
         out_str(&o, tmp);
     } else if (strstr(line, "\"state\"")) {
-        int64_t mono = mono_ms();
-        out_str(&o, "{\"ok\":true,\"items\":[");
-        for (int i = 0; i < item_count; i++) {
-            Item *it = &items[i];
-            snprintf(tmp, sizeof tmp, "%s{\"r\":%d,\"g\":%d,\"c\":%d,\"age\":%lld,\"hex\":\"", i ? "," : "",
-                     it->key >> 16, (it->key >> 8) & 0xff, it->key & 0xff, (long long)(mono - it->at));
-            out_str(&o, tmp);
-            out_hex(&o, it->data, it->len);
-            out_str(&o, "\"}");
-        }
-        out_str(&o, "]}\n");
+        state_json(&o, mono_ms());
+        out_str(&o, "}\n");
     } else if (strstr(line, "\"l3\"")) {
         int64_t since = 0;
         const char *s = strstr(line, "\"since\"");
@@ -1811,8 +2029,10 @@ static int answer(int fd, const char *line) {
         for (int64_t n = first; n < next_number; n++) {
             Msg *m = &ring[n % RING];
             if (m->n != n) continue;
-            snprintf(tmp, sizeof tmp, "%s{\"n\":%lld,\"t\":%lld,\"k\":%u,\"r\":%d,\"g\":%d,\"c\":%d,\"hex\":\"", any ? "," : "",
-                     (long long)m->n, (long long)m->at, (unsigned)m->tick, m->key >> 16, (m->key >> 8) & 0xff, m->key & 0xff);
+            char tick[24] = "";
+            if (m->tick) snprintf(tick, sizeof tick, "\"k\":%u,", (unsigned)m->tick);
+            snprintf(tmp, sizeof tmp, "%s{\"n\":%lld,\"t\":%lld,%s\"r\":%d,\"g\":%d,\"c\":%d,\"hex\":\"", any ? "," : "",
+                     (long long)m->n, (long long)m->at, tick, m->key >> 16, (m->key >> 8) & 0xff, m->key & 0xff);
             out_str(&o, tmp);
             out_hex(&o, m->data, m->len);
             out_str(&o, "\"}");
@@ -1833,7 +2053,9 @@ static int answer(int fd, const char *line) {
     return r;
 }
 
-static void sdm_on_sip(int uplink, const uint8_t *msg, int len) {
+#include "silent_log.h"
+
+static void sdm_on_sip(int sim, int uplink, const uint8_t *msg, int len, int ago_ms) {
     if (sdm_sip_seen) return;
     uint8_t pkt[MAX_MSG];
     int kept = len > MAX_MSG - 7 ? MAX_MSG - 7 : len;
@@ -1845,7 +2067,34 @@ static void sdm_on_sip(int uplink, const uint8_t *msg, int len) {
     pkt[5] = 0;
     pkt[6] = 0;
     memcpy(pkt + 7, msg, (size_t)kept);
-    keep_msg((1 << 16) | (0x01 << 8) | 0x03, pkt, 7 + kept);
+    const int64_t before = next_number;
+    keep_msg((sim << 16) | (0x01 << 8) | 0x03, pkt, 7 + kept);
+    if (next_number == before) return;
+    Msg *m = &ring[before % RING];
+    m->at -= ago_ms;
+    /* Not the modem's packet: its tick is the modem clock's at that moment. The last packet's would be as old as the
+     * modem's silence. 0: no clock read yet. */
+    m->tick = clock_set ? clock_tick + (uint32_t)((m->at - clock_at) * 32768 / 1000) : 0;
+}
+
+/*
+ * A session that brings nothing is asked for again: another process stopped it, or the modem restarted and forgot it.
+ * Only items count: a modem may answer the start and send nothing after it. A restarting modem takes longer than one
+ * wait to come back and loses what is written meanwhile, so it goes on for as long as the silence, at growing waits.
+ * init may have started the vendor's daemon again by then; it would read the answers.
+ */
+static void session_watch(int64_t mono) {
+    if (item_came) {
+        item_came = 0;
+        item_at = mono;
+        session_wait = SILENT_MS;
+        return;
+    }
+    if (mono - (session_at > item_at ? session_at : item_at) < session_wait) return;
+    dmd_stop();
+    start_session();
+    session_at = mono_ms();
+    session_wait = session_wait * 2 > SILENT_MOST_MS ? SILENT_MOST_MS : session_wait * 2;
 }
 
 static void on_signal(int sig) { (void)sig; quit = 1; }
@@ -1857,8 +2106,16 @@ int main(int argc, char **argv) {
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "-uid")) app_uid = strtol(argv[i + 1], NULL, 10);
         else if (!strcmp(argv[i], "-name")) name = argv[i + 1];
+        else if (!strcmp(argv[i], "-follow")) follow_dir = argv[i + 1];
     }
-    if (app_uid < 0) { fprintf(stderr, "usage: %s -uid <app uid> [-name <socket>]\n", argv[0]); return 2; }
+    if (follow_dir) {
+        signal(SIGTERM, on_signal);
+        signal(SIGINT, on_signal);
+        signal(SIGHUP, on_signal);
+        signal(SIGPIPE, SIG_IGN);
+        return follow_main();
+    }
+    if (app_uid < 0) { fprintf(stderr, "usage: %s -uid <app uid> [-name <socket>] | -follow <folder>\n", argv[0]); return 2; }
     dm_port = first_port(DM_PORTS, DM_PORTS_N);
     if (!dm_port) { fprintf(stderr, "no Shannon DM port (%s, %s)\n", DM_PORTS[0], DM_PORTS[1]); return 3; }
 
@@ -1895,18 +2152,19 @@ int main(int argc, char **argv) {
     int line_len[MAX_CLIENTS];
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i] = -1;
     int64_t last_request = mono_ms();
-    int64_t last_data = mono_ms();
     int64_t started = mono_ms();
     int refreshed = 0;
-    int restarted = 0;
+    item_at = session_at = started;
 
     while (!quit) {
-        struct pollfd pf[4 + MAX_CLIENTS];
+        struct pollfd pf[6 + MAX_CLIENTS];
         int np = 0, pkt_i = -1, xfrm_i = -1;
         pf[np++] = (struct pollfd){dm, POLLIN, 0};
         pf[np++] = (struct pollfd){server, POLLIN, 0};
         if (sip_cap.pkt_fd >= 0) { pkt_i = np; pf[np++] = (struct pollfd){sip_cap.pkt_fd, POLLIN, 0}; }
         if (sip_cap.xfrm_fd >= 0) { xfrm_i = np; pf[np++] = (struct pollfd){sip_cap.xfrm_fd, POLLIN, 0}; }
+        if (sip_cap.links_fd >= 0) pf[np++] = (struct pollfd){sip_cap.links_fd, POLLIN, 0};
+        if (ims_log.fd >= 0) pf[np++] = (struct pollfd){ims_log.fd, POLLIN, 0};
         int clients_from = np;
         for (int i = 0; i < MAX_CLIENTS; i++) if (clients[i] >= 0) pf[np++] = (struct pollfd){clients[i], POLLIN, 0};
         int ready = poll(pf, np, menu_poll(mono_ms()));
@@ -1919,15 +2177,15 @@ int main(int argc, char **argv) {
             refreshed = 1;
         }
         if (ready < 0) { if (errno == EINTR) continue; break; }
-        if (pf[0].revents & POLLIN) { read_dm(); last_data = mono; restarted = 0; }
+        if (pf[0].revents & POLLIN) read_dm();
         /* A port in error (the modem restarts) has nothing to read and ends every poll() at once. */
         else if (pf[0].revents) usleep(DM_ERROR_MS * 1000);
+        ims_log_read();
         sip_cap_ready(&sip_cap, pkt_i >= 0 ? pf[pkt_i].revents : 0, xfrm_i >= 0 ? pf[xfrm_i].revents : 0);
         menu_poll(mono_ms());
         sched_turn(mono);
-        if (stream_level && mono - stream_asked > STREAM_IDLE_MS) stream_set(0);   /* the app stopped asking */
-        /* A session that went quiet (another process stopped it) is started again. */
-        if (mono - last_data > 8000 && !restarted) { start_session(); restarted = 1; last_data = mono; }
+        if (stream_level && real_mono() - stream_asked > STREAM_IDLE_MS) stream_set(0);   /* the app stopped asking */
+        session_watch(mono);
         if (pf[1].revents & POLLIN) {
             int fd = accept4(server, NULL, NULL, SOCK_CLOEXEC);
             if (fd >= 0) {
@@ -1978,6 +2236,7 @@ int main(int argc, char **argv) {
         static const uint8_t close_menu[4] = {0x00, 0x00, 0x00, 0x10};
         send_control(0x9a, close_menu, 4);
     }
+    ims_log_stop();
     sip_cap_close(&sip_cap);
     stop_session();
     close(dm);

@@ -91,4 +91,41 @@ class RachTrackerTest {
         assertEquals(1, tracker.of(0).size)
         assertEquals(RadioTick(39, 1), tracker.of(1).last().last!!.sent)
     }
+
+    /** A handover's order of logs: the end comes before the response and Msg3, and the response names no RNTI. */
+    @Test
+    fun aHandoversLateMessagesBelongToTheAccessThatIsOver() {
+        val tracker = RachTracker()
+        val over = RachAttemptEnd(++number, 1_000 + number, 1, 1, 0, false, 63, -104, 0, 0, 7, null, null, 1602)
+        tracker.feed(trigger(reason = 4), msg1(93, 0, 15), over)
+        tracker.feed(RachMsg2(++number, 1_000 + number, 1, RadioTick(93, 5), 1, 0), msg3(94, 1))
+        val access = tracker.of(0).single()
+        assertEquals(RachReason.HANDOVER, access.reason)
+        assertEquals(RachResult.SUCCESS, access.result)
+        val attempt = access.attempts.single()
+        assertEquals(1, attempt.timingAdvance)
+        assertNull(attempt.temporaryRnti)
+        assertEquals(5, attempt.accessDelayMs)
+        assertEquals(3, attempt.rbCount)
+        // On the clock of the cell left: the response counts, its time does not.
+        tracker.feed(trigger(reason = 4), msg1(414, 1, 15), RachAttemptEnd(++number, 1_000 + number, 1, 1, 0, false, 63, -104, 0, 0x2C22, 22, null, null, 1602))
+        tracker.feed(RachMsg2(++number, 1_000 + number, 1, RadioTick(356, 6), 22, 0))
+        assertEquals(2, tracker.of(0).size)
+        assertEquals(0x2C22, tracker.of(0).last().last!!.temporaryRnti)
+        assertNull(tracker.of(0).last().last!!.accessDelayMs)
+        // Later on it is another access's.
+        tracker.feed(RachMsg2(++number, 3_000 + number, 1, RadioTick(500, 5), 1, 0x4321))
+        assertEquals(3, tracker.of(0).size)
+        assertEquals(0x4321, tracker.of(0).last().last!!.temporaryRnti)
+    }
+
+    @Test
+    fun msg4ToldAfterTheEndBelongsToThatAccess() {
+        val tracker = RachTracker()
+        tracker.feed(trigger(), msg1(55, 1, 15), msg2(55, 5), msg3(56, 1), end(1, 0), msg4(56, 5))
+        val access = tracker.of(0).single()
+        assertEquals(RachResult.SUCCESS, access.result)
+        assertEquals(true, access.last!!.contentionPassed)
+        assertEquals(14, access.totalMs)
+    }
 }

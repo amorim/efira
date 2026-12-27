@@ -10,7 +10,8 @@ The «?» beside «My files» shows this format in the app.
 The app reads two kinds of files:
 
 - **CSV** — the format below (`.csv`, `.txt`, `.tsv`). This is the one to write.
-- **CLF** — the CellLocationFile lines other apps use (`MCCMNC;CID;LAC;RNC;lat;lon;0;label;0`), read as they are.
+- **CLF** — the CellLocationFile lines other apps use (`MCCMNC;CID;LAC;RNC;lat;lon;0;label;0`, and version 4 with the
+  technology and the azimuth), read as they are.
 
 ## CSV
 
@@ -49,6 +50,8 @@ does not know are left alone.
 | `name`    | –      | the cell's own name   | …                       | …                   | …                      |
 | `gnb_bits`| –      |                       |                         |                     | gNB ID length, 22–32 (24 if not given) |
 | `accuracy`| –⁷     | metres                | …                       | …                   | …                      |
+| `bandwidth` | –    |                       |                         | downlink width, MHz (`20`, `1.4`) | downlink width, MHz (`100`) |
+| `ports`   | –      |                       |                         | the eNB's antenna ports (1, 2, 4) | CSI-RS ports⁸ |
 
 1. `tech` takes `GSM`/`2G`, `UMTS`/`WCDMA`/`3G`, `LTE`/`4G`, `NR`/`5G`. Without the column the whole file is one
    technology if its headers say which (`earfcn`, `enb`, `eci`, `tac` → LTE; `uarfcn`, `psc`, `rnc` → UMTS;
@@ -68,12 +71,13 @@ does not know are left alone.
 7. How far off the place may be, for one that is not known for certain. From 30 m on the site is an approximate one: its
    mark is pale, its name and the distances to it have «~» before them, and its card shows the circle it stands in. The
    app writes it for the sites it places itself ([Collected cells](#collected-cells)).
+8. As the network sets them for the phone (2, 4, 8, 32): a figure of the cell's MIMO set-up, not a count of its antennas.
 
 Familiar names are read as the column they mean: `rat`, `technology`; `plmn`, `mccmnc`; `operator`, `carrier`;
 `site_name`, `site_id`, `bts`, `nodeb`; `latitude`; `longitude`, `lng`, `long`; `lac`, `tac`, `lac/tac`; `rnc`,
 `enb`, `enodeb_id`, `gnb`, `gnodeb_id`; `ci`, `cell_id`, `lcid`; `eci`, `nci`, `uc_id`, `long_cid`; `pci`, `psc`,
 `bsic`, `sc`; `arfcn`, `uarfcn`, `earfcn`, `nrarfcn`, `dl_earfcn`, `bcch`; `az`, `direction`; `cell_name`,
-`label`; `comment`, `note` for `description`. Ukrainian and Russian headers work too (`широта`, `довгота`, `азимут`, `сайт`, `назва`).
+`label`; `comment`, `note` for `description`; `bw`; `tx_ports`, `csi_ports`. Ukrainian and Russian headers work too (`широта`, `довгота`, `азимут`, `сайт`, `назва`).
 
 ### Colours and shapes
 
@@ -140,6 +144,15 @@ What tells them apart is how many of the network's other sites with that channel
 the nearest few: over 30, and the cell has a «?», as it has when another with the same channel and code is not much
 farther; over 100, and it is not named at all.
 
+A cell that gives its identity is never named by a cell of another one: if the files do not have it, it has no name and no
+line on the map, though another site may have its channel and code. It is still matched by these where the file's cell has
+no number, or the same eNB or gNB with its cells numbered otherwise (a file may not say how long its gNB numbers are).
+
+A carrier used together with the serving cell (carrier aggregation, the 5G cell of NSA) comes from the serving cell's site
+or one near it, so it is looked for around that site, not around the phone: over 5 km from it the cell has a «?» and no line
+on the map, over 10 km it is not named. While the serving cell's site is not known, the same distances are from the phone.
+This also holds in a file with few sites, where hardly any other is nearer.
+
 ### In Signaling
 
 A message names cells by channel and code too: the target of a handover, the 5G cell added to LTE, carriers added for
@@ -155,7 +168,7 @@ files are left out of it.
 With «Record new data» on (Settings → «My files»; off by default) the phone keeps what the files lack of the LTE and NR
 cells it is on: a new cell of an eNB or gNB that a file has, another PCI, channel or TAC of a cell that a file has, and
 the cells of sites that no file has ([below](#new-sites)). A new cell has the place, name, address and description of its
-site in the file; its azimuth is not known. An eNB whose cells stand more than 100 m apart is left, as is a cell that a file has as
+site in the file; its azimuth is not known until [set by hand](#names-and-azimuths-by-hand). An eNB whose cells stand more than 100 m apart is left, as is a cell that a file has as
 another network's: operators share cells. Neighbours are not collected: they are only a channel and a PCI.
 
 A cell is taken once it is certain which it is, since a modem may give the last cell's identity with the new PCI for tens
@@ -164,14 +177,50 @@ changed together and have stayed for ten seconds.
 
 The files do not change: the collected cells are a file of their own and lie over them, so a cell's new PCI names it as a
 neighbour and the old one no longer does. «Collected» lists them («PCI 585 → 711»), forgets one or all, and shares them
-as a CSV in the format above with three more columns: `status` (`new`, `changed`), `first_seen` and `last_seen`. Once a
-file that is on has a cell as it was collected, it is no longer kept apart.
+as a CSV in the format above with four more columns: `azimuth_estimate` ([below](#bandwidth-ports-and-azimuth)), `status`
+(`new`, `changed`; `known` for one the files have as it is), `first_seen` and `last_seen`. Once a
+file that is on has a cell as it was collected, it is no longer kept apart; one whose azimuth was set by hand is, until the
+file has an azimuth for it.
 
 «Merge into …» writes them into the app's own copy of the CSV their sites are in (a CLF has no place for a PCI): the PCI,
 channel and TAC into the cell's row, a new cell as a row after the first of its eNB or gNB, written the file's way. A new
 site comes at the end of the file with the most sites of its network, once its place is set by hand; an approximate one
-stays collected. All other lines stay byte for byte; a file without a column for the PCI, channel or TAC gets it after its
-own. The file it was added from is not touched: «Save a copy», there and in the file's sheet, saves the merged one.
+stays collected. An azimuth set by hand is written where the file has none; the file's own stays. All other lines stay byte
+for byte; a file without a column for the PCI, channel, TAC or azimuth gets it after its own. The bandwidth and the ports go into the rows of all cells they are known of. The file it was added from is not touched: «Save a copy», there and in the file's sheet, saves the merged one.
+
+### Bandwidth, ports and azimuth
+
+Of every LTE and NR cell it is on, one the files have as it is too, the phone also keeps the downlink bandwidth and the
+antenna ports: of LTE those the eNB sends its reference signals from, of NR the CSI-RS ports. Without root there is the
+bandwidth alone. A modem gives another cell's figure now and then, mostly past a handover, so the one it says the most is
+taken, once it leads by three readings (against what the networks' own handover messages say: right for 184 cells of 187).
+A site's card has them in its columns «BW», «Tx» and «CSI», before what the file says. They do not make a cell a changed one.
+Carriers that were only aggregated have none: the modem does not say which cells they are.
+
+Where the files have no azimuth of a cell, it is estimated: the mean direction from the site to the spots, 50 m apart, where
+the phone was on it, from 100 m to 6 km away. It is there only once these are spread over 60° or more as seen from the site:
+a road past a site shows one edge of a sector as readily as its middle. Against known azimuths it is typically 7° off, and
+was 17° at most (7 cells of 45 logs; at 30° of spread up to 67° off). A cell heard all around has none. Of a site whose place
+is approximate only spots three times as far as that may be off count.
+
+An estimate has «~» before it, in the card, under the cell's row and on the map, where its petal is paler with a dashed edge;
+on a mast the files have a direction of about there for, theirs stands alone. It gets better with every pass, and goes where
+a file has the azimuth. «Merge into …» does not write it, and in the shared CSV it is in a column of its own, which the app
+does not read. The spots, up to 40 a cell, stay in the app's own files and go with «Clear».
+
+### Names and azimuths by hand
+
+The pencil by the title of a collected site's card names it: all the eNBs and gNBs of its mast get the name, in `site` of the
+shared CSV and of the merged one, on the map and in the modem's pages. Without a name (the field left empty) they have their
+numbers. A site put on another's mast by «Merge» takes that one's name, or else gives its own; «Separate» gives each its own
+back, and a name given to the whole mast stays with one of them. Two masts of one name stay two sites here; in a file they
+are one if they stand less than 1.5 km apart ([Columns](#columns), 3). A file's sites have the file's names.
+
+«Azimuth» in the card is for the collected cells of a mast, on a file's site too, except those the file has an azimuth of. The
+ray from the mast is turned by its handle, by a tap on the map where the antenna points, or by a degree with «−» and «+».
+Below are the cells it is for: at first those of one PCI, as the bands of a sector often have, and any others by a tap.
+«Set» keeps it for them and goes on to the next cells without one; «Clear» takes it back. An azimuth set by hand counts as a
+file's: it comes before the estimate, without «~», and has a petal of its own on the map.
 
 ### New sites
 
@@ -187,11 +236,17 @@ one place a distance is a ring around it, and on a straight road the
 mirror point on the other side fits as well. The mark is in the middle of such places then, with a circle that holds them.
 While that is too wide, the list says «no place yet». A file that has the eNB or gNB takes its cells, with the file's place.
 
-«Move» in the site's card, or a tap on a cell without a place in the list, puts it where it stands: the map moves under the
-pin. From then on the place stays.
+The pencil by the coordinates in the site's card, or a tap on a cell without a place in the list, puts it where it stands:
+the map moves under the pin. From then on the place stays.
+
+Several eNBs and gNBs of one mast are placed one by one and come out up to a few hundred metres apart. «Merge» in the site's
+card lists the masts of its network nearby, up to 300 m away besides what the two places may be off, and a tap makes them
+one. Two approximate ones get one place, worked out from the distances to both, so a surer one; where those do not agree,
+the surer of the two. One set by hand, or a file's site, keeps its place and the other goes there; on a file's site the
+cells have its name and address, and «Merge into …» writes them so. «Separate» undoes it, with the places worked out anew.
 
 What the places are worked out from, up to 60 spots a site, stays in the app's own files, is not in the shared CSV, and
-goes once the place is set or the cells are forgotten.
+goes once the place is set or the cells are forgotten; of merged ones it is kept for «Separate».
 
 An eNB or gNB is taken for one mast. 1&1 in Germany (262-23) numbers up to four masts as one eNB, six cells each: there
 every six is a site («eNB 218088 (7–12)»), in the files' sites too. Where distances do not agree on one place, as they
@@ -229,3 +284,12 @@ results are back.
 Lines `MCCMNC;CID;LAC/TAC;RNC;lat;lon;0;label;0` (no header). The technology comes from the label's suffix (`_G` GSM 900,
 `_D` GSM 1800, `_U` UMTS, `_L18`, `_L21`… LTE, `_N78` NR), else from the numbers (RNC given → UMTS, CID of 65536 and more
 → LTE, otherwise GSM). The site is the label up to that suffix; `AZ: 120` in the label is the azimuth.
+
+Version 4 has more columns: `MCCMNC;CID;LAC;RNC;LAT;LON;POS-RAT;DESC;SYS;LABEL;AZI;HEIGHT;HBW;VBW;TILT;LOC`, with or
+without a line of these names first. Of them are read:
+
+- `SYS`, the technology, before the label's suffix: 1 GSM, 3 UMTS, 4 LTE, 5 NR (0 and 2: as above);
+- `AZI`, the azimuth, before the label's `AZ:`: 0–359, and 360 more for an indoor sector. −1, 360 and 720 (antennas that
+  look everywhere) are no direction, but 360 with `HBW` below 360 is an indoor sector to the north.
+
+`CID` is the whole ECI or NCI there; for UMTS either the C-Id, with `RNC` if known, or both in one number.

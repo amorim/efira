@@ -207,6 +207,39 @@ class NrFrameTest {
         assertNull(group)
     }
 
+    /** The ACK/NACK mode of an LTE connection on a TDD cell: from its start, through changes, to its end. */
+    @Test
+    fun theAckNackModeLastsAsLongAsTheConnection() {
+        var tree: AsnNode? = null
+        var number = 0L
+        val tracker = NrFrameTracker { tree }
+        fun on(name: String, vararg physical: AsnNode, full: Boolean = false, sim: Int = 1): TddAckNack? {
+            val parts = listOfNotNull(node("radioResourceConfigDedicated", node("physicalConfigDedicated", *physical)), if (full) leaf("fullConfig-r9", "true") else null)
+            tree = node("DL-DCCH-Message", *parts.toTypedArray())
+            tracker.on(L3Message(++number, 0, sim, L3Layer.LTE_RRC, false, "DL-DCCH", name, null, null, null, ByteArray(0)))
+            return tracker.snapshot()[sim - 1]?.lteAckNack
+        }
+        fun pucch(mode: String?) = node("pucch-ConfigDedicated", *listOfNotNull(node("ackNackRepetition", node("release")), mode?.let { leaf("tdd-AckNackFeedbackMode", it) }).toTypedArray())
+        val format3 = node("pucch-ConfigDedicated-v1020", node("pucch-Format-r10", node("format3-r10")))
+        val change = "RRC Connection Reconfiguration"
+        assertEquals(TddAckNack.MULTIPLEXING, on("RRC Connection Setup", pucch("multiplexing")))
+        // A change that says nothing of PUCCH keeps it; the other SIM has its own.
+        assertEquals(TddAckNack.MULTIPLEXING, on(change, node("antennaInfo")))
+        assertEquals(TddAckNack.BUNDLING, on("RRC Connection Setup", pucch("bundling"), sim = 2))
+        assertEquals(TddAckNack.MULTIPLEXING, tracker.snapshot()[0]?.lteAckNack)
+        // Format 3 for aggregated carriers ends it, a later PUCCH configuration brings one back.
+        assertNull(on(change, format3))
+        assertEquals(TddAckNack.BUNDLING, on(change, pucch("bundling")))
+        assertNull(on(change, pucch(null), format3))
+        assertEquals(TddAckNack.MULTIPLEXING, on("RRC Connection Reestablishment", pucch("multiplexing")))
+        assertNull(on(change, node("antennaInfo"), full = true))
+        on(change, pucch("multiplexing"))
+        assertNull(on("RRC Connection Release"))
+        // A connection on an FDD cell after one on a TDD cell whose end was not logged.
+        on("RRC Connection Setup", pucch("multiplexing"))
+        assertNull(on("RRC Connection Setup", node("antennaInfo")))
+    }
+
     /**
      * A handover with fullConfig and no word of the SCG ends NR-DC (docomo, n78 + n257: the modem dropped the group in
      * the same moment); one inside the SCG's own reconfiguration resets only that group's SCells.

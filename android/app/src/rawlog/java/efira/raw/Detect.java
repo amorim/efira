@@ -24,6 +24,8 @@ import java.util.zip.GZIPInputStream;
  *   "MUZ" 1A                                   muxz     MediaTek's own modem log (an MDLog folder's parts)
  *   AC CA EF 10, len, kind, xor of the three   muxraw   MediaTek logger frames (Efira's export of a Dimensity)
  *   AE CD E8 F4 AC CA                          mdmon    md_monitor traps (Efira's export of a Helio without the agent)
+ *   78 56 34 12, 12 bytes, 7E 7E 7E 7E and a frame head whose checksum is right; or two such frames in a row
+ *                                              smpraw   UNISOC SMP frames (the phone's md_*.log, or Efira's export)
  *   u32 L (16 B…64 KB), byte 4 in 1…8, "modem" in the head, no whole HDLC frame at byte 0 (a .qmdl of two SIMs begins
  *     98 01 00 00 and the SIM, and its first packet can say "modem"), then
  *     HDLC frames with good CRCs               qmdl2    Qualcomm diag_mdlog
@@ -49,7 +51,7 @@ public final class Detect {
     }
 
     public enum Kind {
-        MLOG, GZIP, EDIAG, MUXZ, MUXRAW, MDMON, QMDL2, QDSS, SDMRAW, SDM, QMDL, DLF, HDF, TRP, LOG, ISF, GPX, IDX, UNKNOWN;
+        MLOG, GZIP, EDIAG, MUXZ, MUXRAW, MDMON, SMPRAW, QMDL2, QDSS, SDMRAW, SDM, QMDL, DLF, HDF, TRP, LOG, ISF, GPX, IDX, UNKNOWN;
 
         public String word() {
             return name().toLowerCase(Locale.ROOT);
@@ -61,6 +63,7 @@ public final class Detect {
                 case QMDL, QMDL2, QDSS, DLF, HDF, EDIAG, ISF -> "qualcomm";
                 case SDMRAW, SDM -> "shannon";
                 case MUXZ, MUXRAW, MDMON -> "mediatek";
+                case SMPRAW -> "unisoc";
                 default -> null;
             };
         }
@@ -68,7 +71,7 @@ public final class Detect {
         /** A raw modem log the converter makes a modem log of. */
         public boolean raw() {
             return switch (this) {
-                case QMDL, QMDL2, QDSS, DLF, HDF, TRP, LOG, SDMRAW, SDM, MUXZ, MUXRAW, MDMON -> true;
+                case QMDL, QMDL2, QDSS, DLF, HDF, TRP, LOG, SDMRAW, SDM, MUXZ, MUXRAW, MDMON, SMPRAW -> true;
                 default -> false;
             };
         }
@@ -97,6 +100,7 @@ public final class Detect {
         if (n >= 4 && b[0] == 'M' && b[1] == 'U' && b[2] == 'Z' && b[3] == 0x1A) return Kind.MUXZ;
         if (n >= 16 && u32(b, 0) == 0x10EFCAACL && (u32(b, 0) ^ u32(b, 4) ^ u32(b, 8)) == u32(b, 12)) return Kind.MUXRAW;
         if (n >= 6 && u32(b, 0) == 0xF4E8CDAEL && u16(b, 4) == 0xCAAC) return Kind.MDMON;
+        if (UnisocRaw.is(b, n, size)) return Kind.SMPRAW;
         if (n >= 16) {
             long head = u32(b, 0);
             if (head >= 16 && head <= 65536 && head <= size && u8(b, 4) >= 1 && u8(b, 4) <= 8 && contains(b, (int) Math.min(head, n), "modem")

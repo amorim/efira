@@ -22,6 +22,7 @@ import com.efira.app.modem.qc.RachMsg4
 import com.efira.app.modem.qc.RachTrigger
 import com.efira.app.modem.qc.ShellEvent
 import com.efira.app.modem.qc.ShellLinks
+import com.efira.app.modem.qc.slight
 
 /** An event on a SIM's connection, named in the usual style (LTE_RACH_Msg1, ERRC_Connection_Setup_OK, TAU_Attempt…). */
 class ModemEvent(
@@ -76,7 +77,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
      * [modem]: an IMS call the modem's own states told of before any SIP of it (MediaTek); its INVITE, if one comes,
      * gives it [sipId].
      */
-    private class Call(val outgoing: Boolean, var tech: String, var sipId: String?, val at: Long, val modem: Boolean = false) {
+    private class Call(val outgoing: Boolean, var tech: String?, var sipId: String?, val at: Long, val modem: Boolean = false) {
         /** SIP: the INVITE got any response (stopping Timer B). */
         var answered = false
         var setup = false
@@ -108,6 +109,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         /** RRC connected; null until a message says. */
         var connected: Boolean? = null
 
+        /** When its last RRC message was, paging included. */
+        var rrcAt = Long.MIN_VALUE / 2
+
         /** When the last 5G registration request was sent. */
         var registering = Long.MIN_VALUE / 2
 
@@ -135,8 +139,8 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         /** The S-TMSI from the last connection request: a paging for it targets this SIM. */
         var tmsi: String? = null
 
-        /** The last dedicated message was NR (SA): a call now is VoNR. */
-        var onNr = false
+        /** The last dedicated message or reading was of an NR cell (SA): a call now is VoNR. Null before any. */
+        var onNr: Boolean? = null
 
         /** IMS voice registration as Android reports it, and the access the phone's last REGISTER named. */
         var ims: ImsVoice? = null
@@ -181,6 +185,13 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     @Synchronized
     fun connected(slot: Int): Boolean? = sims[slot]?.connected
 
+    /**
+     * Whether the SIM's RRC messages are heard by [at], of a source without root too (a modem log read as the shell user): they name
+     * the changes of its carriers and of the EN-DC leg. Not once none came for [SIGNALLED_MS]: that log is over.
+     */
+    @Synchronized
+    fun signalled(slot: Int, at: Long): Boolean = sims[slot]?.let { at - it.rrcAt < SIGNALLED_MS } == true
+
     /** Whether event reports arrived for the SIM; if so, they name its LTE cell selections and RAT changes. */
     @Synchronized
     fun reported(slot: Int): Boolean = sims[slot]?.reports == true
@@ -220,6 +231,12 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         }
     }
 
+    /** A reading shows the SIM on an NR cell alone ([nr]) or on LTE. */
+    @Synchronized
+    fun serving(slot: Int, nr: Boolean) {
+        sim(slot + 1).onNr = nr
+    }
+
     @Synchronized
     fun on(log: ModemLog): List<ModemEvent> {
         val out = ArrayList<ModemEvent>(1)
@@ -228,7 +245,10 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         val add = { title: String, detail: String? -> out.add(ModemEvent(log.at, log.sim - 1, title, detail?.ifEmpty { null })); Unit }
         when (log) {
             is RachLog -> access(log, add)
-            is L3Message -> message(sim(log.sim), log, add)
+            is L3Message -> {
+                if (log.layer == L3Layer.LTE_RRC || log.layer == L3Layer.NR_RRC) sim(log.sim).rrcAt = log.at
+                message(sim(log.sim), log, add)
+            }
             is DiagEvent -> eventReport(sim(log.sim), log, add)
             // Without root: the event from the radio interface's log.
             is ShellEvent -> add(log.title, log.detail)
@@ -259,14 +279,14 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 else -> continue
             }
             if (now - call.at < limit) continue
-            out.add(ModemEvent(call.at + limit, slot, call.prefix + "Failure", "${call.tech}, $why"))
+            out.add(ModemEvent(call.at + limit, slot, call.prefix + "Failure", join(call.tech, why)))
             sim.call = null
         }
     }
 
     private fun access(log: RachLog, add: (String, String?) -> Unit) {
         when (log) {
-            is RachTrigger -> add("LTE_RACH_Attempt", RachReason.of(log.reason)?.label)
+            is RachTrigger -> add("LTE_RACH_Attempt", RachReason.of(log.reason)?.label.takeUnless { log.before })
             is RachMsg1 -> add("LTE_RACH_Msg1", join(log.preamble?.let { "Preamble $it" }, log.actualTxPower?.let { "$it dBm" }))
             is RachMsg2 -> add("LTE_RACH_Msg2", log.timingAdvance?.let { "TA $it" })
             is RachMsg3 -> add("LTE_RACH_Msg3", join(log.rbCount?.let { "$it RB" }, log.mcs?.let { "MCS $it" }))
@@ -678,6 +698,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         val status = text.status
         // The phone's own access in this message; one in a message to it need not be its own.
         val access = text.access?.takeIf { up }
+        // Messages known by their first lines alone name no dialog, nor whether they register or deregister.
+        val id = text.callId ?: UNNAMED
+        if (id == UNNAMED && (text.method ?: text.cseqMethod) == "REGISTER") return
         when {
             text.method == "REGISTER" -> if (up) {
                 access?.let { sim.registeredOver = it }
@@ -686,26 +709,26 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
             status != null && text.cseqMethod == "REGISTER" -> if (!up) registered(sim, text, status, add)
             text.method == "INVITE" -> {
                 // Resent with credentials, or a re-INVITE within the call (after a handover, with the new access).
-                sim.call?.takeIf { it.sipId != null && it.sipId == text.callId }?.let { same ->
-                    if (access != null) same.tech = technology(sim, access)
+                sim.call?.takeIf { it.sipId == id && (id != UNNAMED || !text.opens(up, it.connected)) }?.let { same ->
+                    if (access != null || same.tech == null) same.tech = technology(sim, access)
                     return
                 }
                 // The modem told of the call before its SIP showed: this is its INVITE.
                 sim.call?.takeIf { it.modem && it.sipId == null && it.outgoing == up && it.ended == null }?.let { told ->
-                    told.sipId = text.callId
-                    if (access != null) told.tech = technology(sim, access)
+                    told.sipId = id
+                    if (access != null || told.tech == null) told.tech = technology(sim, access)
                     return
                 }
                 settle(sim, add)
-                val call = Call(up, technology(sim, access), text.callId, now)
+                val call = Call(up, technology(sim, access), id, now)
                 sim.call = call
                 add(call.prefix + "Attempt", call.tech)
             }
             status != null && text.cseqMethod == "INVITE" -> {
-                val call = sim.call?.takeIf { it.sipId != null && it.sipId == text.callId && up != it.outgoing } ?: return
+                val call = sim.call?.takeIf { it.sipId == id && up != it.outgoing } ?: return
                 call.answered = true
                 // An incoming INVITE names no access of the phone's; its answers do.
-                if (access != null) call.tech = technology(sim, access)
+                if (access != null || call.tech == null) call.tech = technology(sim, access)
                 when {
                     status == 183 -> if (!call.setup) {
                         call.setup = true
@@ -726,7 +749,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 }
             }
             text.method == "BYE" -> {
-                val call = sim.call?.takeIf { it.sipId != null && it.sipId == text.callId } ?: return
+                val call = sim.call?.takeIf { it.sipId == id } ?: return
                 val reason = text.header("Reason")
                 // A fault the modem already told of, which the BYE need not name (one sent for a call with no RTP).
                 val fault = call.ended?.takeIf { it.outcome != "Complete" }
@@ -735,7 +758,7 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
                 sim.call = null
             }
             text.method == "CANCEL" -> {
-                val call = sim.call?.takeIf { it.sipId != null && it.sipId == text.callId && !it.connected } ?: return
+                val call = sim.call?.takeIf { it.sipId == id && !it.connected } ?: return
                 add(call.prefix + "Failure", join(call.tech, if (up) "cancelled by the phone" else "cancelled by the network"))
                 sim.call = null
             }
@@ -793,8 +816,12 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         sim.call = null
     }
 
-    /** An IMS call's technology name ([callTechnology]) from the [access] the phone's SIP named, if it did. */
-    private fun technology(sim: Sim, access: ImsVoice?): String = callTechnology(null, access, sim.ims ?: sim.registeredOver, sim.onNr).label
+    /** An IMS call's technology name ([callTechnology]) from the [access] the phone's SIP named, if it did; null while nothing tells. */
+    private fun technology(sim: Sim, access: ImsVoice?): String? {
+        val registered = sim.ims ?: sim.registeredOver
+        val known = access != null || sim.onNr != null || registered == ImsVoice.WIFI || registered == ImsVoice.CROSS_SIM
+        return if (known) callTechnology(null, access, registered, sim.onNr == true).label else null
+    }
 
     private fun register(sim: Sim, text: SipText, add: (String, String?) -> Unit) {
         val off = text.header("Expires")?.trim() == "0" || text.header("Contact", "m")?.let { EXPIRES_ZERO.containsMatchIn(it) } == true
@@ -943,6 +970,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     }
 
     private companion object {
+        /** [Call.sipId] of a call whose SIP names no Call-ID. */
+        private const val UNNAMED = ""
+
         const val ADDITION = "Addition"
         const val MODIFY = "Modify"
         const val REMOVAL = "Removal"
@@ -969,6 +999,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
          * report by up to a second.
          */
         const val NAMED_MS = 2_000L
+
+        /** Paging alone comes every few seconds at most; a change of carriers has its RRC message a moment before. */
+        const val SIGNALLED_MS = 300_000L
         const val NAMED_KEPT = 4
 
         /** An RLF event's cause applies to the next reestablishment request within T311's maximum (30 s). */
@@ -1107,13 +1140,15 @@ object ModemEvents {
         val lteReported = reported && isNow?.rat == Rat.LTE
         // A source of carriers that came or went between the two (a text screen: opened, closed, turned to the other SIM)
         // makes the carriers known or unknown, it does not add or remove any.
-        val sourceTurned = (before.diag == null) != (now.diag == null) && (before.diag ?: now.diag)?.ratesMeasured == false
+        val knew = before.diag?.takeUnless { it.slight }
+        val knows = now.diag?.takeUnless { it.slight }
+        val sourceTurned = (knew == null) != (knows == null) && (knew ?: knows)?.ratesMeasured == false
         when {
             was != null && isNow == null -> add("No_Service_Mode", describe(was))
             was == null && isNow != null -> if (!lteReported && !named(isNow)) add("${family(isNow.rat)}_Cell_Selection", describe(isNow))
             was != null && isNow != null && was.rat != isNow.rat -> if (!reported) add("RAT_Change", "${was.rat.label} → ${isNow.rat.label}, ${describe(isNow)}")
             // An identity that comes later, or is lost, is the same cell's.
-            was != null && isNow != null && (was.pci != isNow.pci || was.arfcn != isNow.arfcn || was.cellId != null && isNow.cellId != null && was.cellId != isNow.cellId) -> when {
+            was != null && isNow != null && (!was.sameRadio(isNow) || was.cellId != null && isNow.cellId != null && was.cellId != isNow.cellId) -> when {
                 connected == true || named(isNow) -> Unit
                 connected == false -> if (!lteReported) add("${family(isNow.rat)}_Cell_Reselection", "${describe(was)} → ${describe(isNow)}")
                 // Idle or connected is unknown: neither reselection nor handover can be claimed.

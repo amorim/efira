@@ -57,10 +57,19 @@ class FileCell internal constructor(private val table: CellTable, internal val s
     val channel: Int get() = table.channel(row)
     val band: String? get() = table.band(row)
     val azimuth: Int get() = table.azimuth(row)
+
+    /** The downlink width, kHz. */
+    val widthKhz: Int get() = table.widthKhz(row)
+
+    /** LTE: antenna ports; NR: CSI-RS ports. */
+    val ports: Int get() = table.ports(row)
     val name: String get() = table.cellName(row)
 
     /** The full cell identity as a modem reports it: CI, RNC × 65536 + C-Id, ECI, NCI; −1 if unknown. */
     val id: Long get() = table.id(row)
+
+    /** It is a row of [site]'s own file. */
+    internal fun isOf(site: FileSite): Boolean = table === site.table
 
     override fun equals(other: Any?): Boolean = other is FileCell && other.table === table && other.row == row
     override fun hashCode(): Int = row
@@ -128,7 +137,7 @@ class FileSite internal constructor(internal val table: CellTable, private val a
 enum class CellFileFormat { CSV, CLF }
 
 /** What a file column is read as (docs/cell-file.md). */
-enum class CellField { TECH, MCC, MNC, PLMN, OPERATOR, SITE, ADDRESS, DESCRIPTION, LAT, LON, AREA, NODE, CELL, CID, CODE, CHANNEL, BAND, AZIMUTH, NAME, GNB_BITS, ACCURACY }
+enum class CellField { TECH, MCC, MNC, PLMN, OPERATOR, SITE, ADDRESS, DESCRIPTION, LAT, LON, AREA, NODE, CELL, CID, CODE, CHANNEL, BAND, AZIMUTH, NAME, GNB_BITS, ACCURACY, BANDWIDTH, PORTS }
 
 /** A file column, the field it maps to, and its first row's value. */
 class ColumnUse(val field: CellField, val header: String, val sample: String)
@@ -243,7 +252,11 @@ object CellFileParser {
                 val lines = CellFileLines(input, survey, progress)
                 if (!lines.next()) return CellFileData(CellFileFormat.CSV, ';', emptyList(), listOf(CellField.LAT, CellField.LON), true, 0, CellTableBuilder(0).build(), emptyMap())
                 val first = lines.text()
-                if (isClf(first)) parseClf(lines, first, survey.lines, network) else parseCsv(lines, first, survey.lines, network)
+                when {
+                    isClf(first) -> parseClf(lines, first, survey.lines, network)
+                    isClfHeader(first) && lines.next() -> parseClf(lines, lines.text(), survey.lines, network)
+                    else -> parseCsv(lines, first, survey.lines, network)
+                }
             }
         } catch (_: OutOfMemoryError) {
             throw TooManyRows(survey.lines)
@@ -296,6 +309,8 @@ object CellFileParser {
         add(CellField.NAME, "name", "cellname", "label", "назва", "название")
         add(CellField.GNB_BITS, "gnbbits", "gnblength", "gnbidlength")
         add(CellField.ACCURACY, "accuracy", "accuracym")
+        add(CellField.BANDWIDTH, "bandwidth", "bw", "dlbandwidth", "dlbw", "channelbandwidth", "bandwidthmhz", "bwmhz")
+        add(CellField.PORTS, "ports", "txports", "antennaports", "csiports", "crsports")
     }
 
     /** Headers that say which technology a file without a `tech` column is. */
@@ -435,6 +450,8 @@ object CellFileParser {
         val addressColumn = layout.columnOf(CellField.ADDRESS)
         val descriptionColumn = layout.columnOf(CellField.DESCRIPTION)
         val accuracyColumn = layout.columnOf(CellField.ACCURACY)
+        val bandwidthColumn = layout.columnOf(CellField.BANDWIDTH)
+        val portsColumn = layout.columnOf(CellField.PORTS)
 
         val table = tableFor(most)
         val bands = ChannelBands(table)
@@ -458,6 +475,7 @@ object CellFileParser {
                     address = if (fields.find(addressColumn)) table.addresses.idOf(fields.chars, fields.from, fields.to) else -1,
                     description = if (fields.find(descriptionColumn)) table.descriptions.idOf(fields.chars, fields.from, fields.to) else -1,
                     accuracy = fields.double(accuracyColumn, layout.decimalComma).let { if (it > 0) it.coerceAtMost(MOST_ACCURACY).toInt() else 0 },
+                    widthKhz = widthOf(fields.double(bandwidthColumn, layout.decimalComma)), ports = CellDetails.portsOf(fields.long(portsColumn).toInt()) ?: -1,
                     site = if (fields.find(siteColumn)) table.siteNames.idOf(fields.chars, fields.from, fields.to) else -1,
                 )
             }
@@ -470,7 +488,13 @@ object CellFileParser {
     private fun inUkraine(lat: Double, lon: Double): Boolean = lat in 44.0..52.6 && lon in 22.0..40.4
 
     /** Whole degrees from 0 to 359; −1 for none and for what is no direction (exports write 999 for an unknown one). */
-    private fun azimuthOf(degrees: Double): Int = if (degrees in -360.0..360.0) ((degrees.toInt() % 360) + 360) % 360 else -1
+    internal fun azimuthOf(degrees: Double): Int = if (degrees in -360.0..360.0) ((degrees.toInt() % 360) + 360) % 360 else -1
+
+    /** kHz of a width in MHz, or in kHz as some exports have it; −1 for none. */
+    private fun widthOf(width: Double): Int = if (width.isNaN()) -1 else CellDetails.widthOf((if (width < KILOHERTZ_FROM) width * 1000 else width).toInt()) ?: -1
+
+    /** No carrier is as many MHz wide, and none as few kHz. */
+    private const val KILOHERTZ_FROM = 1_000
 
     /** Splits a row at [separator]; a double-quoted field may contain it, and "" is an escaped quote. */
     internal fun splitRow(line: String, separator: Char): List<String> {
@@ -504,18 +528,31 @@ object CellFileParser {
 
     // ── CLF ─────────────────────────────────────────────────────────────
 
-    /** `25501;CID;LAC;RNC;lat;lon;…`: no header, PLMN first. */
+    // Columns only version 4 has: MCCMNC;CID;LAC;RNC;LAT;LON;POS-RAT;DESC;SYS;LABEL;AZI;HEIGHT;HBW;VBW;TILT;LOC. In
+    // version 3 the ninth is always 0 and the last.
+    private const val CLF_SYSTEM = 8
+    private const val CLF_AZIMUTH = 10
+    private const val CLF_BEAM_WIDTH = 12
+
+    /** `26201;CID;LAC;RNC;lat;lon;…`: PLMN first. */
     private fun isClf(line: String): Boolean {
         val parts = line.split(';')
         return parts.size >= 8 && parts[0].trim().length in 5..6 && parts[0].trim().all { it.isDigit() } && parts[1].trim().all { it.isDigit() }
     }
 
+    /** The line of column names a version 4 file may begin with. */
+    private fun isClfHeader(line: String): Boolean {
+        val names = line.split(';').map(::normalize)
+        return names.size > CLF_AZIMUTH && names[0] == "mccmnc" && names[1] == "cid" && names[CLF_SYSTEM] == "sys" && names[CLF_AZIMUTH] == "azi"
+    }
+
+    /** Reads the line [lines] is at, the [first] one with a cell, and those after it. */
     private fun parseClf(lines: CellFileLines, first: String, most: Int, network: Network?): CellFileData {
         val table = tableFor(most)
         val plmns = Known { text -> Network(text.take(3).toIntOrNull() ?: network?.mcc ?: -1, text.drop(3).toIntOrNull() ?: network?.mnc ?: -1) }
         val labels = Known { text -> clfTech(text)?.let { (tech, band) -> tech to (band?.let(table::band) ?: 0) } }
         val skipped = HashMap<SkipReason, Int>()
-        val fields = CellFileFields(8)
+        val fields = CellFileFields(CLF_BEAM_WIDTH + 1)
         var rows = 0
         do {
             rows++
@@ -530,9 +567,12 @@ object CellFileParser {
             val area = fields.long(2).toInt()
             val rnc = fields.long(3)
             val plmn = if (fields.find(0)) plmns.of(fields) else network
+            val version4 = fields.count > CLF_AZIMUTH
+            val system = if (version4) clfSystem(fields.long(CLF_SYSTEM)) else null
+            val column = if (version4) clfAzimuth(fields.double(CLF_AZIMUTH, comma = true), fields.long(CLF_BEAM_WIDTH)) else -1
             // «SITE_0001_L21, AZ: 120»: the site, the technology and band, the azimuth.
             fields.find(7)
-            val azimuth = clfAzimuth(fields.chars, fields.from, fields.to)
+            val azimuth = if (column >= 0) column else clfAzimuth(fields.chars, fields.from, fields.to)
             var comma = fields.from
             while (comma < fields.to && fields.chars[comma] != ',') comma++
             fields.narrow(fields.from, comma)
@@ -541,7 +581,7 @@ object CellFileParser {
             var mark = headEnd - 1
             while (mark >= head && fields.chars[mark] != '_') mark--
             val labelled = if (mark >= head && fields.narrow(mark + 1, headEnd)) labels.of(fields) else null
-            val tech = labelled?.first ?: when {
+            val tech = system ?: labelled?.first ?: when {
                 rnc > 0 -> CellTech.UMTS
                 cid >= 65_536 -> CellTech.LTE
                 else -> CellTech.GSM
@@ -559,12 +599,17 @@ object CellFileParser {
                     node = cid shr (36 - FileCell.DEFAULT_GNB_BITS)
                     cell = cid and ((1L shl (36 - FileCell.DEFAULT_GNB_BITS)) - 1)
                 }
-                CellTech.UMTS -> if (rnc > 0) node = rnc
+                CellTech.UMTS -> if (cid >= 65_536) {
+                    node = cid / 65_536
+                    cell = cid % 65_536
+                } else if (rnc > 0) {
+                    node = rnc
+                }
                 CellTech.GSM -> Unit
             }
             table.add(
                 tech = tech, network = table.network(plmn?.mcc ?: -1, plmn?.mnc ?: -1, operator = -1), lat = lat, lon = lon, area = area, node = node, cell = cell,
-                code = -1, channel = -1, band = labelled?.second ?: 0, azimuth = azimuth, gnbBits = FileCell.DEFAULT_GNB_BITS,
+                code = -1, channel = -1, band = labelled?.takeIf { it.first == tech }?.second ?: 0, azimuth = azimuth, gnbBits = FileCell.DEFAULT_GNB_BITS,
                 // The label is only site and band, both stored already; keeping a full plan's labels wastes memory.
                 name = if (labelled != null || site < 0) null else table.siteNames[site], site = site,
             )
@@ -572,8 +617,28 @@ object CellFileParser {
         val sample = first.split(';')
         val columns = listOf(
             CellField.PLMN to 0, CellField.CID to 1, CellField.AREA to 2, CellField.NODE to 3, CellField.LAT to 4, CellField.LON to 5, CellField.NAME to 7,
-        ).map { (field, at) -> ColumnUse(field, "${at + 1}", sample.getOrNull(at).orEmpty()) }
+            CellField.TECH to CLF_SYSTEM, CellField.AZIMUTH to CLF_AZIMUTH,
+        ).filter { (_, at) -> at < CLF_SYSTEM || sample.size > CLF_AZIMUTH }.map { (field, at) -> ColumnUse(field, "${at + 1}", sample.getOrNull(at).orEmpty()) }
         return CellFileData(CellFileFormat.CLF, ';', columns, emptyList(), false, rows, table.build(), skipped)
+    }
+
+    /** The technology of version 4's radio system; null for 0 (unknown) and 2 (CDMA). */
+    private fun clfSystem(system: Long): CellTech? = when (system) {
+        1L -> CellTech.GSM
+        3L -> CellTech.UMTS
+        4L -> CellTech.LTE
+        5L -> CellTech.NR
+        else -> null
+    }
+
+    /**
+     * Version 4's azimuth, −1 for none: 0–359 outdoors, 360 more for an indoor sector. 360 and 720 are omnidirectional
+     * antennas; 360 with a [beamWidth] below 360° is the indoor sector that looks north.
+     */
+    private fun clfAzimuth(degrees: Double, beamWidth: Long): Int = when {
+        degrees == 360.0 -> if (beamWidth in 1..359) 0 else -1
+        degrees >= 0 && degrees < 720 -> degrees.toInt() % 360
+        else -> -1
     }
 
     /** The degrees after the first «AZ:» with a number, −1 if there is none. */

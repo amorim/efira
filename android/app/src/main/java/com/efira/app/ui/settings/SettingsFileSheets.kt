@@ -33,9 +33,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.core.CellFiles
+import com.efira.app.core.HighlightPlace
 import com.efira.app.core.SettingsFile
 import com.efira.app.core.SettingsFile.Part
 import com.efira.app.links.ShareLink
+import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.speedtest.openSentScripts
 import com.efira.app.ui.speedtest.readText
@@ -52,9 +54,10 @@ import java.io.File
  * the last change or to defaults. Each part is picked separately.
  */
 @Composable
-internal fun BackupGroup(services: EfiraApp.Services) {
+internal fun BackupRow(services: EfiraApp.Services) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    var open by remember { mutableStateOf(false) }
     var exporting by remember { mutableStateOf(false) }
     var resetting by remember { mutableStateOf(false) }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -70,13 +73,42 @@ internal fun BackupGroup(services: EfiraApp.Services) {
             }
         }
     }
-    SettingsGroup(stringResource(R.string.settings_file_title)) {
-        SettingsRow(stringResource(R.string.settings_file_export), plain(stringResource(R.string.settings_file_export_hint)), onClick = { exporting = true }, icon = R.drawable.ic_upload)
-        SettingsRow(
-            stringResource(R.string.settings_file_import), plain(stringResource(R.string.settings_file_import_hint)), icon = R.drawable.ic_download,
-            onClick = { runCatching { pick.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "*/*")) } },
+    SettingsRow(
+        stringResource(R.string.settings_file_title), plain(stringResource(R.string.settings_file_hint)), onClick = { open = true },
+        trailing = { AppIcon(R.drawable.ic_arrow_right, tint = appColors.mutedForeground, size = 15.dp) },
+    )
+    GlassModalSheet(open, { open = false }, cornerRadius = 14.dp) {
+        Text(
+            stringResource(R.string.settings_file_title), style = AppType.base.copy(fontWeight = FontWeight(500)), color = appColors.foreground,
+            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp),
         )
-        SettingsRow(stringResource(R.string.settings_file_reset), plain(stringResource(R.string.settings_file_reset_hint)), onClick = { resetting = true }, icon = R.drawable.ic_undo)
+        Hairline(appColors.border)
+        // Each opens in this sheet's place.
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(12.dp)) {
+            CardRows {
+                SettingsRow(
+                    stringResource(R.string.settings_file_export), plain(stringResource(R.string.settings_file_export_hint)), icon = R.drawable.ic_upload,
+                    onClick = {
+                        open = false
+                        exporting = true
+                    },
+                )
+                SettingsRow(
+                    stringResource(R.string.settings_file_import), plain(stringResource(R.string.settings_file_import_hint)), icon = R.drawable.ic_download,
+                    onClick = {
+                        open = false
+                        runCatching { pick.launch(arrayOf("application/json", "text/plain", "application/octet-stream", "*/*")) }
+                    },
+                )
+                SettingsRow(
+                    stringResource(R.string.settings_file_reset), plain(stringResource(R.string.settings_file_reset_hint)), icon = R.drawable.ic_undo,
+                    onClick = {
+                        open = false
+                        resetting = true
+                    },
+                )
+            }
+        }
     }
     ExportSheet(exporting, { exporting = false }, services)
     ResetSheet(resetting, { resetting = false }, services)
@@ -439,28 +471,32 @@ private fun affects(part: Part, keys: Set<String>, file: SettingsFile.Parsed, ow
 
 /** Customization sections by their keys. */
 private val CUSTOMIZATION_AREAS: List<Pair<Int, Set<String>>> = listOf(
-    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice"),
-    R.string.customize_ids to setOf("pciFormat", "nrCellIdFormat", "gnbLength", "tacFormat", "lteCellIdFormat", "wcdmaLacFormat", "wcdmaCellIdFormat", "gsmLacFormat", "gsmCellIdFormat"),
-    R.string.customize_cells to setOf("modemCellsHead", "modemRowsNrNsa", "modemRowsNrSa", "modemRowsLte", "modemRowsOlder", "modemDenseRows", "modemServingShade", "modemSameCellBeams"),
-    R.string.customize_ca to setOf("modemCaLayout", "modemSccInk"),
-    R.string.customize_chart to setOf("modemChartLine", "modemChartFill", "modemChartSpan"),
+    R.string.customize_cells to setOf(
+        "modemCellsHead", "modemRowsNrNsa", "modemRowsNrSa", "modemRowsLte", "modemRowsOlder", "modemDenseRows", "modemServingShade", "modemSameCellBeams",
+        "pciFormat", "nrCellIdFormat", "gnbLength", "tacFormat", "lteCellIdFormat", "wcdmaLacFormat", "wcdmaCellIdFormat", "gsmLacFormat", "gsmCellIdFormat",
+    ),
+    R.string.customize_ca to setOf("modemCaLayout", "modemCaColumns", "modemSccInk"),
+    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice", "modemChartLine", "modemChartFill", "modemChartSpan"),
+    R.string.customize_colours to setOf("modemHighlights", "modemLegends") + HighlightPlace.entries.map { it.key },
     R.string.customize_lists to setOf("modemListOrder", "modemSignallingHints", "modemSignallingHeaders", "modemSignallingFollow", "modemMessagePane", "modemMessageBytes", "modemSignallingHidden", "modemSignallingTemplates"),
-    R.string.customize_legend to setOf("modemLegends"),
     R.string.page_order_title to setOf("modemPageOrder"),
     R.string.settings_file_area_size to setOf("modemScale", "modemMessageZoom"),
 )
 
-/** Settings groups by their keys. */
+/** Settings by where they are, by their keys. */
 private val SETTINGS_AREAS: List<Pair<Int, Set<String>>> = listOf(
-    R.string.set_group_appearance to setOf("theme", "glass", "splashAnimation"),
+    R.string.set_group_display to setOf("theme", "glass", "splashAnimation", "barButtonRight", "keepScreenOn"),
     R.string.nav_modem_map to setOf(
         "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
         "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapNrOnly", "modemMapMetric", "indoorPins", CellFiles.LOOKS,
     ),
-    R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemRawDiagLevel"),
-    R.string.settings_file_area_location to setOf("modemGps", "gpsGuard"),
-    R.string.set_group_battery to setOf("locationAlways", "keepScreenOn"),
+    R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemMtkLog", "modemSamsungLog", "modemRawDiagLevel", "shannonMenuOverPort"),
+    R.string.settings_file_area_location to setOf("modemGps", "gpsGuard", "locationAlways"),
+    R.string.car_title to setOf("carVoice", "carMap", "carStation", "carBands", "carBothSims", "carCourseUp", "carMark", "carSummary"),
     R.string.set_group_privacy to setOf("hiddenIds", "hiddenIdsInScreenshots", "modemShareAnonymous"),
+    R.string.set_group_screenshots to setOf(
+        "screenshotButton", "screenshotFullPage", "screenshotTrim", "screenshotCaption", "screenshotHideReplay", "screenshotHideSpeedTest", "screenshotHideScript",
+    ),
     R.string.update_title to setOf("autoUpdate", "autoInstall"),
 )
 

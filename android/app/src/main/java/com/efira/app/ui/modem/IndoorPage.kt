@@ -450,7 +450,7 @@ internal fun rememberIndoorUi(
             fun colorOf(sample: Sample): Int {
                 if (metric == TrackMetric.CELL) return sample.cellId?.let { order[it] }?.let(ModemTrack::cellColor) ?: noData
                 val (value, rat) = ModemTrack.valueOf(sample, metric, nsaLeg) ?: return noData
-                val key = LegendKey.of(levelOf(metric), rat)
+                val key = LegendKey.of(levelOf(metric, rat), rat)
                 return legends.of(key).color(value, betterUp = !key.level.worseUp).toArgb()
             }
             // Cells are ordered over every reading, so their colours stay put when NR-only hides some dots.

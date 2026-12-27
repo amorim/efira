@@ -80,14 +80,16 @@ object NciSplit {
      */
     fun ofSib1(tree: AsnNode): List<Sib1Identity> {
         val list = tree.find("plmn-IdentityInfoList") ?: return emptyList()
+        var country: String? = null
         return list.children.flatMap { entry ->
             val nci = entry.children.firstOrNull { it.name == "cellIdentity" }?.value?.let(::bitString36)
             val length = entry.children.firstOrNull { it.name == "gNB-ID-Length-r17" }?.value?.toIntOrNull()?.takeIf { it in LENGTHS }
             val plmns = entry.children.firstOrNull { it.name == "plmn-IdentityList" }?.children.orEmpty()
             plmns.mapNotNull { plmn ->
-                val mcc = plmn.children.firstOrNull { it.name == "mcc" }?.children?.joinToString("") { it.value.orEmpty() }
+                // A network without an MCC has that of the one before it (38.331, PLMN-Identity).
+                val mcc = plmn.children.firstOrNull { it.name == "mcc" }?.children?.joinToString("") { it.value.orEmpty() }?.ifEmpty { null } ?: country
+                country = mcc
                 val mnc = plmn.children.firstOrNull { it.name == "mnc" }?.children?.joinToString("") { it.value.orEmpty() }
-                // A PLMN without an MCC takes the previous one's (TS 38.331); skipped for simplicity.
                 if (mcc.isNullOrEmpty() || mnc.isNullOrEmpty()) null else Sib1Identity(mcc, mnc, nci, length)
             }
         }

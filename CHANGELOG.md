@@ -1,5 +1,55 @@
 # What's new in Efira for Android
 
+## v1.9-beta (1826) · 2026-12-26
+
+- Modem log without root (Shizuku), MediaTek: carriers, neighbours, speeds, RACH, sessions, calls and Signalling from the phone's own logger, on Dimensity and Helio (Xiaomi/Samsung/vivo); also Info → Modem and NVRAM (Xiaomi).
+- Modem log without root (Shizuku), Samsung with Exynos/Snapdragon: carriers, speeds, MCS, power, Signalling and calls, live from Samsung's own logger.
+- UNISOC without root (Shizuku): both SIMs on 5G SA / NSA, LTE and 2G — speeds, MCS, RB, CQI, rank, power, RACH, sessions, VoLTE / VoNR calls, Info and CA combinations.
+- UNISOC: modem logs open in the app (.smpraw, md_*.log).
+- Motorola without root (Shizuku): 5G carriers, LTE transmit power, RRC state and call codec; on Snapdragon also RRC and SIP events and RACH.
+- Samsung without root, *#0011#: real SS-RSRP and SS-RSRQ, BLER, DRX and BWP on Exynos, LTE and 5G SCells in NSA, Timing Advance in 2G.
+- Samsung without root: a call's SIP messages in Signalling; on Wi-Fi calls also codec, packets, loss and jitter.
+- Without root: readings up to four times a second where the modem can send them (Options → Refresh interval).
+- Forcing without root: NR mode on Xiaomi.
+- Forcing: «Find 2G channels» and a lock to E-GSM right from LTE or 5G; up to 20 GSM channels on Qualcomm with root.
+- Forcing: cells no longer jump in the lock editors; Qualcomm keeps a network lock just set; on Pixel the band list no longer shrinks to the chosen bands.
+- Forcing, MediaTek: SIM 2 on more phones; going back to SA+NSA no longer cuts the data connection.
+- Forcing, older Qualcomm (Snapdragon 845): the page no longer waits for files the modem doesn't give.
+- SIM menu: «Re-register» and «Re-attach data», faster on Pixel; with one SIM it opens from the network name.
+- Root: one root session for the whole run, so far fewer Magisk pop-ups; reading comes back right after a modem restart.
+- Customize: five sections with live previews; CA Matrix with 3, 4 or 5 carriers in a row; the Size slider is shown over the page itself.
+- Settings: six groups instead of ten.
+- 3G, 2G and CDMA pages: levels as bars with their own colour legends, on the map too.
+- Cell Configurations: Cell Parameters and Registration & Security cards, for CS and PS on 2G / 3G; «UE combos»; TDD configuration and ACK/NACK mode in LTE.
+- 5G: distance next to Timing Advance; Nokia, Ericsson and Huawei recognised on any network.
+- Shared cells (MOCN): PLMN is the network of your SIM, the base station's network is under it.
+- Hold to copy: Cell ID, PCI, TAC, channels, TMSI / GUTI, APN and IP addresses.
+- NSA: 16QAM and QPSK shares in EUTRA CA Matrix; no black flash when the mode changes.
+- No service: the page is dimmed instead of grey and keeps the last real cell; the call page works on Wi-Fi calls without cellular service.
+- If another app holds the modem, the page names it; if the modem's data stops, it shows a dash and the reason instead of 0 or «No service».
+- Map: collected sites can be merged, named and given azimuths by hand; bandwidth, antenna ports and an estimated azimuth «~»; a new site card.
+- Cell files: SCells and the 5G leg are matched near the serving site; a cell missing from the file no longer gets another one's name; azimuths from CLF v4.
+- Pixel: NB-IoT over satellite — the serving cell, its levels and the satellite's movement.
+- Pixel and Exynos: CSI-SINR per carrier under CA where the network's configuration allows it; the 5G leg shows at once.
+- Qualcomm: LTE CA no longer blinks at rest; a 5G carrier just added shows a dash, not −156 dBm; messages are not lost in bursts; long EN-DC lists are complete.
+- MediaTek: the modem's own CA combinations in Info → CA; right times in the log; two SIMs no longer mix in NSA.
+- Pixel 11 with root: the modem log starts at once (not tested).
+- Signalling hints: LTE cell power from SIB2, p-a, TDD pattern.
+- Forcing, Pixel with root: lock to a whole LTE channel without a modem restart — 2-5s instead of 11, a change of template in 5-7s instead of 14-18.
+- Forcing without root (Shizuku) is faster: on Xiaomi bands and channels in about a second, on Pixel bands in 2.5-6 s; if the phone finds no cell by bands alone, the lock holds the channels seen on this network.
+- Forcing: «Clear all» with root also removes locks set without root; an NR lock no longer leaves 5G switched off.
+- Forcing, Pixel: the page opens after another app left the modem's menu open, instead of «the modem drew no menu».
+- Forcing, Pixel 6/6a: LTE cell lock with PCI.
+- Forcing, MediaTek with root: NR mode can be set (SA + NSA/NSA/SA); a band the phone turned off itself no longer looks like a lock.
+- Samsung with root: SIP replies from the network in Signalling; on Qualcomm the call's SIP, codec, Payload and Throughput are shown on the SIM that makes the call.
+- Samsung without root (Shizuku): the same SCells in Cell Table and CA Matrix, 5G neighbours, rank as a line, steady Throughput, the call page only on the calling SIM.
+- Pixel: no more root request pop-ups during a VoLTE call.
+- NSA CA Matrix DL: PDCP is split between LTE and NR instead of «LTE 0» and the sum under NR.
+- Qualcomm: RLC and PDCP rates no longer jump to gigabits after a gap in the log.
+- Qualcomm, LTE RACH: Msg2, Msg3 and Msg4 stay in their own attempt; a dash instead of C-RNTI 0000.
+- Qualcomm: if the modem sends no carrier data, the page says so and offers to switch to Memory device, instead of an endless «Reading the modem's diagnostics…».
+- Other fixes.
+
 ## v1.8-beta (1556) · 2026-12-22
 
 - Battery: on Pixel with root the modem helper no longer keeps a processor core busy — in the background the phone draws about a third of the power it did with 1.7.

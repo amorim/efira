@@ -2,6 +2,7 @@ package com.efira.app.ui.modem
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.efira.app.EfiraApp
+import com.efira.app.core.CA_COLUMNS
 import com.efira.app.core.CaLayout
 import com.efira.app.core.SccColors
 import com.efira.app.core.CellIdFormat
@@ -91,6 +93,12 @@ internal val LocalIdFormats = staticCompositionLocalOf { IdFormats() }
 /** CA Matrix DL carrier layout (LTE and NR), provided with the pages' size (ModemSized). */
 internal val LocalCaLayout = staticCompositionLocalOf { CaLayout.ONE_BLOCK }
 
+/**
+ * Most carriers side by side on the CA matrices, provided with the pages' size (ModemSized). Not static: a change then
+ * recomposes only its readers, not every page.
+ */
+internal val LocalCaColumns = compositionLocalOf { CA_COLUMNS.last }
+
 /** Where pages put value names (MatrixNamesPage), provided with the pages' size (ModemSized). */
 internal val LocalNamesSide = staticCompositionLocalOf { NamesSide.VALUES }
 
@@ -113,6 +121,8 @@ internal data class ModemCustom(
     val titleVoice: Boolean,
     val cellsHead: CellsHead,
     val caLayout: CaLayout,
+    /** Most carriers side by side; the default with a layout that doesn't take the setting. */
+    val caColumns: Int,
     val sccInk: SccColors,
     val highlights: Highlights,
     /** Where the highlights show. */
@@ -133,6 +143,9 @@ internal data class ModemCustom(
 
 /** Metres per LTE timing advance unit in the shown readings (SourceKind.taStepM). */
 internal val LocalTaStepM = staticCompositionLocalOf { RadioCell.LTE_TA_STEP_M }
+
+/** The shown readings are of a MediaTek phone, whose NR timing advance from Android is in steps, not µs ([RadioCell.timingAdvanceUs]). */
+internal val LocalTaInSteps = staticCompositionLocalOf { false }
 
 /** Display settings for the SIM in [slot] (from 0); null for the all-SIM ones. */
 @Composable
@@ -163,6 +176,9 @@ private fun modemCustomOf(services: EfiraApp.Services, slot: Int?, read: Mutable
     val legends = settings.modemLegends
     read?.add(legends.all.state)
     val ownLegends = sim?.let { legends.own(it).state.also { state -> read?.add(state) }.value }
+    val caLayout = settings.modemCaLayout.now()
+    // Read whatever the layout, to be observed; an imported settings file can hold any number.
+    val caColumns = settings.modemCaColumns.now().coerceIn(CA_COLUMNS)
     return ModemCustom(
         nci = NciShow(settings.nrCellIdFormat.now(), settings.gnbLength.now(), learned),
         pci = settings.pciFormat.now(),
@@ -178,7 +194,8 @@ private fun modemCustomOf(services: EfiraApp.Services, slot: Int?, read: Mutable
         densePages = settings.modemDensePages.now(),
         titleVoice = settings.modemTitleVoice.now(),
         cellsHead = settings.modemCellsHead.now(),
-        caLayout = settings.modemCaLayout.now(),
+        caLayout = caLayout,
+        caColumns = if (caLayout == CaLayout.ONE_BLOCK) caColumns else CA_COLUMNS.last,
         sccInk = settings.modemSccInk.now(),
         highlights = settings.modemHighlights.now(),
         highlightPlaces = HighlightPlace.entries.filterTo(HashSet()) { settings.highlightPlace(it).now() },

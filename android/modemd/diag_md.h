@@ -13,8 +13,9 @@
  * On a Snapdragon 865/870 the modem is an external X55, and its DCI logs lack the subscription header that names the
  * SIM: every log reads as SIM 1, SIM 2's cells included (seen on an SM8250). In memory-device (MD) mode, with the
  * stream read directly, a dual-SIM modem wraps each log in the multi-SIM header (0x98 and the subscription), so the
- * SIMs come apart. This is used for an external modem, and for the SoC's own when asked (-md auto). The SoC's own
- * modem names the SIM over DCI too (a Snapdragon 750G gave the same logs either way), so DCI is its default.
+ * SIMs come apart. This is used for an external modem, alone (md_only below; diag_start says why without DCI), and for
+ * the SoC's own when asked (-md auto), beside its DCI client. The SoC's own modem names the SIM over DCI too (a
+ * Snapdragon 750G gave the same logs either way), so DCI is its default.
  * The reading:
  *   a child process (the kernel keys an MD session by process) opens the session (/dev/diag, or the vendor's
  *   diag-router socket where the kernel has no DIAG driver, below), asks for the peripherals (ioctl 40) and whether
@@ -47,9 +48,9 @@
  * From the first such sign, for at most MD_HOLD_MS, the modem's DCI logs stay skipped, so SIM 2's cells do not show
  * under SIM 1 while the stream comes back.
  *
- * Where libdiag gives no DCI client at all (no library, or one that cannot open or reach the modem), this session is
- * the only way to the modem (md_only): the SoC's modem is read this way whatever -md says (except "off"), and the
- * session carries everything:
+ * Where libdiag gives no DCI client at all (no library, or one that cannot open or reach the modem), and for an
+ * external modem (diag_start), this session is the only way to the modem (md_only), whatever -md says (except "off"),
+ * and carries everything:
  *   - event reports, as in every session, kept whether or not the modem confirmed their mask;
  *   - modem commands (EFS, NV, locks): the helper writes [u16 length][u32 number][the packet] on a dedicated pipe and
  *     wakes the child (SIGWINCH; it checks that pipe every MD_TURN_MS anyway), which sends it, waits for the answer as
@@ -58,8 +59,13 @@
  *     answer the session is replaced. Silence alone gives nothing up: nothing else would tell.
  * This is never worse than commands alone over QRTR: while another app holds the session (busy), a command goes over
  * QRTR instead; when no session can be had at all (the device or the router cannot be opened, the switch is refused,
- * no command is answered), the child says so ([u8 7]) and the helper falls back to commands alone
+ * no command is answered), the child says so ([u8 7][u8 why]) and the helper falls back to commands alone
  * (session_refused); a fresh helper, which the app starts later, tries the session again.
+ * An external modem's session is asked for while libdiag is still open (session_taken; [u8 10]: the switch was taken).
+ * Denied outright, the modem is read over DCI and no session is tried any more. Held by another process or without an
+ * answer yet, it stays the session's, tried again every MD_RETRY_MS: DCI beside another reader's session is what is
+ * avoided. Ioctl 41 may not name the holder of a remote processor's session, and the kernel refuses the switch then with
+ * EINVAL or EEXIST (diag_md_session_check, diag_md_session_create in 4.19): on such a processor these mean "held".
  * Before resending masks (on a kick, or a new raw stream level) the child asks who holds the session (41): one that
  * another reader took (some readers switch whoever holds it) is given up untouched, its masks not overwritten.
  *
@@ -124,7 +130,8 @@ struct md_query_pid { uint32_t peripheral_mask, pd_mask; int32_t pid; uint32_t d
 /* Where a session comes from: nowhere, the kernel's DIAG driver, or the vendor's diag-router. */
 enum { MD_NOWHERE, MD_KERNEL, MD_ROUTER };
 
-static int md_only;                  /* no DCI client: the modem is read and commanded through the MD session alone */
+static int md_only;                  /* the modem is read and commanded through the MD session alone: libdiag gives no
+                                      * DCI client, or the modem is external */
 static int md_want = -1;             /* the processor to read in MD mode, -1 none */
 static char md_mode[12] = "external";   /* -md value: "external", "auto", "off" or a processor (for the stats) */
 static char md_dev[32] = "";         /* where the last session was opened: the kernel's node, or "router" */
@@ -138,7 +145,9 @@ static long md_wait_ms;              /* wait before the next session after the l
 static long md_subs[5];              /* logs by the child's SIM byte (see above) */
 static long md_events_in;            /* event reports the child handed over */
 static int md_events_on;             /* the modem accepted the session's event mask (child's 9): DCI's are skipped */
-static int md_refused;               /* the child could not get the session at all (7): see session_refused */
+static int md_refused;               /* the child could not get the session at all (7), and why: see session_refused */
+enum { MD_DENIED = 1, MD_SILENT };   /* the phone gives none; or it was had, and the modem answered no command */
+static int md_switched;              /* the last session's switch was taken (10) */
 static char md_state[160] = "off";
 
 
@@ -542,7 +551,8 @@ static void md_packet(int wfd, const uint8_t *p, int n) {
     if (n <= 0) return;
     kind.command = p[0];
     /* An async log, 0x9E (seen on an SM8975 / X105, whose libdiag drops all of them over
-     * DCI): [0x9E][1][u16][u32 SIM][12 bytes], then the log's own header in the clear ([u16 length][u16 code]
+     * DCI, and in an SM8550 / X70's QDSS trace, where some payloads are encrypted):
+     * [0x9E][1][u16][u32 SIM][12 bytes], then the log's own header in the clear ([u16 length][u16 code]
      * [u64 time]) and its payload, encrypted: the first four bytes differ in every log, about 8 bits of entropy per
      * byte (the twelve bytes are likely key and counter). Passed on as a log only where that length reaches the
      * packet's end exactly and the payload opens with an NR-style version word ([u16 minor] under 64, [u16 major]
@@ -895,7 +905,7 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
     int fd = md_sock ? md_router_connect() : open(path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         md_say(wfd, "off: %s: %s", md_sock ? "diag-router" : path, strerror(errno));
-        md_put(wfd, 7, 0, NULL, 0);
+        md_put(wfd, 7, MD_DENIED, NULL, 0);
         return;
     }
     struct md_con_all all;
@@ -949,18 +959,23 @@ static void md_child(int proc, int wfd, int cfd, int way, const char *path) {
             ok = md_ioctl(fd, MD_IOCTL_SWITCH_LOGGING, &s, sizeof s) == 0;
         }
         if (!ok) {
-            md_say(wfd, "off: switch to MD mode over %s: %s", over, strerror(first));
-            md_put(wfd, 7, 0, NULL, 0);
+            if (proc > 0 && have_all && (first == EINVAL || first == EEXIST)) {
+                md_say(wfd, "busy: another process holds processor %d (switch to MD mode: %s)", proc, strerror(first));
+            } else {
+                md_say(wfd, "off: switch to MD mode over %s: %s", over, strerror(first));
+                md_put(wfd, 7, MD_DENIED, NULL, 0);
+            }
             close(fd);
             return;
         }
     }
+    md_put(wfd, 10, 0, NULL, 0);
     int took = md_all_masks(fd, wfd, proc);
     if (took == -2 && md_alone) {
         /* The only way to the modem, and not one command answered: the session is useless (a router speaking another
          * protocol). The helper is told (7) and sends its commands over QRTR, as without a session. */
         md_say(wfd, "off: the session answered no command over %s", over);
-        md_put(wfd, 7, 0, NULL, 0);
+        md_put(wfd, 7, MD_SILENT, NULL, 0);
         if (md_sock) md_ioctl(fd, MD_IOCTL_LSM_DEINIT, NULL, 0);
         else {
             memset(&s, 0, sizeof s);
@@ -1122,7 +1137,9 @@ static void *md_reader(void *arg) {
                 md_kinds_heard[md_kinds_heard_n++] = (struct md_kind){ e[0], e[1], e[2], e[3], e[4], e[5], (uint16_t)le16(e + 6), le32(e + 8) };
             }
         } else if (h[0] == 7) {            /* no session could be had at all */
-            md_refused = 1;
+            md_refused = h[1];
+        } else if (h[0] == 10) {
+            md_switched = 1;
         }
         pthread_mutex_unlock(&lock);
     }
@@ -1236,7 +1253,7 @@ static void md_start(int proc) {
     }
     md_pid = child;
     md_proc = proc;
-    md_events_on = 0;
+    md_events_on = md_switched = 0;
     snprintf(md_state, sizeof md_state, "starting");
     pthread_mutex_unlock(&lock);
     close(p[1]);

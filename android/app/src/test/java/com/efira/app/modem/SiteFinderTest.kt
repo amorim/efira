@@ -46,8 +46,32 @@ class SiteFinderTest {
         finder.keep(setOf(gnb))
         assertNull(finder.place(node))
         assertNotNull(finder.place(gnb))
-        finder.forget(gnb)
+        finder.keep(emptySet())
         assertEquals(0, folder.root.list()!!.size)
         assertNull(SiteFinder(folder.root).place(gnb))
+    }
+
+    /** Seen from [seen] places east of it, a mast at 51.0, 6.5. */
+    private fun passing(cell: Long, vararg seen: Pair<Double, Double>) =
+        seen.map { (lat, lon) -> Sight(cell, lat, lon, null, Geo.distance(lat, lon, 51.0, 6.5)) }
+
+    @Test
+    fun nodesOfOneMastArePlacedTogether() {
+        val finder = SiteFinder(folder.root)
+        val alone = finder.add(node, passing(256_001, 51.004 to 6.5, 51.008 to 6.5))!!
+        val both = finder.add(gnb, passing(9, 51.0 to 6.508, 51.002 to 6.512), setOf(node, gnb))!!
+        assertTrue("on a line by itself, crossed by the other's", both.radiusM < alone.radiusM)
+        assertTrue(Geo.distance(both.lat, both.lon, 51.0, 6.5) < 60)
+    }
+
+    @Test
+    fun nodesThatDoNotAgreeStandWhereTheSurestDoes() {
+        val finder = SiteFinder(folder.root)
+        val here = finder.add(node, passing(256_001, 51.004 to 6.5, 51.0 to 6.508, 50.996 to 6.5, 51.0 to 6.492))!!
+        // Rings of 300 m about places 20 km away: another mast's.
+        finder.add(gnb, listOf(51.2 to 6.5, 51.205 to 6.5, 51.2 to 6.51, 51.195 to 6.49).map { (lat, lon) -> Sight(9, lat, lon, null, 300.0) })
+        val both = finder.place(setOf(node, gnb))!!
+        assertTrue(both.usable)
+        assertTrue(Geo.distance(both.lat, both.lon, here.lat, here.lon) < 1 || both.radiusM < here.radiusM)
     }
 }

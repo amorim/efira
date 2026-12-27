@@ -1,6 +1,14 @@
 package com.efira.app.modem.mtk
 
+import com.efira.app.modem.CellRole
 import com.efira.app.modem.ImsVoice
+import com.efira.app.modem.NetworkMode
+import com.efira.app.modem.RadioCell
+import com.efira.app.modem.RadioSnapshot
+import com.efira.app.modem.Rat
+import com.efira.app.modem.Reading
+import com.efira.app.modem.SimRadio
+import com.efira.app.modem.SourceKind
 import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.hexToBytes
 import com.efira.app.modem.qc.toJson
@@ -37,6 +45,23 @@ class MtkCallTest {
         val json = JSONObject().put("ms", 1000).put("carriers", JSONArray())
         call(until).put(json, now)
         return DiagStats.parse(json).takeIf { json.has("rtp_down") }
+    }
+
+    @Test
+    fun aCallWithoutACellHasItsFigures() {
+        fun sim(slot: Int, cells: List<RadioCell> = emptyList()) = SimRadio(slot + 1, slot, "", if (cells.isEmpty()) NetworkMode.NONE else NetworkMode.LTE, cells)
+        fun told(vararg sims: SimRadio, now: Long = 22_300) =
+            MediatekSource.withCalls(Reading.Cells(RadioSnapshot(SourceKind.MEDIATEK, now, sims.toList())), mapOf(1 to call(22_300)), now)
+        val reading = told(sim(0), sim(1))
+        val diag = reading.snapshot.sims[0].diag!!
+        assertEquals("EVS IO 23.85", diag.speech!!.down)
+        assertEquals("9e777f81", diag.rtpDown!!.ssrcText)
+        assertNull(reading.snapshot.sims[1].diag)
+        // The log keeps it as the SIM's statistics.
+        assertEquals(diag.rtpDown, DiagStats.parse(JSONObject(reading.stats.getValue(0))).rtpDown)
+        // On a cell the statistics come with it; once the call is over there are none.
+        assertNull(told(sim(0, listOf(RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY)))).snapshot.sims[0].diag)
+        assertNull(told(sim(0), now = 60_000).snapshot.sims[0].diag)
     }
 
     @Test

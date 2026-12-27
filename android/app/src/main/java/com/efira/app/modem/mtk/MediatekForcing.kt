@@ -30,7 +30,22 @@ import java.io.IOException
  * [tensor]: a Pixel's MediaTek modem, whose bands use their own form (TensorBands) and whose cell lock is offered only
  * where the modem itself names its form.
  */
-class MediatekForcing(private val tensor: TensorBands? = null, private val at: (String) -> String) {
+class MediatekForcing(
+    private val tensor: TensorBands? = null,
+    /** What the phone had before the app's changes, kept as long as the modem keeps those; null: for this process only. */
+    kept: TensorBands.Kept? = null,
+    /** The SIM [kept] belongs to. */
+    private val scope: () -> String = { "" },
+    private val at: (String) -> String,
+) {
+    private val kept = kept ?: object : TensorBands.Kept {
+        private val values = HashMap<String, String>()
+        override fun get(key: String): String? = values[key]
+        override fun set(key: String, value: String?) {
+            if (value == null) values.remove(key) else values[key] = value
+        }
+    }
+
     /** True if the modem accepts the extended band command; queried once. */
     private var extended: Boolean? = null
     private var hardware: Map<BandFamily, Set<Int>>? = null
@@ -112,6 +127,73 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
         val idleOnly = if (mode != null) mode == 0 else lock == lastLock && lastWithoutMode
         return if (idleOnly) IDLE_ONLY else null
     }
+
+    // ── The phone's own bands ──
+
+    /** A family's bands from before the app's first change, and those it set since ("1,3,7|3"). */
+    private fun change(family: BandFamily): Pair<Set<Int>, Set<Int>>? =
+        kept["${scope()}.own.$family"]?.split('|')?.takeIf { it.size == 2 }?.map { list -> list.split(',').mapNotNull { it.toIntOrNull() }.toSet() }?.let { it[0] to it[1] }
+
+    private fun noteChange(family: BandFamily, change: Pair<Set<Int>, Set<Int>>?) {
+        kept["${scope()}.own.$family"] = change?.let { (own, set) -> own.sorted().joinToString(",") + "|" + set.sorted().joinToString(",") }
+    }
+
+    /**
+     * The bands of a family the phone uses with no lock: phones leave some of the modem's out (an MT6899 sold in Europe has
+     * B71 off on both SIMs). Those from before the app's change, or, with none or once the phone has put back bands the
+     * app took out, those on [now]. Fewer than half of the modem's are a lock made elsewhere: then all of [hardware].
+     */
+    private fun own(family: BandFamily, now: Set<Int>, hardware: Set<Int>): Set<Int> {
+        val change = change(family)
+        val standing = change != null && now != change.first && now.none { it in change.first - change.second }
+        val own = if (standing) change!!.first else now
+        return own.takeIf { it.size * 2 > hardware.size } ?: hardware
+    }
+
+    // ── The NR mode ──
+
+    /** The modem has refused the question about its NR options. */
+    private var noNrOptions = false
+
+    /** The NR deployments the modem may use ([MediatekAt.NR_OPTIONS]); null where it has no NR or doesn't say. */
+    private fun nrOptions(): Int? {
+        if (noNrOptions || hardware()[BandFamily.NR].isNullOrEmpty()) return null
+        val reply = runCatching { at(MediatekAt.NR_OPTIONS) }
+        if ("ERROR" in reply.exceptionOrNull()?.message.orEmpty()) noNrOptions = true
+        return reply.getOrNull()?.let(MediatekAt::nrOptionsOf)
+    }
+
+    /** The options from before the app's first change; null while it holds none. */
+    private var nrOptionsBefore: Int?
+        get() = kept["${scope()}.nroptions"]?.toIntOrNull()
+        set(value) {
+            kept["${scope()}.nroptions"] = value?.toString()
+        }
+
+    /** Sets the NR options and reads them back. */
+    private fun setNrOptions(wanted: Int) {
+        val now = nrOptions() ?: throw IOException("MediaTek: this modem does not say its NR mode, so the app sets none")
+        val before = nrOptionsBefore
+        if (now != wanted) {
+            if (before == null) nrOptionsBefore = now
+            try {
+                at(MediatekAt.nrOptionsCommand(wanted))
+                var held = nrOptions()
+                var left = READ_BACKS
+                while (held != wanted && left-- > 0) {
+                    Thread.sleep(READ_BACK_MS)
+                    held = nrOptions()
+                }
+                if (held != wanted) throw IOException("MediaTek: the modem took the NR mode and still says ${held?.let(::nrLabel) ?: "nothing"}")
+            } catch (failure: IOException) {
+                if (before == null) nrOptionsBefore = null
+                throw failure
+            }
+        }
+        if (wanted == (before ?: now)) nrOptionsBefore = null
+    }
+
+    private fun nrLabel(options: Int): String = MediatekAt.nrMode(options)?.label ?: "Off"
 
     /** The modem's aggregation switch; null where it has none (or doesn't answer). */
     fun aggregation(): Boolean? = runCatching { MediatekAt.aggregationOf(at(MediatekAt.AGGREGATION)) }.getOrNull()
@@ -246,16 +328,25 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
             if (!hardware[BandFamily.LTE].isNullOrEmpty()) add(Rat.LTE)
             if (!hardware[BandFamily.NR].isNullOrEmpty()) add(Rat.NR)
         }
+        val own = bands.orEmpty().filterKeys { !hardware[it].isNullOrEmpty() }
+            .mapValues { (family, now) -> own(family, now intersect hardware.getValue(family), hardware.getValue(family)) }
+            .filter { (family, own) -> own != hardware[family] }
+        val options = nrOptions()
         return Forcing(
             technologies = technologies ?: available,
             bands = bands ?: hardware,
-            nrMode = NrMode.BOTH,
+            nrMode = options?.let(MediatekAt::nrMode) ?: NrMode.BOTH,
+            nrModeText = options?.takeIf { MediatekAt.nrMode(it) == null }?.let(::nrLabel),
+            nrModeSettable = options != null,
+            modeAtRegistration = options != null,
             hardware = hardware,
+            own = own,
+            off = own.filter { (family, own) -> bands?.get(family).orEmpty() intersect hardware.getValue(family) == own }.mapValues { (family, own) -> hardware.getValue(family) - own },
             lteCells = lock?.takeIf { it.first == MediatekAt.ACT_LTE }?.let { listOf(CellLock(it.second, it.third)) } ?: emptyList(),
             nrCell = null,
             maxCells = 1,
             pciOptional = true,
-            nrModeForced = false,
+            nrModeForced = options != null && nrOptionsBefore.let { it != null && it != options },
             // An NR lock only where the modem lists NR among the lock's technologies.
             nrCells = if (MediatekAt.ACT_NR in lockActs()) lock?.takeIf { it.first == MediatekAt.ACT_NR }?.let { listOf(CellLock(it.second, it.third)) } ?: emptyList() else null,
             // A GSM or 3G lock only where the modem itself reported its lock supports them; others aren't tried.
@@ -281,8 +372,17 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
                 // The other families as they are now (an empty answer would reset them to every band).
                 val now = answered(if (ext) "AT+EPBSEH?" else "AT+EPBSE?") { MediatekAt.bands(it, ext) } ?: hardware()
                 val family = if (command.family == BandFamily.NR_SA || command.family == BandFamily.NR_NSA) BandFamily.NR else command.family
-                hardware()
-                at(MediatekAt.bandCommand(now + (family to command.bands), ext, allWords))
+                val whole = hardware()[family].orEmpty()
+                val before = change(family)
+                val own = own(family, now[family].orEmpty() intersect whole, whole)
+                // Noted first: the modem changes with the command.
+                noteChange(family, if (command.bands == own) null else own to command.bands)
+                try {
+                    at(MediatekAt.bandCommand(now + (family to command.bands), ext, allWords))
+                } catch (refused: IOException) {
+                    noteChange(family, before)
+                    throw refused
+                }
             }
             is ForcingCommand.LockCells -> {
                 lock(MediatekAt.ACT_LTE, command.earfcn, command.pcis.firstOrNull())
@@ -341,18 +441,29 @@ class MediatekForcing(private val tensor: TensorBands? = null, private val at: (
                     // back, not once for them and again when the lock goes.
                     steps.run("Cell lock") { at(MediatekAt.UNLOCK); lastLock = null }
                     steps.run("Network type") { technologies(command.state.openTechnologies.ifEmpty { setOf(Rat.LTE) }) }
-                    steps.run("Bands") { at(MediatekAt.bandCommand(hardware(), extended(), allWords)) }
+                    steps.run("Bands") {
+                        at(MediatekAt.bandCommand(hardware(), extended(), allWords))
+                        hardware().keys.forEach { noteChange(it, null) }
+                    }
+                    nrOptionsBefore?.let { before -> steps.run("NR mode") { setNrOptions(before) } }
                 }
                 if (aggregationBefore != null) steps.run("Carrier aggregation") { restoreAggregation() }
                 steps.failure()?.let { throw IOException(it) }
             }
-            is ForcingCommand.Mode -> throw IOException("MediaTek: the NR mode is not set from the app")
+            is ForcingCommand.Mode -> {
+                if (tensor != null) throw IOException("MediaTek: the NR mode is not set from the app")
+                setNrOptions(MediatekAt.nrOptions(command.mode))
+            }
             is ForcingCommand.LockPlmn, ForcingCommand.ReleasePlmn -> throw IOException("MediaTek: PLMN lock is not available")
             is ForcingCommand.Usage -> throw IOException("MediaTek: the usage setting is not set from the app")
         }
     }
 
     companion object {
+        /** How often, and how far apart, [setNrOptions] reads the options back. */
+        private const val READ_BACKS = 5
+        private const val READ_BACK_MS = 200L
+
         /** [connectionNote]'s text. */
         const val IDLE_ONLY = "The modem keeps this cell lock only in idle: during a connection the network may hand the phone over to another cell."
 

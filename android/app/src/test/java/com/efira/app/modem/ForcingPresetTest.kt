@@ -376,6 +376,15 @@ class ForcingPresetTest {
     }
 
     @Test
+    fun saAloneWhereTheRadioHasNoSuchMode() {
+        // No EN-DC switch: SA is allowed at least, and NR as the only technology leaves it alone.
+        val phone = qualcomm.copy(technologies = setOf(Rat.NR), nrMode = NrMode.NSA, nrModeForced = true, nrModes = listOf(NrMode.BOTH, NrMode.NSA))
+        val preset = ForcingPreset("n", "", setOf(Rat.NR), NrMode.SA, emptyMap())
+        assertEquals(ForcingCommand.Mode(NrMode.BOTH), preset.next(phone))
+        assertNull(preset.next(phone.copy(nrMode = NrMode.BOTH, nrModeForced = false)))
+    }
+
+    @Test
     fun nrTakenByThePhoneIsNoForcing() {
         // The non-data SIM on a phone that allows 5G on one SIM only (Snapdragon 750G): the phone removed NR.
         val idle = qualcomm.copy(technologies = setOf(Rat.GSM, Rat.WCDMA, Rat.LTE), technologiesByPhone = true)
@@ -447,6 +456,18 @@ class ForcingPresetTest {
         }
         assertTrue(stopped.isFailure)
         assertEquals(listOf("restart"), sent)
+    }
+
+    /** A whole channel the modem follows at once goes first and the network last: asked for before, it isn't found again. */
+    @Test
+    fun aChannelTakenAtOnceGoesBeforeTheNetwork() {
+        val shannon = automatic.copy(lockOnRestart = true, nrSeparate = true, pciOptional = true, channelAtOnce = true)
+        val b7 = ForcingPreset("b7", "", setOf(Rat.LTE), null, mapOf(BandFamily.LTE to setOf(7)), PlmnLock(true, 262, 23), listOf(CellLock(3200, -1)))
+        val network = ForcingCommand.LockPlmn(262, 23, 2)
+        assertEquals(ForcingCommand.LockCells(3200, emptyList()), b7.next(shannon))
+        // A cell with its PCI, and a modem that takes any lock at its start only, still have the network first.
+        assertEquals(network, b7.copy(cells = listOf(CellLock(3200, 207))).next(shannon))
+        assertEquals(network, b7.next(shannon.copy(channelAtOnce = false)))
     }
 
     /** Where the app sets them together: one change instead of up to four, each of which has the modem look for a network. */

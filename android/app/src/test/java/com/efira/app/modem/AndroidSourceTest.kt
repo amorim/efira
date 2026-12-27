@@ -40,6 +40,16 @@ class AndroidSourceTest {
         assertEquals(lte, lte.withoutUnreadZeros())
     }
 
+    /** A UNISOC phone lists its 5G SA cell twice, the second time as a neighbour without a level. */
+    @Test
+    fun aCellInUseIsNotItsOwnNeighbour() {
+        val serving = RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, pci = 342, arfcn = 372_750, rsrp = -95.0)
+        val twin = serving.copy(role = CellRole.NEIGHBOUR, rsrp = null)
+        val other = twin.copy(pci = 914)
+        val measured = twin.copy(rsrp = -101.0)
+        assertEquals(listOf(serving, other, measured), listOf(serving, twin, other, measured).withoutEmptyTwins())
+    }
+
     @Test
     fun aConnectionIsAggregatedCarriersRecentDataOrACall() {
         val alone = listOf(lte(CellRole.PRIMARY, ta = 2), lte(CellRole.NEIGHBOUR))
@@ -94,6 +104,45 @@ class AndroidSourceTest {
         for (cell in listOf(scell.copy(rsrq = -9.0), scell.copy(role = CellRole.PRIMARY), scell.copy(rsrp = -52.0), nr(sinr = null, ta = null).copy(rsrp = -51.0, rsrq = null))) {
             assertEquals(cell, cell.withoutFillerLevel())
         }
+    }
+
+    @Test
+    fun gsmBetweenCellsHasNoFloorLevel() {
+        val between = RadioCell(Rat.GSM, CellRole.PRIMARY, mcc = "262", mnc = "02", rssi = -111.0)
+        assertNull(between.withoutGsmFloor().rssi)
+        // On a channel, or within RxLev's range, it is a measurement.
+        for (cell in listOf(between.copy(arfcn = 4), between.copy(rssi = -110.0), between.copy(rat = Rat.LTE))) assertEquals(cell, cell.withoutGsmFloor())
+    }
+
+    @Test
+    fun aSimNotMeasuredHasNoFloorLevels() {
+        // A Galaxy's second SIM while the first is in a call.
+        val cell = lte(CellRole.PRIMARY).copy(rsrp = -100.0, rsrq = -20.0, rssi = -113.0, sinr = -20.0, cqi = 14)
+        assertEquals(cell.copy(rsrq = null, rssi = null, sinr = null), listOf(cell).withoutFloorLevels().single())
+        // An RSSI left from another cell goes alone; a possible one stays, as does another cell's.
+        assertEquals(cell.copy(rsrq = -9.0, rssi = null, sinr = 4.0), listOf(cell.copy(rsrq = -9.0, sinr = 4.0)).withoutFloorLevels().single())
+        for (kept in listOf(cell.copy(rsrp = -131.0), cell.copy(rssi = -80.0), cell.copy(rssi = null), cell.copy(role = CellRole.SECONDARY))) {
+            assertEquals(kept, listOf(kept).withoutFloorLevels().single())
+        }
+    }
+
+    @Test
+    fun anScellKeepsItsLevelsOverAReadingWithoutThem() {
+        val levels = SecondaryLevels()
+        val pcell = lte(CellRole.PRIMARY).copy(rsrp = null)
+        val scell = lte(CellRole.SECONDARY).copy(rsrp = -105.0, rsrq = -10.0, rssi = -73.0)
+        val blank = scell.copy(rsrp = null, rsrq = null, rssi = -51.0)
+        assertEquals(listOf(pcell, scell), levels.fill(0, listOf(pcell, scell), 10_000))
+        assertEquals(listOf(pcell, scell), levels.fill(0, listOf(pcell, blank), 11_600))
+        assertEquals(listOf(scell), levels.fill(0, listOf(blank), 13_000))
+        // Not the other SIM's, not another cell's, and not for long.
+        val gone = blank.copy(rssi = null)
+        assertEquals(listOf(gone), levels.fill(1, listOf(blank), 13_100))
+        assertEquals(listOf(gone.copy(pci = 252)), levels.fill(0, listOf(blank.copy(pci = 252)), 13_200))
+        assertEquals(listOf(gone), levels.fill(0, listOf(blank), 14_000))
+        // Its RSSI alone unread.
+        levels.fill(0, listOf(scell), 20_000)
+        assertEquals(listOf(scell.copy(rsrp = -104.0)), levels.fill(0, listOf(scell.copy(rsrp = -104.0, rssi = -51.0)), 21_000))
     }
 
     @Test

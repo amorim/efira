@@ -37,18 +37,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.core.SiteColor
@@ -69,25 +64,22 @@ import kotlinx.coroutines.delay
 
 /**
  * The choice of how [network]'s sites are drawn, unfolded while there is one: a colour, a shape, or its own look again
- * ([onLook] with null). Every pick shows at once, on the map and in the lists. [below]: room to leave under it as it
- * scrolls into view, for what floats over the page there.
+ * ([onLook] with null). Every pick shows at once, on the map and in the lists.
  */
 @Composable
-internal fun LookPicker(network: SiteNetwork?, onLook: (SiteNetwork, SiteLook?) -> Unit, modifier: Modifier = Modifier, below: Dp = 0.dp) {
+internal fun LookPicker(network: SiteNetwork?, onLook: (SiteNetwork, SiteLook?) -> Unit, modifier: Modifier = Modifier) {
     // Kept while it folds away.
     var last by remember { mutableStateOf(network) }
     if (network != null) last = network
     val open = network != null
     val intoView = remember { BringIntoViewRequester() }
-    var size by remember { mutableStateOf(IntSize.Zero) }
-    val belowPx = with(LocalDensity.current) { below.toPx() }
     LaunchedEffect(open) {
         if (!open) return@LaunchedEffect
         // The menu or sheet around it can scroll as far as it has unfolded.
         delay(UNFOLD_MS.toLong())
-        intoView.bringIntoView(Rect(0f, 0f, size.width.toFloat(), size.height + belowPx))
+        intoView.bringIntoView()
     }
-    AnimatedVisibility(open, Modifier.bringIntoViewRequester(intoView).onSizeChanged { size = it }, enter = expandVertically(tween(UNFOLD_MS)) + fadeIn(tween(UNFOLD_MS)), exit = shrinkVertically(tween(UNFOLD_MS)) + fadeOut(tween(PICK_MS))) {
+    AnimatedVisibility(open, Modifier.bringIntoViewRequester(intoView), enter = expandVertically(tween(UNFOLD_MS)) + fadeIn(tween(UNFOLD_MS)), exit = shrinkVertically(tween(UNFOLD_MS)) + fadeOut(tween(PICK_MS))) {
         last?.let { shown -> Choices(shown, { onLook(shown, it) }, modifier) }
     }
 }

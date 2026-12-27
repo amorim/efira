@@ -44,7 +44,8 @@ class SightCollector internal constructor(
                 read = samples.size
                 while (now != null && read > 0 && samples[read - 1].at >= now.since) read--
             }
-            val on = now?.cell ?: return null
+            // A satellite is no mast to be placed by where it was heard.
+            val on = now?.cell?.takeUnless(Satellite::cellIs) ?: return null
             val id = on.cellId ?: return null
             val places = placesUpTo(at)
             val sights = ArrayList<Sight>()
@@ -86,7 +87,7 @@ class SightCollector internal constructor(
         private const val FARTHEST_M = 35_000.0
 
         /** NR bands without a paired uplink carrier below 7 GHz: 30 kHz apart subcarriers, so half the step. */
-        private val UNPAIRED = setOf(34, 38, 39, 40, 41, 46, 47, 48, 50, 51, 53, 54, 77, 78, 79, 90, 96, 101, 102, 104)
+        internal val UNPAIRED = setOf(34, 38, 39, 40, 41, 46, 47, 48, 50, 51, 53, 54, 77, 78, 79, 90, 96, 101, 102, 104)
 
         private fun metres(ta: Int, stepM: Double): Double? = (ta * stepM).takeIf { it in 0.0..FARTHEST_M }
 

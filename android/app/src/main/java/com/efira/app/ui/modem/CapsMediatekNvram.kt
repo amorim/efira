@@ -1,5 +1,6 @@
 package com.efira.app.ui.modem
 
+import android.content.Context
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -47,8 +48,10 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -85,6 +88,8 @@ import com.efira.app.ui.settings.Segmented
 import com.efira.app.ui.statistics.Hairline
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private enum class NvramView { SWITCHES, RECORDS, CHANGED, BACKUP }
@@ -111,41 +116,55 @@ private const val RECORDS_OFFERED = 120
 private const val ALL_VALUES_BITS = 4
 
 /**
- * MediaTek NVRAM (root): known switches among the modem's own settings (NvramSwitchesView); the records the modem's own
+ * MediaTek NVRAM: known switches among the modem's own settings (NvramSwitchesView); the records the modem's own
  * database lists, each read through the modem (MtkNvram); their described fields changed while [lock] is open; what the
- * app changed, with the old values; and the backups (the partitions whole, every record into a zip).
+ * app changed, with the old values; and the backups (the partitions whole, every record into a zip). Without [root]
+ * there are none: the partitions cannot be read, and each record costs a restart of the logger.
  */
 @Composable
-internal fun ColumnScope.MediatekNvramPart(modem: ModemMonitor, visible: Boolean, lock: EfsLock) {
+internal fun ColumnScope.MediatekNvramPart(
+    modem: ModemMonitor, visible: Boolean, lock: EfsLock,
+    nvram: MtkNvram = modem.mtkNvram, root: Boolean = true,
+) {
     val colors = appColors
-    val nvram = modem.mtkNvram
+    val filter = modem.takeUnless { root }
     val index by nvram.index.collectAsStateWithLifecycle()
     val kept by nvram.kept.collectAsStateWithLifecycle()
     val wrote by nvram.wrote.collectAsStateWithLifecycle()
     LaunchedEffect(visible) { if (visible) nvram.load() }
     var view by rememberSaveable { mutableStateOf(NvramView.SWITCHES) }
+    val shownView = if (!root && view == NvramView.BACKUP) NvramView.SWITCHES else view
     var opened by rememberSaveable { mutableStateOf<String?>(null) }
     var openedRecord by rememberSaveable { mutableIntStateOf(1) }
     // A record opened from a switch starts searched for the switch's field.
     var openedQuery by rememberSaveable { mutableStateOf("") }
     Segmented(
-        listOf(
-            Segment(NvramView.SWITCHES, stringResource(R.string.nvram_switches)), Segment(NvramView.RECORDS, stringResource(R.string.nvram_records)),
-            Segment(NvramView.CHANGED, stringResource(R.string.efs_changed, kept.size)), Segment(NvramView.BACKUP, stringResource(R.string.nv_backup)),
-        ),
-        view, { picked ->
+        buildList {
+            add(Segment(NvramView.SWITCHES, stringResource(R.string.nvram_switches)))
+            add(Segment(NvramView.RECORDS, stringResource(R.string.nvram_records)))
+            add(Segment(NvramView.CHANGED, stringResource(R.string.efs_changed, kept.size)))
+            if (root) add(Segment(NvramView.BACKUP, stringResource(R.string.nv_backup)))
+        },
+        shownView, { picked ->
             view = picked
             opened = null
         },
         Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
     )
     // Read as the page opens, so the warning has the newest backup from its first frame; again with each warning.
-    LaunchedEffect(lock.asking) { modem.partitionBackups.refresh() }
+    LaunchedEffect(lock.asking, root) { if (root) modem.partitionBackups.refresh() }
     if (lock.asking) {
-        EfsUnlockDialog(
-            modem.partitionBackups, { lock.open = true; lock.asking = false }, BackupKind.MEDIATEK, R.string.nvram_unlock_title, R.string.nvram_unlock_note,
-            listOf(R.string.nvram_unlock_risk_signal, R.string.nvram_unlock_risk_apply, R.string.nvram_unlock_risk_undo), R.string.nvram_backup_first_note,
-        ) { lock.asking = false }
+        val unlock = { lock.open = true; lock.asking = false }
+        val leave = { lock.asking = false }
+        val risks = listOf(R.string.nvram_unlock_risk_signal, R.string.nvram_unlock_risk_apply)
+        if (root) {
+            EfsUnlockDialog(
+                modem.partitionBackups, unlock, BackupKind.MEDIATEK, R.string.nvram_unlock_title, R.string.nvram_unlock_note,
+                risks + R.string.nvram_unlock_risk_undo, R.string.nvram_backup_first_note, leave,
+            )
+        } else {
+            UnlockWithoutBackupDialog(R.string.nvram_unlock_title, R.string.nvram_unlock_note, risks + R.string.nvram_unlock_risk_no_backup, unlock, leave)
+        }
     }
     AnimatedVisibility(wrote, enter = expandVertically(tween(220)) + fadeIn(tween(220)), exit = shrinkVertically(tween(200)) + fadeOut(tween(150))) {
         Text(stringResource(R.string.nvram_restart_note), style = AppType.xs, color = colors.amber, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp))
@@ -154,9 +173,9 @@ internal fun ColumnScope.MediatekNvramPart(modem: ModemMonitor, visible: Boolean
     val database = (index as? MtkNvram.Index.Ready)?.database
     val lid = opened?.let { name -> database?.lids?.firstOrNull { it.name == name } }
     val screen = when {
-        view == NvramView.BACKUP -> NvramScreen.Backup
-        view == NvramView.CHANGED -> NvramScreen.Changed
-        view == NvramView.SWITCHES -> NvramScreen.Switches
+        shownView == NvramView.BACKUP -> NvramScreen.Backup
+        shownView == NvramView.CHANGED -> NvramScreen.Changed
+        shownView == NvramView.SWITCHES -> NvramScreen.Switches
         lid != null -> NvramScreen.Record(lid)
         else -> NvramScreen.Records
     }
@@ -175,7 +194,7 @@ internal fun ColumnScope.MediatekNvramPart(modem: ModemMonitor, visible: Boolean
         Column(Modifier.fillMaxSize()) {
             when (shown) {
                 NvramScreen.Switches -> NvramIndexGate(nvram, index) { ready ->
-                    NvramSwitchesView(nvram, ready, kept, lock.open) { place, record ->
+                    NvramSwitchesView(nvram, ready, kept, lock.open, filter) { place, record ->
                         openedRecord = record
                         openedQuery = place.switch.field
                         opened = place.lid.name
@@ -187,7 +206,7 @@ internal fun ColumnScope.MediatekNvramPart(modem: ModemMonitor, visible: Boolean
                     openedQuery = ""
                     opened = it.name
                 }
-                is NvramScreen.Record -> if (database != null) NvramRecordView(nvram, database, shown.lid, openedRecord, openedQuery, lock.open) { opened = null }
+                is NvramScreen.Record -> if (database != null) NvramRecordView(nvram, database, shown.lid, openedRecord, openedQuery, lock.open, filter) { opened = null }
                 NvramScreen.Changed -> NvramChanged(nvram, database, kept, lock.open) { place ->
                     openedRecord = place.record
                     openedQuery = ""
@@ -290,8 +309,9 @@ private fun lidLine(lid: NvramLid): String = listOfNotNull(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, lid: NvramLid, startRecord: Int, startQuery: String, unlocked: Boolean, onBack: () -> Unit) {
+private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, lid: NvramLid, startRecord: Int, startQuery: String, unlocked: Boolean, filter: ModemMonitor?, onBack: () -> Unit) {
     val colors = appColors
+    val ready by rememberUpdatedState(nvramReady(filter))
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var record by rememberSaveable(lid.name) { mutableIntStateOf(startRecord.coerceIn(1, maxOf(1, lid.records))) }
@@ -300,8 +320,14 @@ private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, 
     var reading by remember { mutableStateOf(false) }
     // Read when the record opens or another is picked; leaving cancels the wait.
     LaunchedEffect(lid.name, record, asked) {
-        reading = true
-        read = try { nvram.read(lid, record) } finally { reading = false }
+        for (round in 0 until if (filter == null) 1 else NVRAM_ROUNDS) {
+            if (round > 0) delay(NVRAM_AGAIN_MS)
+            snapshotFlow { ready }.first { it }
+            reading = true
+            if (round > 0) read = null
+            read = try { nvram.read(lid, record) } finally { reading = false }
+            if (read?.bytes != null) break
+        }
     }
     val bytes = read?.takeIf { it.record == record }?.bytes
     val fields = remember(bytes) { bytes?.let { database.fields(lid, it) } }
@@ -345,7 +371,7 @@ private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, 
                 writing = false
             }
             outcome.bytes?.let { read = NvramRead(lid, record, it, null) }
-            report = if (outcome.failure == null) true to context.getString(R.string.nvram_written) else false to context.getString(R.string.nvram_not_written, outcome.failure)
+            report = writeReport(context, outcome)
         }
     }
 
@@ -407,6 +433,7 @@ private fun ColumnScope.NvramRecordView(nvram: MtkNvram, database: MtkDatabase, 
                 }
             }
         }
+        item(key = "filter") { NvramFilterCard(filter, easedRow()) }
         item(key = "state") {
             val failure = read?.takeIf { it.record == record }?.failure
             AnimatedContent(
@@ -683,6 +710,13 @@ private fun ColumnScope.NvramBackup(modem: ModemMonitor, nvram: MtkNvram, ready:
         export.error?.let { Problem(stringResource(R.string.modem_forcing_failed, it)) }
         Spacer(Modifier.height(16.dp))
     }
+}
+
+/** How a write went, in words, and whether it went well. */
+internal fun writeReport(context: Context, outcome: MtkNvram.Written): Pair<Boolean, String> = when {
+    outcome.failure == null -> true to context.getString(R.string.nvram_written)
+    outcome.unsure -> false to context.getString(R.string.nvram_not_confirmed, outcome.failure)
+    else -> false to context.getString(R.string.nvram_not_written, outcome.failure)
 }
 
 @Composable

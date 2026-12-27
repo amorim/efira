@@ -1,5 +1,6 @@
 package com.efira.app.modem
 
+import com.efira.app.core.CellDetails
 import com.efira.app.core.CellFileData
 import com.efira.app.core.CellFileFormat
 import com.efira.app.core.CellFileParser
@@ -13,6 +14,7 @@ import com.efira.app.core.CollectedCells
 import com.efira.app.core.FileCell
 import com.efira.app.core.FileSite
 import com.efira.app.core.LongTable
+import com.efira.app.core.MastJoin
 import com.efira.app.core.NodeParts
 import com.efira.app.core.RowsByKey
 import com.efira.app.modem.asn1.NamedCell
@@ -25,8 +27,9 @@ import kotlin.math.max
 /**
  * A reported cell matched in an imported cell file (docs/cell-file.md): the file's site and cell, its position
  * ([fileId], [siteIndex]) and distance from the phone (or the serving site). [exact] means matched by cell identity,
- * otherwise by channel and code near the phone; [ambiguous] means that may be wrong: another site with the same channel
- * and code is not much farther, or dozens of the network's other sites are nearer.
+ * otherwise by channel and code near the phone, never another identity than the cell gives; [ambiguous] means that may be wrong: another site with the same channel
+ * and code is not much farther, dozens of the network's other sites are nearer, or a carrier's site is far from the
+ * serving cell's.
  */
 class FileMatch(
     val fileId: String,
@@ -101,7 +104,7 @@ class FileCellIndex private constructor(
         val apart = ArrayList<CollectedCell>()
         for (cell in collecting.cells) {
             val rows = rowsOf(cell.key)
-            if (rows.any { !differs(filed[it.file], it.row, cell.tech, cell.code, cell.channel, cell.area) }) {
+            if (rows.any { !differs(filed[it.file], it.row, cell.tech, cell.code, cell.channel, cell.area) && (!cell.turned || filed[it.file].azimuth(it.row) >= 0) }) {
                 same += cell
                 continue
             }
@@ -153,8 +156,15 @@ class FileCellIndex private constructor(
     private fun tableOf(cells: Collection<CollectedCell>): CellTable {
         val builder = CellTableBuilder(cells.size)
         fun idOf(text: String, texts: com.efira.app.core.TextTable): Int = texts.idOf(text.toCharArray(), 0, text.length)
+        // A file's rows of one name are one site. The person may give two masts one name: they stay two.
+        val called = HashMap<Triple<String, Double, Double>, Int>()
+        val names = HashSet<String>()
+        fun siteOf(cell: CollectedCell): Int {
+            if (cell.joined == null && cell.named == null) return idOf(cell.site, builder.siteNames)
+            return called.getOrPut(Triple(cell.site, cell.lat, cell.lon)) { if (names.add(cell.site)) idOf(cell.site, builder.siteNames) else builder.siteNames.again(cell.site) }
+        }
         for (cell in cells) builder.add(
-            site = idOf(cell.site, builder.siteNames), network = builder.network(cell.key.network / 1000, cell.key.network % 1000, cell.operator?.let { idOf(it, builder.operatorNames) } ?: -1),
+            site = siteOf(cell), network = builder.network(cell.key.network / 1000, cell.key.network % 1000, cell.operator?.let { idOf(it, builder.operatorNames) } ?: -1),
             lat = cell.lat, lon = cell.lon, tech = cell.tech, area = cell.area, node = cell.node, cell = cell.cell, code = cell.code, channel = cell.channel,
             band = CellFileParser.bandOf(cell.tech, cell.channel)?.let(builder::band) ?: 0, azimuth = cell.azimuth, gnbBits = cell.gnbBits, name = cell.name,
             address = cell.address?.let { idOf(it, builder.addresses) } ?: -1, description = cell.description?.let { idOf(it, builder.descriptions) } ?: -1,
@@ -183,15 +193,17 @@ class FileCellIndex private constructor(
         return emptyList()
     }
 
-    /** Where [cell] was put when it was collected: the site of its eNB or gNB there. */
+    /** Where [cell] was put when it was collected, the site of its eNB or gNB there, or by the person since. */
     private fun siteAt(cell: CollectedCell): Pair<Int, Int>? {
         if (!cell.exact) return null
+        val byHand = cell.joined == MastJoin.ON_FILE
         val node = NodeParts.of(cell.key.network, cell.tech, cell.cell)
         filed.forEachIndexed { file, table ->
             var found = -1
             table.byPlace.forEach(CellTable.placeKey(CellTable.squareOf(cell.lat), CellTable.squareOf(cell.lon))) { site ->
-                if (found < 0 && netOf(table, site).let { it == null || it == cell.key.network } && table.hasNode(site, cell.tech, cell.id) &&
-                    (node == 0 || Geo.distance(cell.lat, cell.lon, table.lat(site), table.lon(site)) <= ONE_PLACE_M)
+                if (found < 0 && netOf(table, site).let { it == null || it == cell.key.network } &&
+                    (if (byHand) table.name(site) == cell.site else table.hasNode(site, cell.tech, cell.id)) &&
+                    (node == 0 && !byHand || Geo.distance(cell.lat, cell.lon, table.lat(site), table.lon(site)) <= ONE_PLACE_M)
                 ) found = site
             }
             if (found >= 0) return file to found
@@ -265,8 +277,48 @@ class FileCellIndex private constructor(
         found
     }
 
+    /** The files' own row of the cell [key], the first file's, and its site; null if none has it. */
+    fun rowOf(key: CellKey): FileCell? = rowsOf(key).firstOrNull()?.let { FileCell(filed[it.file], it.site, it.row) }
+    fun siteOf(key: CellKey): FileSite? = rowsOf(key).firstOrNull()?.let { FileSite(filed[it.file], it.site) }
+
+    /** The files whose rows lack or gainsay the width or the ports of [details], each with those; a CLF has no place for them. */
+    fun lacking(details: Collection<CellDetails>): Map<CellFiles.Entry, List<CellDetails>> {
+        val out = LinkedHashMap<CellFiles.Entry, ArrayList<CellDetails>>()
+        for (each in details) {
+            if (each.widthKhz < 0 && each.portCount < 0) continue
+            val row = rowsOf(each.key).firstOrNull() ?: continue
+            val table = filed[row.file]
+            val entry = used[row.file]
+            if (entry.data?.format != CellFileFormat.CSV) continue
+            if (each.widthKhz >= 0 && table.widthKhz(row.row) != each.widthKhz || each.portCount >= 0 && table.ports(row.row) != each.portCount) out.getOrPut(entry) { ArrayList() } += each
+        }
+        return out
+    }
+
+    /** The cell [key] as the files have it, for a list of cells with their details of [day]; null if none has it. */
+    fun asCollected(key: CellKey, day: java.time.LocalDate): CollectedCell? {
+        val at = rowsOf(key).firstOrNull() ?: return null
+        val table = filed[at.file]
+        return CollectedCell(
+            key.tech, (key.network / 1000).toString().padStart(3, '0'), (key.network % 1000).toString().padStart(2, '0'), table.area(at.row), key.id, table.gnbBits(at.row),
+            table.code(at.row), table.channel(at.row), table.azimuth(at.row), table.cellName(at.row), table.name(at.site), table.network(at.site).operator, table.address(at.site),
+            table.lat(at.site), table.lon(at.site), day, day, table.accuracy(at.site), table.description(at.site),
+        )
+    }
+
     /** Whether the collected cell [key] stands on a file's site. */
     fun hasSiteOf(key: CellKey): Boolean = key in overById
+
+    private val collectedBy: Map<CellKey, CollectedOnSite> by lazy { collected.associateBy { it.cell.key } }
+
+    /** The cell [key] as the map has it: collected, or the files' own; null if it is on none of the sites in use. */
+    fun shownCell(key: CellKey): FileCell? {
+        val on = collectedBy[key] ?: return rowOf(key)
+        return on.now.takeIf { on.fileId != OWN || own?.enabled == true }
+    }
+
+    /** The site of [shownCell]. */
+    fun shownSite(key: CellKey): FileSite? = collectedBy[key]?.site ?: siteOf(key)
 
     /** What [lacking] finds. */
     sealed interface Lacking {
@@ -323,16 +375,33 @@ class FileCellIndex private constructor(
      * The file's cell for [cell]. [network] (MCC × 1000 + MNC, the SIM's serving network) applies to cells that name
      * none; [reference] is the phone's location, or the serving site while that is unknown.
      */
-    fun resolve(cell: RadioCell, network: Int?, reference: LatLon?): FileMatch? =
-        resolve(cell.rat, networkOf(cell.mcc, cell.mnc) ?: network, cell.cellId, cell.tac, cell.arfcn, cell.pci, reference)
+    fun resolve(cell: RadioCell, network: Int?, reference: LatLon?): FileMatch? = resolve(cell, network, reference, Search(reference))
 
     /** The file's cell for one that a message names. */
-    fun resolve(cell: NamedCell, network: Int?, reference: LatLon?): FileMatch? {
+    fun resolve(cell: NamedCell, network: Int?, reference: LatLon?): FileMatch? = resolve(cell, network, reference, Search(reference))
+
+    /**
+     * The same for a carrier used together with the serving cell (an SCell, the NR leg of an LTE cell): by channel and code
+     * it is looked for around [serving], the serving cell's site, or around [reference] while that is unknown.
+     */
+    fun resolveCarrier(cell: RadioCell, network: Int?, reference: LatLon?, serving: LatLon?): FileMatch? =
+        resolve(cell, network, reference, Search(serving ?: reference, CARRIER_MOST_M, CARRIER_SURE_M))
+
+    fun resolveCarrier(cell: NamedCell, network: Int?, reference: LatLon?, serving: LatLon?): FileMatch? =
+        resolve(cell, network, reference, Search(serving ?: reference, CARRIER_MOST_M, CARRIER_SURE_M))
+
+    /** Where a cell with only a channel and a code is looked for: up to [mostM] from [from], ambiguous beyond [sureM]. */
+    private class Search(val from: LatLon?, val mostM: Double = MAX_DISTANCE_M, val sureM: Double = MAX_DISTANCE_M)
+
+    private fun resolve(cell: RadioCell, network: Int?, reference: LatLon?, search: Search): FileMatch? =
+        resolve(cell.rat, networkOf(cell.mcc, cell.mnc) ?: network, cell.cellId, cell.tac, cell.arfcn, cell.pci, reference, search, CellNetworks.split(cell.networks).mapNotNullTo(HashSet(2), CellNetworks::number))
+
+    private fun resolve(cell: NamedCell, network: Int?, reference: LatLon?, search: Search): FileMatch? {
         fun Int.known(): Int? = takeIf { it >= 0 }
-        return resolve(cell.rat, cell.network.known() ?: network, cell.id, cell.area.known(), cell.channel.known(), cell.code.known(), reference)
+        return resolve(cell.rat, cell.network.known() ?: network, cell.id, cell.area.known(), cell.channel.known(), cell.code.known(), reference, search, cell.networks)
     }
 
-    private fun resolve(rat: Rat, network: Int?, identity: Long?, area: Int?, channel: Int?, code: Int?, reference: LatLon?): FileMatch? {
+    private fun resolve(rat: Rat, network: Int?, identity: Long?, area: Int?, channel: Int?, code: Int?, reference: LatLon?, search: Search, shared: Set<Int>): FileMatch? {
         if (isEmpty) return null
         val tech = techOf(rat) ?: return null
         val id = identity?.takeIf { it >= 0 }
@@ -340,12 +409,28 @@ class FileCellIndex private constructor(
             // Its network's cells first, then those of files that name no network.
             if (network != null) byIdentity(tech, network, id, area, reference)?.let { return it }
             byIdentity(tech, null, id, area, reference)?.let { return it }
+            if (network != null && (tech == CellTech.LTE || tech == CellTech.NR)) byOtherNetwork(tech, network, shared, id, area, channel ?: -1, code ?: -1, reference)?.let { return it }
         }
-        return byRadio(tech, network, channel ?: return null, code ?: return null, reference)
+        return byRadio(tech, network, channel ?: return null, code ?: return null, id, reference, search)
     }
 
     /** A cell that may be the one asked for: its file, site and row there, or the collected one on that site. */
     private class Candidate(val file: Int, val site: Int, val row: Int, val over: CollectedOnSite? = null)
+
+    /**
+     * A cell the files have as another network's: operators share cells, and a file may hold one under the base station's
+     * network alone. That is one of the networks the cell lists ([shared]) or, where they are not known, a network of the
+     * same country whose cell of this identity has the same channel and code too.
+     */
+    private fun byOtherNetwork(tech: CellTech, network: Int, shared: Set<Int>, id: Long, area: Int?, channel: Int, code: Int, reference: LatLon?): FileMatch? {
+        val others = LinkedHashSet<Int>(4)
+        for (other in shared) if (other != network) others += other
+        for (table in tables) table.byId.forEach(CellTable.idKey(tech, id)) { row ->
+            val other = netOf(table, table.siteOf(row))
+            if (other != null && other != network && other / 1000 == network / 1000 && code >= 0 && table.code(row) == code && CollectedCells.sameCarrier(tech, table.channel(row), channel)) others += other
+        }
+        return others.firstNotNullOfOrNull { byIdentity(tech, it, id, area, reference) }
+    }
 
     private fun byIdentity(tech: CellTech, network: Int?, id: Long, area: Int?, reference: LatLon?): FileMatch? {
         if (network != null) overById[CellKey(network, tech, id)]?.let { return match(Candidate(it.file, it.site, -1, it.cell), reference, exact = true, ambiguous = false) }
@@ -368,7 +453,9 @@ class FileCellIndex private constructor(
         return match(chosen, reference, exact = !unsure, ambiguous = unsure)
     }
 
-    private fun byRadio(tech: CellTech, network: Int?, channel: Int, code: Int, reference: LatLon?): FileMatch? {
+    /** By [channel] and [code]; [id] is the cell's identity where it gives one, which no file has. */
+    private fun byRadio(tech: CellTech, network: Int?, channel: Int, code: Int, id: Long?, reference: LatLon?, search: Search): FileMatch? {
+        val from = search.from
         var best: Candidate? = null
         var bestAway: Double? = null
         var second: Double? = null
@@ -378,10 +465,11 @@ class FileCellIndex private constructor(
             // Skip other networks' cells; a file without a network matches any.
             val net = over?.cell?.key?.network ?: netOf(table, site)
             if (network != null && net != null && net != network) return
+            if (id != null && isAnother(tech, over?.cell?.node ?: table.node(row), over?.cell?.cell ?: table.cell(row), id)) return
             // A country has hundreds of cells with one channel and code; most are too far by latitude alone.
-            if (reference != null && abs(table.lat(site) - reference.lat) > MAX_DISTANCE_DEGREES) return
-            val away = away(file, site, reference)
-            if (away != null && away > MAX_DISTANCE_M) return
+            if (from != null && abs(table.lat(site) - from.lat) > search.mostM / METRES_PER_DEGREE) return
+            val away = away(file, site, from)
+            if (away != null && away > search.mostM) return
             val kept = best
             when {
                 kept == null -> {
@@ -410,10 +498,10 @@ class FileCellIndex private constructor(
         if (bestAway == null && secondSeen) return null
         val other = second
         val near = bestAway
-        if (near == null || reference == null) return match(chosen, reference, exact = false, ambiguous = false)
-        val nearer = if (near < SURE_M) 0 else nearer(tech, network, channel, reference, near)
+        if (near == null || from == null) return match(chosen, reference, exact = false, ambiguous = false)
+        val nearer = if (near < SURE_M) 0 else nearer(tech, network, channel, from, near)
         if (nearer > CROWD_MOST) return null
-        val unsure = nearer > CROWD || other != null && other < max(near * AMBIGUOUS_RATIO, near + AMBIGUOUS_MARGIN_M)
+        val unsure = near > search.sureM || nearer > CROWD || other != null && other < max(near * AMBIGUOUS_RATIO, near + AMBIGUOUS_MARGIN_M)
         return match(chosen, reference, exact = false, ambiguous = unsure)
     }
 
@@ -498,10 +586,17 @@ class FileCellIndex private constructor(
 
         /** No network gives a channel's code out twice this close. */
         private const val SURE_M = 2_000.0
-        private const val METRES_PER_DEGREE = 111_000.0
 
-        /** [MAX_DISTANCE_M] along a meridian and a little more; a degree is 111.2 km. */
-        private const val MAX_DISTANCE_DEGREES = MAX_DISTANCE_M / METRES_PER_DEGREE
+        /**
+         * A carrier's site is the serving cell's or one near it: within 4 km on one technology and 5 km for an NR leg.
+         * Beyond the first a match is ambiguous, beyond the second it is another cell with the same code.
+         * [CROWD] alone does not tell that where the files have few sites.
+         */
+        private const val CARRIER_SURE_M = 5_000.0
+        private const val CARRIER_MOST_M = 10_000.0
+
+        /** A little under a degree of a meridian, 111.2 km, so that a limit in degrees cuts nothing off. */
+        private const val METRES_PER_DEGREE = 111_000.0
 
         /**
          * Indexes the enabled, loaded files of [entries], with the [collecting] cells over them; [last] is the index before.
@@ -535,6 +630,18 @@ class FileCellIndex private constructor(
             val country = mcc?.trim()?.toIntOrNull() ?: return null
             val net = mnc?.trim()?.toIntOrNull() ?: return null
             return if (country in 0..999 && net in 0..999) country * 1000 + net else null
+        }
+
+        /**
+         * Whether a file's cell, by its [node] and [cell] number (−1 unknown), is certainly not the one of the identity [id].
+         * An eNB or gNB has a channel and PCI once, so its number is enough, by any length of a gNB's: a file may not give
+         * it. An RNC repeats its codes, so there the cell's own number counts.
+         */
+        private fun isAnother(tech: CellTech, node: Long, cell: Long, id: Long): Boolean = when (tech) {
+            CellTech.GSM -> cell >= 0 && cell != id
+            CellTech.UMTS -> cell >= 0 && cell != (id and 0xFFFF) || node >= 0 && id > 0xFFFF && node != id ushr 16
+            CellTech.LTE -> node >= 0 && node != id ushr 8
+            CellTech.NR -> node >= 0 && NciSplit.LENGTHS.none { NciSplit.gnb(id, it) == node }
         }
 
         /** The site's network the same way; null for a file that names none. */

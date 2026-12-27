@@ -13,7 +13,7 @@ static struct { int used; char path[200]; } dirs[8];
 static struct { int node, writing; } files[8];
 
 /* Quirks a scenario can switch on. */
-static int items_whole, no_lstat, subsystem = 0x13, piece = 4096, dir_dies_at, spc_given, sent, nothing_to_sync, status_asks, mode_set = -1;
+static int items_whole, no_lstat, subsystem = 0x13, piece = 4096, dir_dies_at, spc_given, sent, nothing_to_sync, status_asks, mode_set = -1, mute;
 static int space_shift, space_odd;              /* STATFS numbers 4 bytes later; invalid numbers */
 static unsigned char nv[2][2][128];             /* items 10 and 11 of each SIM */
 static int nv_set[2][2];
@@ -255,6 +255,7 @@ static int modem_answers(unsigned char *req, int n, unsigned char *buf) {
     int length = -1;
     sent++;
     if (req[0] == 0x4B && (req[1] == 0x13 || req[1] == 0x3E)) {
+        if (mute) return 0;
         if (req[1] == subsystem) length = efs_answer(req, n, buf);
     } else if (req[0] == 0x4B && req[1] == 0x55) {
         memcpy(buf, req, 4);
@@ -582,6 +583,18 @@ static void alternate_subsystem(void) {
     expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\"}"), "\"how\":\"open\",\"hex\":\"0500\"}");
     assert(efs_subsystem == 0x3E && efs_settled);
     expect(ask("{\"cmd\":\"efs_ls\",\"path\":\"/policyman\"}"), "\"n\":\"deep\"");
+}
+
+/* A modem that leaves file commands unanswered: one command waited for, not the fallbacks after it, and said so. */
+static void no_reply(void) {
+    mute = 1;
+    int was = sent;
+    expect(ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/mode\"}"), "{\"ok\":false,\"error\":\"open\",\"errno\":0,\"silent\":true}");
+    assert(sent == was + 1);
+    mute = 0;
+    const char *none = ask("{\"cmd\":\"efs_read\",\"path\":\"/nv/item_files/none\"}");
+    expect(none, "\"errno\":2}");
+    assert(!strstr(none, "silent"));
 }
 
 /* A line longer than any request is dropped and the next one answered. */

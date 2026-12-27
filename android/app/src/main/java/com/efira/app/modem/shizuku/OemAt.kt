@@ -22,7 +22,16 @@ import kotlin.concurrent.thread
  *
  * [subscription] maps a slot to its subscription, for Motorola's form.
  */
-internal class OemAt(private val gate: Gate, private val mediatek: Boolean, private val subscription: (slot: Int) -> Int, private val log: (String) -> Unit = {}) {
+internal class OemAt(
+    private val gate: Gate,
+    private val mediatek: Boolean,
+    private val subscription: (slot: Int) -> Int,
+    private val log: (String) -> Unit = {},
+    /** Without root on a UNISOC phone: AT through the phone's log service as the shell user. */
+    private val unisocShell: UnisocAtBridge? = null,
+    /** On a rooted UNISOC phone: an AT ring of the modem's, held by the app's own helper. It names no SIM. */
+    private val unisocRing: UnisocAtBridge? = null,
+) {
     private class Way(val name: String, val testMs: Long, val method: Boolean, val sided: Boolean = true, val send: (slot: Int, command: String) -> String) {
         /** A vendor AT call that returns only the reply lines, never the final OK. */
         var bare = false
@@ -72,8 +81,19 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
     private fun find(): Way? {
         val listed = services()
         val candidates = sequence {
-            for (unisoc in UNISOC) if (unisoc.service in listed) binderOf(unisoc.service)?.let { yield(unisocWay(unisoc, it)) }
-            val makers = listOf(MEDIATEK_SERVICE) + listed.keys.filter { it != MEDIATEK_SERVICE && it != PHONE_SERVICE && SERVICE_NAMES.containsMatchIn(it) }
+            unisocRing?.let { ring ->
+                yield(Way("the root helper's AT ring", BRIDGE_TEST_MS, method = false, sided = false) { slot, command -> ring.send(slot, command) })
+            }
+            unisocShell?.let { bridge ->
+                yield(Way("log_service.sendAt", BRIDGE_TEST_MS, method = false) { slot, command -> bridge.send(slot, command) })
+            }
+            for (unisoc in UNISOC) if (unisoc.service in listed) {
+                shellBinderOf(unisoc.service)?.let { yield(unisocWay(unisoc, it)) }
+            }
+            extRadioWay(listed)?.let { yield(it) }
+            val makers = listOf(MEDIATEK_SERVICE) + listed.keys.filter {
+                it != MEDIATEK_SERVICE && it != PHONE_SERVICE && it != EXT_RADIO_SLOT1 && it != EXT_RADIO_SLOT2 && SERVICE_NAMES.containsMatchIn(it)
+            }
             for (service in makers) yieldAll(waysOf(service, listed[service], rawOnly = false))
             // Telephony's own interface also passes OEM requests to the radio's software; only MediaTek's answers.
             if (mediatek) yieldAll(waysOf(PHONE_SERVICE, listed[PHONE_SERVICE], rawOnly = true))
@@ -123,12 +143,23 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
         match.groupValues[1] to match.groupValues[2].ifEmpty { null }
     }.toMap()
 
-    private fun binderOf(service: String): IBinder? = runCatching { gate.binder(service) }.getOrNull()
+    /** A vendor service the app can't see in ServiceManager: fetched as the shell's user. */
+    private fun shellBinderOf(service: String, logMissing: Boolean = true): IBinder? {
+        val binder = try {
+            gate.found(service)
+        } catch (failure: Exception) {
+            log("$service: ${failure.message}")
+            return null
+        }
+        if (binder == null && logMissing) log("$service: not found as ${gate.caller}")
+        return binder
+    }
 
     /** A service's forms: OEM request by slot, without slot, by subscription (Motorola), then "send AT" calls. */
     private fun waysOf(service: String, descriptor: String?, rawOnly: Boolean): List<Way> {
-        val binder = binderOf(service) ?: return emptyList()
+        val binder = shellBinderOf(service, logMissing = false) ?: return emptyList()
         val kind = descriptor ?: runCatching { binder.interfaceDescriptor }.getOrNull() ?: return emptyList()
+        if (kind.isBlank()) return emptyList()
         val target = runCatching { binder.asHidden(kind, MakerFramework.type("$kind\$Stub")?.classLoader) }.getOrElse {
             if (service == MEDIATEK_SERVICE) log("$service ($kind): its class is not found")
             return emptyList()
@@ -194,15 +225,45 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
     // ── Unisoc ──
 
     /** A Unisoc radio tool: its service, the transaction code of its "send AT", and the request and reply layouts. */
-    private class Unisoc(val service: String, val name: String, val code: Int, val write: Parcel.(slot: Int, command: String) -> Unit, val read: Parcel.() -> String)
+    private class Unisoc(val service: String, val name: String, val code: Int, val write: Parcel.(slot: Int, command: String) -> Unit, val read: Parcel.() -> String) {
+        /** AIDL interfaces the shell gets by name; the app itself may not call getInterfaceDescriptor. */
+        val interfaceName: String? get() = if (service == TOOL_CONTROL_SERVICE) "vendor.sprd.hardware.tool.IToolControl" else null
+    }
 
     /** Their classes aren't loadable by the app, so each call is laid out by hand ([callByNumber]). */
     private fun unisocWay(tool: Unisoc, binder: IBinder) = Way(tool.name, RAW_TEST_MS, method = false) { slot, command ->
-        binder.callByNumber(tool.code, { tool.write(this, slot, command) }, tool.read)
+        val named = tool.interfaceName
+        if (named != null) {
+            binder.callByNumberAs(named, tool.code, { tool.write(this, slot, command) }) { tool.read(this) }
+        } else {
+            binder.callByNumber(tool.code, { tool.write(this, slot, command) }) { tool.read(this) }
+        }
+    }
+
+    /**
+     * The modem's extended radio service: `sendCmdSync(slot, line)` is the call the tool service itself uses to reach
+     * the AT channel. One service per SIM, so the way keeps both.
+     */
+    private fun extRadioWay(listed: Map<String, String?>): Way? {
+        val first = if (EXT_RADIO_SLOT1 in listed) shellBinderOf(EXT_RADIO_SLOT1, logMissing = false) else null
+        val second = if (EXT_RADIO_SLOT2 in listed) shellBinderOf(EXT_RADIO_SLOT2, logMissing = false) else null
+        if (first == null && second == null) return null
+        return Way("IExtRadioModem.sendCmdSync", RAW_TEST_MS, method = false) { slot, command ->
+            val binder = (if (slot == 1) second else first) ?: throw IOException("no IExtRadioModem for slot ${slot + 1}")
+            binder.callByNumberAs(EXT_RADIO_INTERFACE, EXT_RADIO_SEND_SYNC, {
+                writeInt(slot)
+                writeString(command)
+            }) { readString().orEmpty() }
+        }
     }
 
     private companion object {
         const val PHONE_SERVICE = "phone"
+        const val TOOL_CONTROL_SERVICE = "vendor.sprd.hardware.tool.IToolControl/default"
+        const val EXT_RADIO_INTERFACE = "vendor.unisoc.hardware.radio.modem.IExtRadioModem"
+        const val EXT_RADIO_SLOT1 = "$EXT_RADIO_INTERFACE/slot1"
+        const val EXT_RADIO_SLOT2 = "$EXT_RADIO_INTERFACE/slot2"
+        const val EXT_RADIO_SEND_SYNC = 5
 
         /** MediaTek's telephony extension. */
         const val MEDIATEK_SERVICE = "phoneEx"
@@ -213,10 +274,16 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
         val SERVICE_LINE = Regex("""^\d+\s+(\S+): \[(.*)]\s*$""")
 
         /** Services worth probing: radio-related names, and names carrying a chip, phone or OS vendor's name. */
-        val SERVICE_NAMES = Regex((listOf("phone", "telephon", "radio", "modem", "ril", "oem") + MakerFramework.MAKERS).joinToString("|"), RegexOption.IGNORE_CASE)
+        val SERVICE_NAMES = Regex(
+            (listOf(
+                "phone", "telephon", "radio", "modem", "ril", "oem", "vendorlog", "logmanager",
+                "engineer", "factory", "diag", "subsys", "ldd", "guru",
+            ) + MakerFramework.MAKERS).joinToString("|"),
+            RegexOption.IGNORE_CASE,
+        )
 
-        /** "sendAtCmd", "invokeATCommand", "atCmd"… */
-        val AT_CALL = Regex("^(send|invoke|exec|do)?at(cmd|command)", RegexOption.IGNORE_CASE)
+        /** "sendAt", "sendAtCmd", "invokeATCommand", "atCmd"… */
+        val AT_CALL = Regex("^(send|invoke|exec|do)?at($|cmd|command)", RegexOption.IGNORE_CASE)
 
         val UNISOC = listOf(
             // The radio interactor's sendAtCmd(command, out answer[], phone). Some firmwares marshal the answer array
@@ -233,7 +300,7 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
                 val said = createStringArray()?.filterNot { it.isNullOrBlank() }.orEmpty()
                 if (said.isNotEmpty()) said.joinToString("\n") else if (returned < 0) "ERROR" else ""
             },
-            Unisoc("vendor.sprd.hardware.tool.IToolControl/default", "IToolControl #3", 3, { slot, command ->
+            Unisoc(TOOL_CONTROL_SERVICE, "IToolControl #3", 3, { slot, command ->
                 writeInt(slot)
                 writeString(command)
             }) { readString().orEmpty() },
@@ -249,6 +316,9 @@ internal class OemAt(private val gate: Gate, private val mediatek: Boolean, priv
         const val RAW_TEST_MS = 3_000L
         const val CALL_TEST_MS = 9_000L
         const val LISTENER_MS = 8_000L
+
+        /** The first call through the shell bridge starts its helper; later ones answer like a local socket. */
+        const val BRIDGE_TEST_MS = 12_000L
 
         /** An answer through the radio's software takes longer than one from the modem's own port. */
         const val ANSWER_MS = 10_000L
@@ -281,7 +351,7 @@ internal object MakerFramework {
     private val PLAIN = setOf("com", "android", "internal", "vendor", "hardware", "stub", "ext")
 
     /** Chip, phone and OS vendor names found in class and jar names. */
-    val MAKERS = listOf("mediatek", "mtk", "unisoc", "sprd", "shannon", "exynos", "samsung", "sem", "google", "pixel", "oplus", "oppo", "oneplus", "realme", "moto")
+    val MAKERS = listOf("mediatek", "mtk", "unisoc", "sprd", "shannon", "exynos", "samsung", "sem", "google", "pixel", "oplus", "oppo", "oneplus", "realme", "moto", "zte", "nubia")
 
     /** Jar names that may hold vendor telephony whatever the class is called. */
     private val LIKELY_ANYWAY = MAKERS + listOf("telephony", "radio", "framework", "oem")

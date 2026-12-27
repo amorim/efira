@@ -9,7 +9,9 @@
  * A message longer than L3_MAX is cut ("len" keeps the true length). An RRC message is at most 9000 bytes on NR (8188
  * on LTE); longer ones go over the air in segments, each logged separately. The longest log seen is such a segment:
  * an X85's NR and LTE capabilities, 9031 bytes. */
+#ifndef L3_RING
 #define L3_RING 192
+#endif
 #define L3_MAX 16384
 struct l3 { uint32_t seq; uint16_t code; uint8_t sim; int len; int kept; long long wall_ms; uint8_t data[L3_MAX]; };
 static struct l3 l3_ring[L3_RING];
@@ -231,7 +233,7 @@ static int write_raws(int fd) {
     if (!out) return -1;
     size_t n = 0;
     int first = 1;
-    char sip_json[256];
+    char sip_json[512];
     sip_cap_raws_json(sip_json, sizeof sip_json);
     pthread_mutex_lock(&lock);
     n += (size_t)snprintf(out + n, cap - n, "{\"ok\":true,\"version\":\"%s\",", HELPER_VERSION);

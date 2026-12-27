@@ -31,7 +31,7 @@ static int unhex(const char *s, uint8_t *out) {
 static const char *GRANT = "00000000ac0100000411064c04a0f610f500003818000000000000000000000000000000000000000000000000000000000000000022";
 static const char *AGAIN = "08200000df030000081e0260097cfc10f50000581b0000000000000000000000000000000000000000000000000000000000000000960002";
 
-static void feed(int radio, const char *hex, int scell) {
+static void feed_hex(int radio, const char *hex, int scell) {
     uint8_t b[256] = {0};
     int n = unhex(hex, b);
     if (scell) {
@@ -61,11 +61,11 @@ static uint32_t word(const Item *it, int c, int k) {
 int main(void) {
     sched_turn(1000);
     // One second: three grants and one retransmission on the PCell, a grant on the SCell, and an empty record.
-    feed(1, GRANT, 0);
-    feed(1, GRANT, 0);
-    feed(1, GRANT, 0);
-    feed(1, AGAIN, 0);
-    feed(1, GRANT, 1);
+    feed_hex(1, GRANT, 0);
+    feed_hex(1, GRANT, 0);
+    feed_hex(1, GRANT, 0);
+    feed_hex(1, AGAIN, 0);
+    feed_hex(1, GRANT, 1);
     uint8_t nothing[57] = {0};
     lte_ul_record(1, nothing, sizeof nothing);
     sched_turn(2001);

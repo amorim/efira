@@ -1,6 +1,7 @@
 package com.efira.app.modem.qc
 
 import android.content.Context
+import androidx.core.content.edit
 import com.efira.app.modem.Forcing
 import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.ForcingResult
@@ -23,14 +24,19 @@ internal class OlderLockSteps(private val memory: Memory, private val settle: su
     interface Memory {
         fun get(): Set<Rat>?
         fun set(technologies: Set<Rat>?)
+
+        /** NR is missing from them by the phone's own doing ([Forcing.technologiesByPhone]). */
+        var byPhone: Boolean
+
+        /** The technology a [search] holds the SIM to; null when none is under way. */
+        var searching: Rat?
     }
 
     suspend fun lock(command: ForcingCommand.LockCellOf, known: Forcing?): ForcingResult {
         val before = known ?: carry(null).let { it.state ?: return it }
         val narrow = !before.on(command.rat)
-        // Over another such lock the technologies of before the first one stay noted.
         fun note() {
-            if (narrow && memory.get() == null) memory.set(if (before.technologiesForced) before.technologies intersect before.available else emptySet())
+            if (narrow) noteTypes(before)
         }
         if (command.rat in before.older.restart) {
             val locked = carry(command)
@@ -49,6 +55,63 @@ internal class OlderLockSteps(private val memory: Memory, private val settle: su
         // The lock was refused: the SIM isn't left on the older technology for nothing.
         val back = restore(locked.state ?: before) ?: return locked
         return ForcingResult(back.state ?: locked.state, locked.error, locked.note)
+    }
+
+    /**
+     * Holds the SIM to [rat] while [listen] hears its cells, then carries out the lock it returns; without one, or if it
+     * is refused, the SIM gets its technologies back. Must run to its end: only the app's own end cuts it off, and then
+     * [undoSearch] gives them back.
+     */
+    suspend fun search(rat: Rat, known: Forcing?, listen: suspend () -> ForcingCommand.LockCellOf?): ForcingResult {
+        val before = known ?: carry(null).let { it.state ?: return it }
+        if (before.on(rat)) return listen()?.let { lock(it, before) } ?: ForcingResult(before, null)
+        // Noted before the change, as the app may end during it.
+        noteTypes(before)
+        memory.searching = rat
+        val narrowed = carry(ForcingCommand.Technologies(setOf(rat)))
+        if (narrowed.error != null) {
+            if (narrowed.state?.on(rat) == false) {
+                memory.searching = null
+                memory.set(null)
+                return narrowed
+            }
+            return ForcingResult(endSearch(narrowed.state ?: before).state ?: narrowed.state, narrowed.error, narrowed.note)
+        }
+        val locked = listen()?.let { carry(it) }
+        if (locked != null && locked.error == null) {
+            memory.searching = null
+            return hold(rat, locked)
+        }
+        val back = endSearch(locked?.state ?: narrowed.state ?: before)
+        return ForcingResult(back.state ?: locked?.state ?: narrowed.state, locked?.error ?: back.error, locked?.note ?: back.note)
+    }
+
+    /** Gives back what a [search] cut off by the app's end took away; null when there was none, or nothing to give back. */
+    suspend fun undoSearch(): ForcingResult? {
+        val rat = memory.searching ?: return null
+        val now = carry(null).let { it.state ?: return it }
+        // Other technologies since are the user's own choice; a lock that did take gives them back with its release.
+        if (!now.on(rat) || !now.cells(rat).isNullOrEmpty()) {
+            memory.searching = null
+            if (!now.on(rat)) memory.set(null)
+            return null
+        }
+        return endSearch(now)
+    }
+
+    /** The technologies back after a search; still noted for [undoSearch] when that fails. */
+    private suspend fun endSearch(now: Forcing): ForcingResult {
+        val kept = memory.get()
+        val back = restore(now) ?: ForcingResult(now, null)
+        if (back.error == null) memory.searching = null else memory.set(kept)
+        return back
+    }
+
+    /** Notes what a lock or a search takes from the SIM; over another such lock what was there before the first one stays. */
+    private fun noteTypes(before: Forcing) {
+        if (memory.get() != null) return
+        memory.set(if (before.technologies.containsAll(before.openTechnologies)) emptySet() else before.technologies intersect before.available)
+        memory.byPhone = before.technologiesByPhone
     }
 
     suspend fun release(command: ForcingCommand.ReleaseCellOf): ForcingResult {
@@ -79,7 +142,7 @@ internal class OlderLockSteps(private val memory: Memory, private val settle: su
     private suspend fun restore(now: Forcing): ForcingResult? {
         val back = memory.get() ?: return null
         memory.set(null)
-        return carry(ForcingCommand.Technologies(back.ifEmpty { now.openTechnologies }))
+        return carry(ForcingCommand.Technologies(back.ifEmpty { now.openTechnologies }, memory.byPhone && back.isNotEmpty()))
     }
 }
 
@@ -93,4 +156,15 @@ internal class OlderTypeMemory(context: Context, private val slot: Int) : OlderL
     override fun set(technologies: Set<Rat>?) {
         prefs.edit().apply { if (technologies == null) remove("slot$slot") else putString("slot$slot", technologies.joinToString(",") { it.name }) }.apply()
     }
+
+    override var byPhone: Boolean
+        get() = prefs.getBoolean("byphone$slot", false)
+        set(value) = prefs.edit { if (value) putBoolean("byphone$slot", true) else remove("byphone$slot") }
+
+    override var searching: Rat?
+        get() = prefs.getString("search$slot", null)?.let { name -> Rat.entries.firstOrNull { it.name == name } }
+        set(value) {
+            // Written at once: it is there for a process that ends without warning.
+            prefs.edit(commit = true) { if (value == null) remove("search$slot") else putString("search$slot", value.name) }
+        }
 }

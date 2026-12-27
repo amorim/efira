@@ -31,6 +31,7 @@ import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
+import org.maplibre.android.style.layers.PropertyValue
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.layers.TransitionOptions
 import org.maplibre.android.style.sources.GeoJsonSource
@@ -763,7 +764,55 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                 line.setProperties(PropertyFactory.lineOpacity(0f))
             }
         }
-        for (turn in 0..1) fadeSectors(style, turn, fade)
+        for (turn in 0..1) {
+            fadeEstimates(style, turn, fade)
+            fadeSectors(style, turn, fade)
+        }
+    }
+
+    /** The petals of estimated directions, and which of their two sets of layers has them, as the lit sectors'. */
+    private var estimatesJson = EMPTY
+    private var estimatesTurn = 0
+
+    /** Petals of the directions that are not the files' ([Sectors.estimated]), the worked out ones with a dashed edge; EMPTY for none. */
+    fun setFileEstimates(geoJson: String) {
+        if (estimatesJson == geoJson) return
+        estimatesJson = geoJson
+        estimatesTurn = 1 - estimatesTurn
+        val loaded = style ?: return
+        (loaded.getSource(SOURCE_ESTIMATES + estimatesTurn) as? GeoJsonSource)?.setGeoJson(geoJson)
+        for (turn in 0..1) fadeEstimates(loaded, turn, fade = true)
+    }
+
+    private fun fadeEstimates(style: Style, turn: Int, fade: Boolean) {
+        val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
+        val shown = petalsOn && turn == estimatesTurn
+        val satellite = styleId.isSatellite
+        (style.getLayer(LAYER_ESTIMATES + turn) as? FillLayer)?.run {
+            fillOpacityTransition = fading
+            setProperties(PropertyFactory.fillOpacity(if (!shown) 0f else if (satellite) 0.08f else 0.065f))
+        }
+        for (edge in listOf(LAYER_ESTIMATES_EDGE, LAYER_ESTIMATES_SET)) (style.getLayer(edge + turn) as? LineLayer)?.run {
+            lineOpacityTransition = fading
+            setProperties(PropertyFactory.lineOpacity(if (!shown) 0f else if (satellite) 0.6f else 0.45f))
+        }
+    }
+
+    private fun addEstimates(style: Style) {
+        for (turn in 0..1) {
+            val source = SOURCE_ESTIMATES + turn
+            style.addSource(GeoJsonSource(source, if (turn == estimatesTurn) estimatesJson else EMPTY))
+            style.addLayer(
+                FillLayer(LAYER_ESTIMATES + turn, source).withProperties(PropertyFactory.fillColor(Expression.toColor(Expression.get("c"))), PropertyFactory.fillAntialias(false))
+                    .also { it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
+            )
+            fun edge(id: String, vararg more: PropertyValue<*>, which: Expression) = style.addLayer(
+                LineLayer(id + turn, source).withProperties(PropertyFactory.lineColor(Expression.toColor(Expression.get("c"))), PropertyFactory.lineWidth(1f), *more)
+                    .also { it.setFilter(Expression.all(Expression.not(Expression.has("s")), which)); it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
+            )
+            edge(LAYER_ESTIMATES_EDGE, PropertyFactory.lineDasharray(arrayOf(3f, 3f)), which = Expression.not(Expression.has("h")))
+            edge(LAYER_ESTIMATES_SET, which = Expression.has("h"))
+        }
     }
 
     /** Takes away the petals that are not [fileSites]' any more. */
@@ -813,6 +862,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     /** The lit sectors, at the bottom, and all petals under them. */
     private fun addSectors(style: Style) {
+        addEstimates(style)
         for (turn in 0..1) {
             val source = SOURCE_SECTORS + turn
             style.addSource(GeoJsonSource(source, if (turn == sectorsTurn) modemSectorsJson else EMPTY))
@@ -1646,7 +1696,11 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         private const val PETALS_FADE_MS = 200L
         private const val PETALS_UNSEEN = 0.001f
 
-        // Each with its turn after it ([sectorsTurn]).
+        // Each with its turn after it ([estimatesTurn], [sectorsTurn]).
+        private const val SOURCE_ESTIMATES = "file-estimates-"
+        private const val LAYER_ESTIMATES = "file-estimates-fill-"
+        private const val LAYER_ESTIMATES_EDGE = "file-estimates-edge-"
+        private const val LAYER_ESTIMATES_SET = "file-estimates-set-"
         private const val SOURCE_SECTORS = "modem-sectors-"
         private const val LAYER_SECTORS = "modem-sectors-fill-"
         private const val LAYER_SECTORS_EDGE = "modem-sectors-edge-"

@@ -156,6 +156,12 @@ data class DiagNrCarrier(
     /** Levels per antenna (null where an antenna has none): RSRP, SS-SINR, CSI-SINR, Inband RSSI (Qualcomm 0xB8C9). */
     val rsrpRx: List<Double?>? = null, val sinrRx: List<Double?>? = null, val csiSinrRx: List<Double?>? = null,
     val rssi: Double? = null, val rssiRx: List<Double?>? = null,
+    /** SINR of the last PDSCH blocks per receive antenna, null for one not in use (Samsung's service mode on Exynos). */
+    val pdschSinrRx: List<Double?>? = null,
+    /** Whether the SCell is activated, not only configured, where the source tells (Samsung's service mode). */
+    val activated: Boolean? = null,
+    /** The DL BLER in tens of percent, cut (1: 10–19 %), from a source that knows no finer [bler] (Samsung's service mode). */
+    val blerTens: Int? = null,
     /**
      * UL over the window: mean RBs, MCS (excluding retransmission indices) and layers per grant, the most used
      * modulation, the last transmit mode (SISO, SMSL, SMDL), the share of bytes sent as retransmissions (%), and mean
@@ -372,6 +378,8 @@ data class GsmDedicatedChannel(
     val rxLevFull: Int?, val rxLevSub: Int?, val rxQualFull: Int?, val rxQualSub: Int?,
     /** What [radioLinkCounter] counts down from, as the modem uses it (MediaTek). */
     val radioLinkMax: Int? = null,
+    /** The modem does not say whether the channel is ciphered: a null [cipher] is then not «off» (Shannon). */
+    val cipherUnknown: Boolean = false,
 )
 
 /**
@@ -617,6 +625,12 @@ data class NbiotRach(
     val passed: Boolean?,
 )
 
+/**
+ * How often the modem read an NB-IoT cell's MIB and SIB1, and how often what it received was broken. The modem counts on
+ * from one stay to the next.
+ */
+data class NbiotReads(val mib: Int, val mibFailed: Int, val sib1: Int, val sib1Failed: Int)
+
 /** NB-IoT (Cat-NB1/NB2) serving cell, measurements, scheduling, data and random access (Qualcomm 0xB240..0xB250). */
 data class DiagNbiot(
     val earfcn: Long? = null,
@@ -643,6 +657,7 @@ data class DiagNbiot(
     val uplink: NbiotUplink? = null,
     val dci: NbiotDci? = null,
     val rach: NbiotRach? = null,
+    val reads: NbiotReads? = null,
 )
 
 /**
@@ -655,6 +670,13 @@ data class SourceTotals(
     val nrDown: Double? = null, val nrUp: Double? = null,
     val lteTxPower: Double? = null, val nrTxPower: Double? = null,
 )
+
+/**
+ * Only a word or two of the modem's, such as the RRC state, a power or a call's codec (a maker's telephony service), and
+ * no carrier's figures nor rates: no pages of their own come with it, and Android's counts stay the better ones.
+ */
+internal val DiagStats.slight: Boolean
+    get() = !ratesMeasured && carriers.isEmpty() && nr.isEmpty() && totals.let { it == null || it == SourceTotals(lteTxPower = it.lteTxPower, nrTxPower = it.nrTxPower) }
 
 /** Null for totals that say nothing. */
 internal fun SourceTotals.orNone(): SourceTotals? = takeIf { it != SourceTotals() }
@@ -765,7 +787,8 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
     val nrLayers: NrLayerRates? = null,
     /**
      * LTE's, likewise (Qualcomm: B087, B097, B0A4; Shannon: RLC 0x4B and PDCP 0x4C, MAC from the carriers' rates). With
-     * NR the split bearer's PDCP counts as NR's, so LTE PDCP is then only signalling (Qualcomm) or nothing (Shannon).
+     * NR the split bearer's PDCP counts as NR's, so LTE PDCP is then only signalling (Qualcomm) or nothing (Shannon);
+     * [ltePdcpDown] has the leg's.
      */
     val lteLayers: NrLayerRates? = null,
     /**
@@ -827,6 +850,8 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
      * Not written to logs.
      */
     val nrUnnamed: List<NrCellRate> = emptyList(),
+    /** The CSI-RS SINR by resource, whose carrier RRC tells ([com.efira.app.modem.withPorts]; Shannon). */
+    val nrCsiSinr: List<com.efira.app.modem.CsiRsSinr> = emptyList(),
     /**
      * The modem's LTE scheduler was read for the window, so an LTE carrier with nothing on it really had nothing: its
      * BLER and RBs are 0 for DL ([lteDownCounted]) and UL ([lteUpCounted]), and DL modulations too
@@ -864,8 +889,18 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
      * unknown, not 0, and [totals] has what the screen gives.
      */
     val ratesMeasured: Boolean = true,
+    /**
+     * The carriers are counted, but some of a modem's figures the source never has (UNISOC's log: transmit powers, PMI): a row comes with
+     * its first value, as with [ratesMeasured] false.
+     */
+    val sparse: Boolean = false,
     /** What such a source gives for a technology as a whole; null from one that counts by carrier. */
-    val totals: SourceTotals? = null) {
+    val totals: SourceTotals? = null,
+    /**
+     * No log came in the window though the phone was receiving data ([StallWatch]): nothing was measured. The carriers
+     * are the last ones the helper heard of, and the rates are unknown, not 0.
+     */
+    val stalled: Boolean = false) {
     /**
      * NR cell group DL PHY rate, Mbit/s: every carrier's transport blocks (the PHY rate in the layer figures where the
      * modem counts it that way).
@@ -881,6 +916,34 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
      */
     val nrPhyUp: Double?
         get() = (if (nrRatesByCarrier) nr.mapNotNull { it.ulMbps } else nr.mapNotNull { it.ulPhyMbps }).takeIf { it.isNotEmpty() }?.sum()
+
+    /**
+     * NSA: DL PDCP rate over each leg, Mbit/s; null where the legs can't be told apart. The modem counts a split bearer's
+     * PDCP once, both legs together ([NrLayerRates.pdcpDown]), and its RLC, the same PDUs, per leg. PDCP is shared in
+     * proportion to RLC, not by subtraction: the counters' windows end at slightly different times. LTE also has bearers
+     * of its own (signalling, IMS), capped by its RLC: MediaTek's LTE figure is the IP rate of both legs.
+     */
+    val ltePdcpDown: Double?
+        get() = splitPdcpOverLte?.let { split ->
+            val own = lteLayers?.pdcpDown ?: 0.0
+            maxOf(split, minOf(own, lteLayers?.rlcDown ?: own))
+        }
+    val nrPdcpDown: Double?
+        get() = splitPdcpOverLte?.let { split -> nrLayers?.pdcpDown?.minus(split) }
+
+    /** LTE's part of the split bearer's PDCP; a leg whose RLC is unknown has what the other leaves. */
+    private val splitPdcpOverLte: Double?
+        get() {
+            val both = nrLayers?.pdcpDown ?: return null
+            val lte = lteLayers?.rlcDown
+            val nr = nrLayers.rlcDown
+            return when {
+                lte != null && nr != null -> if (lte + nr > 0) both * lte / (lte + nr) else 0.0.takeIf { both == 0.0 }
+                lte != null -> minOf(lte, both)
+                nr != null -> both - minOf(nr, both)
+                else -> null
+            }
+        }
 
     /** DL of all carriers together, LTE and NR, Mbit/s; 0 where unknown ([downMbps]). */
     val totalMbps: Double
@@ -934,6 +997,10 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 nr = nr,
                 lteTimingAdvance = line.whole("lte_ta"), nrTimingAdvance = line.whole("nr_ta"),
                 nrNeighbours = o.optJSONArray("nr_nb")?.rows()?.map { DiagNrNeighbour(it.getLong(0), it.getInt(1), it.numberAt(2)?.toInt(), it.getDouble(3), it.getDouble(4), it.numberAt(5)) },
+                nrCsiSinr = o.optJSONArray("nr_csi")?.rows().orEmpty().map { m ->
+                    fun whole(a: JSONArray) = List(a.length()) { a.getInt(it) }
+                    com.efira.app.modem.CsiRsSinr(m.getInt(0), m.getInt(1), m.numberAt(2), m.getInt(3), m.getInt(4), whole(m.getJSONArray(5)), whole(m.getJSONArray(6)))
+                },
                 lteNeighbours = o.optJSONArray("lte_nb")?.rows().orEmpty().map { DiagLteNeighbour(it.getLong(0), it.getInt(1), it.getDouble(2), it.numberAt(3), it.numberAt(4)) },
                 nrLayers = nrLayers, lteLayers = line.layers("lte"),
                 rtpDown = o.optJSONArray("rtp_down")?.let(::rtp), rtpUp = o.optJSONArray("rtp_up")?.let(::rtp),
@@ -951,7 +1018,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 nrRatesByCarrier = !line.exact || o.optBoolean("nr_by_cc"), nrDownByCarrier = !line.exact || o.optBoolean("nr_down_by_cc"),
                 nrUpByCarrier = !line.exact || o.optBoolean("nr_up_by_cc"),
                 lteUpPartial = o.optBoolean("lte_ul_part"),
-                ratesMeasured = o.optInt("no_rates") != 1,
+                ratesMeasured = o.optInt("no_rates") != 1, sparse = o.optInt("sparse") == 1,
                 totals = line.levels("totals")?.takeIf { it.size == 6 }?.let { SourceTotals(it[0], it[1], it[2], it[3], it[4], it[5]) },
                 subscriptions = o.optJSONArray("subs")?.let { counts ->
                     DiagSubscriptions(
@@ -963,6 +1030,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 vocoder = o.optJSONObject("vocoder")?.let(::vocoder),
                 nas = o.optJSONObject("nas")?.let(::nasState),
                 esmBearer = o.optJSONObject("esm")?.let(::esmBearer),
+                stalled = o.optInt("stalled") == 1,
             )
         }
 
@@ -1056,6 +1124,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 modulation = c.text("mod"), rxAntennas = c.whole("rx"),
                 beamSinr = c.number("bsinr"), csiSinr = c.number("csinr"), csiPorts = c.whole("csi_ports"), bwp = c.whole("bwp"),
                 rsrpRx = c.levels("rsrp_rx"), sinrRx = c.levels("sinr_rx"), csiSinrRx = c.levels("csinr_rx"),
+                pdschSinrRx = c.levels("pdsch_rx"), activated = c.flag("act"), blerTens = c.whole("bler10"),
                 rssi = c.number("rssi"), rssiRx = c.levels("rssi_rx"),
                 ulRbs = c.number("ul_rbs"), ulMcs = c.number("ul_mcs"), ulModulation = c.text("ul_mod"),
                 ulLayers = c.number("ul_layers"), ulTxMode = c.text("ul_tx_mode"), ulPower = c.number("ul_pwr"),
@@ -1092,6 +1161,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
         private fun rtp(a: JSONArray): com.efira.app.modem.RtpStream? = if (a.length() < 12) null else com.efira.app.modem.RtpStream(
             a.getInt(0), a.getInt(1), if (a.isNull(2)) null else a.getInt(2), a.getInt(3), a.optLong(12), a.getInt(4), a.getInt(5), a.getDouble(6), a.getInt(7),
             if (a.isNull(8)) null else a.getLong(8), a.getLong(9), if (a.isNull(10)) null else a.getLong(10), if (a.isNull(11)) null else a.getLong(11),
+            speechBytes = a.optInt(13).takeIf { it > 0 },
         )
 
         private fun wcdma(w: JSONObject): DiagWcdma {
@@ -1165,7 +1235,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                     i("type"), i("sub")?.takeIf { it >= 0 }, i("tn"), i("tsc"), i("hop")?.let { it != 0 }, i("maio"), i("hsn"),
                     i("arfcn")?.takeIf { it >= 0 }, i("freqs"), i("cipher")?.takeIf { it >= 0 }, i("mode"), i("dtx")?.let { it != 0 },
                     i("txlev"), i("ta"), i("rlt"), pair("rxlev", 0), pair("rxlev", 1), pair("rxqual", 0), pair("rxqual", 1),
-                    radioLinkMax = i("rlt_max"),
+                    radioLinkMax = i("rlt_max"), cipherUnknown = i("cipher_unknown") == 1,
                 )
             }
             val reselection = g.optJSONArray("resel")?.let { a ->
@@ -1351,6 +1421,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 operationMode = text(n, "op"), bandwidthMhz = number(n, "bw"),
                 txAntennas = int(n, "tx"), scsKhz = number(n, "scs"), accessBarring = flag(n, "ab"),
                 srxlev = int(n, "srxlev"), rank = int(n, "rank"), timingAdvance = int(n, "ta"),
+                reads = n.optJSONArray("reads")?.takeIf { it.length() == 4 }?.let { NbiotReads(it.optInt(0), it.optInt(1), it.optInt(2), it.optInt(3)) },
                 rsrp = number(n, "rsrp"), rsrq = number(n, "rsrq"), rssi = number(n, "rssi"), snr = number(n, "snr"),
                 rsrpRx = levels(n, "rsrp_rx"), rsrqRx = levels(n, "rsrq_rx"), rssiRx = levels(n, "rssi_rx"), snrRx = levels(n, "snr_rx"),
                 cells = cells, downlink = dl, uplink = ul, dci = dci, rach = rach,
@@ -1404,22 +1475,23 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
 // Rates by technology and together, Mbit/s: counted by the modem ([DiagStats.ratesMeasured]), else as the source gives
 // them for the technology ([DiagStats.totals]). Null where unknown. Extensions: the viewers dump the class's getters.
 
-internal val DiagStats.lteDownMbps: Double? get() = if (ratesMeasured) carriers.sumOf { it.mbps } else totals?.lteDown
-internal val DiagStats.lteUpMbps: Double? get() = if (ratesMeasured) carriers.sumOf { it.ulMbps ?: 0.0 } else totals?.lteUp
-internal val DiagStats.nrDownMbps: Double? get() = if (ratesMeasured) nr.sumOf { it.mbps } else totals?.nrDown
-internal val DiagStats.nrUpMbps: Double? get() = if (ratesMeasured) nr.sumOf { it.ulMbps ?: 0.0 } else totals?.nrUp
+internal val DiagStats.lteDownMbps: Double? get() = if (stalled) null else if (ratesMeasured) carriers.sumOf { it.mbps } else totals?.lteDown
+internal val DiagStats.lteUpMbps: Double? get() = if (stalled) null else if (ratesMeasured) carriers.sumOf { it.ulMbps ?: 0.0 } else totals?.lteUp
+internal val DiagStats.nrDownMbps: Double? get() = if (stalled) null else if (ratesMeasured) nr.sumOf { it.mbps } else totals?.nrDown
+internal val DiagStats.nrUpMbps: Double? get() = if (stalled) null else if (ratesMeasured) nr.sumOf { it.ulMbps ?: 0.0 } else totals?.nrUp
 
 /** [DiagStats.totalMbps], null where the source gives no rate. */
-internal val DiagStats.downMbps: Double? get() = totalMbps.takeIf { ratesMeasured || totals?.lteDown != null || totals?.nrDown != null }
+internal val DiagStats.downMbps: Double? get() = totalMbps.takeIf { !stalled && (ratesMeasured || totals?.lteDown != null || totals?.nrDown != null) }
 
 /** [DiagStats.totalUlMbps], likewise. */
-internal val DiagStats.upMbps: Double? get() = totalUlMbps.takeIf { ratesMeasured || totals?.lteUp != null || totals?.nrUp != null }
+internal val DiagStats.upMbps: Double? get() = totalUlMbps.takeIf { !stalled && (ratesMeasured || totals?.lteUp != null || totals?.nrUp != null) }
 
 /**
  * An LTE carrier's own rate: counted, or the technology's where no other carrier can have a part in it. Null where
  * unknown.
  */
 internal fun DiagStats.downMbpsOf(carrier: DiagCarrier): Double? = when {
+    stalled -> null
     ratesMeasured -> carrier.mbps
     carrier.slot == 0 && carriers.none { it.slot != 0 && it.state == 2 } -> totals?.lteDown
     else -> null
@@ -1427,6 +1499,7 @@ internal fun DiagStats.downMbpsOf(carrier: DiagCarrier): Double? = when {
 
 /** The same for UL: an SCell counts only with an uplink. */
 internal fun DiagStats.upMbpsOf(carrier: DiagCarrier): Double? = when {
+    stalled -> null
     ratesMeasured -> carrier.ulMbps ?: 0.0
     carrier.slot == 0 && carriers.none { it.slot != 0 && it.state == 2 && it.ulConfigured != false } -> totals?.lteUp
     else -> null

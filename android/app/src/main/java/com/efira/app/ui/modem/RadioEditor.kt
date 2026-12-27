@@ -158,7 +158,7 @@ internal fun RadioEditor(modem: ModemMonitor, slot: Int, bottom: Dp) {
         still = null
         scope.launch {
             val result = block()
-            error = result.error?.let { context.getString(R.string.modem_forcing_failed, it) }
+            error = result.error?.let { modemRefusal(context, it) }
             if (result.error == null) {
                 pending = emptyMap()
                 pendingSwitches = emptyMap()

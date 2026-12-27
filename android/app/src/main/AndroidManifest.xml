@@ -37,9 +37,16 @@
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
         <package android:name="com.sec.android.RilServiceModeApp" />
+        <package android:name="com.sec.modem.settings" />
+        <package android:name="com.sec.android.app.servicemodeapp" />
         <package android:name="com.samsung.android.dialer" />
         <package android:name="com.samsung.android.app.telephonyui" />
         <package android:name="com.samsung.hiddennetworksetting" />
+        <!-- MediaTek's own logger: its files give the modem's log without root. -->
+        <package android:name="com.debug.loggerui" />
+        <package android:name="com.mediatek.mtklogger" />
+        <!-- The shell user, whom some makers keep from commanding that logger. -->
+        <package android:name="com.android.shell" />
         <!-- Android's band mode page: com.android.phone on Android 11–13, Settings before. -->
         <package android:name="com.android.phone" />
         <package android:name="com.android.settings" />

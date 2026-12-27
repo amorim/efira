@@ -65,8 +65,11 @@ class CarTrip(val fromAt: Long, val toAt: Long, val metres: Double, val sims: Ma
                 if (sample.rat == Rat.NR || sample.nrRsrp != null) nr += span
                 ModemTrack.valueOf(sample, TrackMetric.RSRP)?.let { (value, rat) ->
                     levelMs[rat.ordinal][value.toInt().coerceIn(LEVEL_LOW, LEVEL_HIGH) - LEVEL_LOW] += span
-                    level.add(value, span)
-                    worst = minOf(worst ?: value, value)
+                    // RxLev is a whole carrier's power, no part of a mean of reference signals.
+                    if (rat != Rat.GSM) {
+                        level.add(value, span)
+                        worst = minOf(worst ?: value, value)
+                    }
                 }
                 ModemTrack.valueOf(sample, TrackMetric.SINR)?.let { (value, _) -> quality.add(value, span) }
             }

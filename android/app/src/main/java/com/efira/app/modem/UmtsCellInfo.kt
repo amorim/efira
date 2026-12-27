@@ -20,6 +20,8 @@ data class UmtsCellInfo(
     val maxTxPower: Int? = null,
     /** SIB 7 ul-Interference, dBm, as measured by the cell. */
     val ulInterference: Int? = null,
+    /** SIB 1's T3212, how often the phone renews its registration for calls: "60 min", "no periodic updating". */
+    val t3212: String? = null,
 )
 
 /** Tracks [UmtsCellInfo] per SIM slot (0-based) from 3G RRC messages; [on] returns whether a message changed it. */
@@ -58,6 +60,7 @@ class UmtsCellTracker(private val decode: (L3Message) -> AsnNode?) {
         if (broadcast(message)) {
             tree.find("maxAllowedUL-TX-Power")?.value?.toIntOrNull()?.let { out = out.copy(maxTxPower = it) }
             tree.find("ul-Interference")?.value?.toIntOrNull()?.let { out = out.copy(ulInterference = it) }
+            tree.find("t3212")?.value?.let { out = out.copy(t3212 = it) }
         }
         return out
     }

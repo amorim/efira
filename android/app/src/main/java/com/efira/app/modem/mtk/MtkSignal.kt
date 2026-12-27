@@ -5,6 +5,7 @@ import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
+import kotlin.math.abs
 
 /**
  * MediaTek signalling from the classic trace (the helper finds the records md1_mdmlayout lists in #OTA_INFO and passes
@@ -40,15 +41,22 @@ object MtkSignal {
         "MBMS_CNT_RES", "MBMS_INT_IND", "WLAN_STATUS_REPORT",
     )
 
+    /** The downlink ones among RRC's mobility messages; the rest are the phone's. */
+    private val MOBILITY_DOWN = mapOf("LOG_MEAS_CONFIG" to "DL-DCCH", "CONN_RECONF" to "DL-DCCH", "CONN_REL" to "DL-DCCH", "CONN_REJ" to "DL-CCCH")
+
     /** Log code for a trace's message by trace name; null if the trace carries nothing the app reads. */
     fun code(name: String): Int? {
-        val n = name.uppercase()
+        // Newer modems end the names of messages that carry an identity so.
+        val n = name.uppercase().removeSuffix("_USIROTA")
         if (n.startsWith("EMM_NASMSG_PEER_")) {
             val what = n.removePrefix("EMM_NASMSG_PEER_")
             return if (what in EMM_UPLINK || what.startsWith("UL_")) EMM_UP else EMM_DOWN
         }
         if (n.startsWith("ESM_TRACE_SEND")) return ESM_UP
         if (n.startsWith("ESM_TRACE_RECV")) return ESM_DOWN
+        // RRC's mobility part names its own messages, by what is reported (MEAS_REPORT_PCELL, _NCELL_PCELL, _EARFCN…),
+        // each whole; ERRC_RRC_MEAS_RPT stands in the layouts but does not come.
+        if (n.startsWith("MOB_PEER_TRC_")) return BASE + CHANNELS.indexOf(MOBILITY_DOWN[n.removePrefix("MOB_PEER_TRC_")] ?: "UL-DCCH")
         if (!n.startsWith("ERRC_") || "ASN1_DEC_ERR" in n || "UNDEFINE" in n || "MBSFN" in n) return null
         val what = listOf("ERRC_MSG_RRC_", "ERRC_RRC_", "ERRC_SYS_", "ERRC_RCM_", "ERRC_LCEL_PEER_TRC_", "ERRC_CEL_PEER_TRC_")
             .firstOrNull { n.startsWith(it) }?.let { n.removePrefix(it) }?.removeSuffix("_PEER") ?: return null
@@ -62,6 +70,34 @@ object MtkSignal {
             else -> "DL-DCCH"
         }
         return BASE + CHANNELS.indexOf(channel)
+    }
+
+    /** Whether one of the classic trace's codes is broadcast or paging. */
+    private fun broadcast(code: Int): Boolean = code in BASE..BASE + CHANNELS.indexOf("PCCH")
+
+    /**
+     * Two traces of one message (ERRC_RRC_SIB1, ERRC_SYS_SIB1_PEER) go once, and a broadcast message read again once in
+     * [WITHIN_MS]. A connection's message equal to the one before it under the same trace is another message: a report
+     * repeated every 240 ms with the same levels, a Reconfiguration Complete of two bytes.
+     */
+    internal class Repeats {
+        private class Seen(val trace: String, val at: Long)
+
+        private val seen = HashMap<Pair<Int, Int>, Seen>()
+
+        /** Whether [pdu], the message of [trace] at [at], went already. */
+        fun again(trace: String, code: Int, pdu: ByteArray, at: Long): Boolean {
+            seen.values.removeAll { abs(at - it.at) > WITHIN_MS }
+            val key = code to pdu.contentHashCode()
+            val before = seen[key]
+            if (before != null && (broadcast(code) || before.trace != trace)) return true
+            seen[key] = Seen(trace, at)
+            return false
+        }
+
+        private companion object {
+            const val WITHIN_MS = 1_500L
+        }
     }
 
     // ── Logging agent OTA messages (Dimensity) ──
@@ -111,6 +147,25 @@ object MtkSignal {
         "NAS_EPS" to 800, "NAS_EPS_PLAIN" to 801, "NAS_5GS" to 802, "NAS_5GSM" to 803, "NAS_5GS_PLAIN" to 804,
         "LPP" to 810, "SUPL_ULP" to 811,
     )
+
+    /**
+     * Channel names for a log read without the modem's layout. These have one number in every Dimensity firmware compared
+     * (MOLY.NR15 to NR17); the last ones of 5G ([NR_LAST]) follow each other from 1315, and from 1316 since MOLY.NR17.R2.
+     */
+    private val SAME: Map<Int, String> = mapOf(
+        708 to "LTE_RRC_UE_EUTRA_CAP", 709 to "LTE_RRC_UE_CAPABILITY_ENQUIRY_FROM_NR",
+        1307 to "NR_RRC_UE_MRDC_CAPABILITY_IE", 1308 to "NR_RRC_UE_NR_CAPABILITY_IE",
+    )
+    private val NR_LAST = listOf(
+        "NR_RRC_FREQ_BAND_LIST_IE", "NR_RRC_UE_CAPABILITY_REQUEST_FILTER_NR_IE", "NR_SIB1", "NR_SystemInformation",
+        "NR_RRC_CAPABILITY_REQUEST_FILTER_COMMON_IE", "NR_RRC_CAPABILITY_ENQUIRY_EXT_IE",
+    )
+
+    /** The names modem [software] ("MOLY.NR17.R2…", empty: not known) has for channel [id], where the table is not enough. */
+    fun namesOf(id: Int, software: String): Set<String>? {
+        val first = if (software.startsWith("MOLY.NR17.R2")) 1316 else 1315
+        return (SAME[id] ?: NR_LAST.getOrNull(id - first))?.let(::setOf)
+    }
 
     /**
      * Number a message on modem channel [id] is stored under: by the phone's channel name ([names]), else the table's;
@@ -218,9 +273,15 @@ object MtkSignal {
     private const val NR_SM = 803
     private const val NR_NAS_PLAIN = 804
 
-    /** Uplink message types (TS 24.301, 24.501); those both sides send (EMM_EITHER) get no direction. */
+    /**
+     * Uplink message types (TS 24.301, 24.501); those both sides send (EMM_EITHER) get no direction, but for a Detach
+     * Request: only the phone's has an identity after its type (8.2.11).
+     */
     private val EMM_UP_TYPES = setOf(0x41, 0x43, 0x48, 0x4A, 0x4C, 0x4D, 0x51, 0x53, 0x56, 0x5C, 0x5E, 0x5F, 0x63, 0x69)
-    private val EMM_EITHER = setOf(0x45, 0x46, 0x60)
+    private const val DETACH_REQUEST = 0x45
+    /** The network's longest: header, type, detach type and an EMM cause of two bytes. */
+    private const val DETACH_FROM_NETWORK_BYTES = 5
+    private val EMM_EITHER = setOf(0x46, 0x60)
     private val ESM_UP_TYPES = setOf(0xC2, 0xC3, 0xC6, 0xC7, 0xCA, 0xCB, 0xCE, 0xD0, 0xD2, 0xD4, 0xD6, 0xDA)
     private val MM_UP_TYPES = setOf(0x41, 0x43, 0x45, 0x48, 0x4C, 0x4F, 0x55, 0x57, 0x59, 0x5C, 0x5E, 0x5F, 0x66, 0x67)
     private val SM_UP_TYPES = setOf(0xC1, 0xC6, 0xC9, 0xCC, 0xCD, 0xD1, 0xD4)
@@ -231,6 +292,12 @@ object MtkSignal {
     private fun u8(b: ByteArray, at: Int): Int = b.getOrNull(at)?.toInt()?.and(0xFF) ?: -1
     private fun u16(b: ByteArray, at: Int): Int = u8(b, at) or (u8(b, at + 1) shl 8)
     internal fun u32(b: ByteArray, at: Int): Long = u16(b, at).toLong() or (u16(b, at + 2).toLong() shl 16)
+
+    /**
+     * 1 or 2: the SIM a message of trace [trace] from source module [module] serves. A trace's number is its first SIM's
+     * module in the upper 12 bits and a counter below; the second SIM's module is the next one. Null for any other pair.
+     */
+    fun simOfTrace(trace: Long, module: Int): Int? = (module - (trace ushr 20).toInt() + 1).takeIf { it in 1..2 }
 
     /** Whether messages with OTA [id] are decoded. */
     fun knows(id: Int): Boolean = id in LTE_OTA || id in NR_OTA || id in NR_PIECES || id in UMTS_OTA || id in CS_OTA || id in GSM_OTA || id in EPS..NR_NAS_PLAIN
@@ -260,10 +327,15 @@ object MtkSignal {
      * carries: the modem passes that on too, and both are one message.
      */
     fun otaPayload(id: Int, before: ByteArray, message: ByteArray): ByteArray {
-        val (plainId, plain) = plain(id, message)
         val cell = cell(id, before)
-        val arfcn = cell?.first ?: NO_ARFCN
-        val pci = cell?.second ?: NO_PCI
+        return otaPayload(id, cell?.first?.toInt(), cell?.second, message)
+    }
+
+    /** The same with the cell's channel and PCI given, null where not known (another modem's message kept in this form). */
+    fun otaPayload(id: Int, channel: Int?, cellPci: Int?, message: ByteArray): ByteArray {
+        val (plainId, plain) = plain(id, message)
+        val arfcn = channel?.toLong() ?: NO_ARFCN
+        val pci = cellPci ?: NO_PCI
         val head = ByteArray(OTA_HEAD)
         head[0] = 1
         head[1] = plainId.toByte()
@@ -332,6 +404,7 @@ object MtkSignal {
                 val up = when {
                     !esm && u8(pdu, 0) shr 4 == 12 -> true
                     esm -> if (type == ESM_STATUS) null else type in ESM_UP_TYPES
+                    type == DETACH_REQUEST -> if (pdu.size <= 2) null else pdu.size > DETACH_FROM_NETWORK_BYTES
                     type in EMM_EITHER -> null
                     else -> type in EMM_UP_TYPES
                 }

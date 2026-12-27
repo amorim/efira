@@ -22,7 +22,8 @@ import java.io.File
  */
 class EventCatalogueTest {
     private val decoder = MessageDecoder { File("src/main/assets", it).inputStream() }
-    private val tracker = EventTracker { decoder.decode(it) }
+    /** Of a SIM on LTE, until its messages say otherwise. */
+    private val tracker = EventTracker { decoder.decode(it) }.apply { serving(0, nr = false) }
     private var number = 0L
 
     private fun bytes(hex: String) = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }

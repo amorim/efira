@@ -24,7 +24,7 @@ internal class RawStream(private val source: Int) {
      * One round: [wanted] whether the setting is on, [all] whether to ask for everything the modem has (Qualcomm level
      * 2) instead of the standard set, [sink] where replies go.
      */
-    fun pull(helper: RootHelper, wanted: Boolean, all: Boolean, sink: ((DiagRecord) -> Unit)?) {
+    fun pull(helper: HelperLink, wanted: Boolean, all: Boolean, sink: ((DiagRecord) -> Unit)?) {
         if (!wanted || sink == null) {
             if (on) runCatching { helper.request(JSONObject().put("cmd", "diag").put("on", false)) }
             on = false

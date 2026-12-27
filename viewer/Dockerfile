@@ -24,9 +24,11 @@ RUN set -eu; \
     "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0" > /dev/null
 WORKDIR /src
 COPY android android
-# Gradle's downloads stay in a build cache, so a rebuild after pulling new code takes minutes, not a quarter hour.
+# Gradle's downloads stay in a build cache, so a rebuild after pulling new code takes minutes, not a quarter hour. Compiling
+# the app at once needs more than the project's 2 GB of heap; the compiler runs in Gradle's own process, so 4 GB are for both.
 RUN --mount=type=cache,target=/root/.gradle \
-    cd android && ./gradlew --no-daemon --console=plain :app:compileDebugKotlin -PnoModemd=true
+    cd android && ./gradlew --no-daemon --console=plain "-Dorg.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8" \
+      -Pkotlin.compiler.execution.strategy=in-process :app:compileDebugKotlin -PnoModemd=true
 COPY viewer viewer
 # build.sh takes the Kotlin libraries from that cache.
 RUN --mount=type=cache,target=/root/.gradle viewer/build.sh

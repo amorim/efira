@@ -56,7 +56,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-135"
+#define HELPER_VERSION "efira-147"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -87,8 +87,8 @@ static struct {
     int (*health)(int client, struct dci_health *into, int processor);
 } diag;
 
-/* A modem whose logs are read, through its own DCI client. A phone has one or the other, and briefly at the start may
- * have both open (diag_start); beside an X50 both stay (diag_second.h). */
+/* A modem whose logs are read, through its own DCI client. An external modem has one only where the helper's own session
+ * cannot be had (diag_start); beside an X50 both stay (diag_second.h). */
 struct source {
     int processor;          /* where libdiag says it is */
     int client;             /* the client's handle, while [open] */
@@ -238,7 +238,7 @@ static int raws_listed_n = -1;
 static size_t sip_cap_raws_json(char *out, size_t cap);
 static int sip_cap_is_active(void);
 
-#include "diag_md.h"       /* an external modem, read in memory-device mode */
+#include "diag_md.h"       /* the helper's own memory-device session: an external modem, or no DCI */
 #include "diag_keep.h"     /* the logs handed over as they came */
 #include "sip_cap.h"       /* userspace IMS SIP capture (AF_PACKET + NETLINK_XFRM) */
 #include "diag_lte.h"
@@ -266,7 +266,7 @@ static size_t sip_cap_raws_json(char *out, size_t cap) {
     return n;
 }
 
-static void sip_on_msg(int uplink, const uint8_t *msg, int len) {
+static void sip_on_msg(int sim, int uplink, const uint8_t *msg, int len, int ago_ms) {
     uint8_t pkt[L3_MAX];
     int kept = len > L3_MAX - 16 ? L3_MAX - 16 : len;
     memset(pkt, 0, 16);
@@ -276,7 +276,10 @@ static void sip_on_msg(int uplink, const uint8_t *msg, int len) {
     pkt[5] = pkt[7] = (uint8_t)((kept >> 8) & 0xff);
     memcpy(pkt + 16, msg, (size_t)kept);
     pthread_mutex_lock(&lock);
-    if (!draining && !modem_sip_seen) l3_keep(0x156E, 1, pkt, 16 + kept);
+    if (!draining && !modem_sip_seen) {
+        l3_keep(0x156E, sim, pkt, 16 + kept);
+        l3_ring[(l3_seq - 1) % L3_RING].wall_ms -= ago_ms;
+    }
     pthread_mutex_unlock(&lock);
 }
 
@@ -285,12 +288,13 @@ static void *sip_cap_loop(void *arg) {
     (void)arg;
     prctl(PR_SET_NAME, "efira-diagd-sip", 0, 0, 0);
     for (;;) {
-        struct pollfd pf[3];
+        struct pollfd pf[4];
         int np = 0, pkt_i = -1, xfrm_i = -1;
         pf[np++] = (struct pollfd){ .fd = sip_wake[0], .events = POLLIN };
         if (sip_cap.pkt_fd >= 0) { pkt_i = np; pf[np++] = (struct pollfd){ .fd = sip_cap.pkt_fd, .events = POLLIN }; }
         if (sip_cap.xfrm_fd >= 0) { xfrm_i = np; pf[np++] = (struct pollfd){ .fd = sip_cap.xfrm_fd, .events = POLLIN }; }
-        if (poll(pf, (nfds_t)np, -1) < 0) {
+        if (sip_cap.links_fd >= 0) pf[np++] = (struct pollfd){ .fd = sip_cap.links_fd, .events = POLLIN };
+        if (poll(pf, (nfds_t)np, sip_cap_poll_ms(&sip_cap)) < 0) {
             if (errno == EINTR) continue;
             break;
         }
@@ -348,12 +352,25 @@ static void sip_cap_stop(void) {}
  * RLC and PDCP statistics logs count each radio bearer's bytes since setup; a bearer's growth between two logs is its
  * traffic. Kept per SIM and per (log, bearer): a counter that went back (bearer set up again) just restarts. Where each
  * version keeps the counters is layer_stats.h's table; an unknown version is skipped: no rate rather than one read
- * from the wrong bytes. */
-struct layer_ctr { int used, layer, rb; uint32_t last; };
+ * from the wrong bytes.
+ * NR's logs come every 0.1–0.5 s, LTE's every 1.44 s at the longest. A longer time between two is a hole, where logs were
+ * lost: the growth over it is spread evenly, and the window gets its part only. Times are the logs' own: they may arrive
+ * in batches. */
+struct layer_ctr { int used, layer, rb; uint32_t last; long long at; };
+#define NR_HOLE_MS 1000
+#define LTE_HOLE_MS 2000
+static long long layer_log_ms;          /* the time of the log being read */
 #define LAYER_CTRS 96
 static struct layer_ctr layer_ctr_s[SIMS][LAYER_CTRS];
 static double layer_bytes_s[SIMS][LAYERS];
 static int layer_seen_s[SIMS][LAYERS];
+
+/* How much of a counter's growth over [since] ms falls into the window. */
+static double layer_share(int layer, long long since) {
+    if (since <= (layer >= LAYER_NR_RLC_DL ? NR_HOLE_MS : LTE_HOLE_MS)) return 1;
+    const long in_window = now_ms() - S->window_start;
+    return in_window < since ? (double)in_window / since : 1;
+}
 
 /* A bearer's current counter: its growth since the last log goes to the layer's bytes for the window. */
 static void layer_add(int layer, int rb, uint32_t value) {
@@ -366,15 +383,20 @@ static void layer_add(int layer, int rb, uint32_t value) {
             if (!spare) spare = c;
         } else if (c->layer == layer && c->rb == rb) {
             /* A counter that went back, or leapt, means the bearer was set up again: it just restarts. */
-            if (value >= c->last && value - c->last < (1u << 30)) layer_bytes_s[sim][layer] += value - c->last;
+            if (value >= c->last && value - c->last < (1u << 30))
+                layer_bytes_s[sim][layer] += (value - c->last) * layer_share(layer, layer_log_ms - c->at);
             c->last = value;
+            c->at = layer_log_ms;
             return;
         }
     }
-    if (spare) *spare = (struct layer_ctr){ .used = 1, .layer = layer, .rb = rb, .last = value };
+    if (spare) *spare = (struct layer_ctr){ .used = 1, .layer = layer, .rb = rb, .last = value, .at = layer_log_ms };
 }
 
-static void layer_log(uint16_t code, const uint8_t *p, int n) { layer_read(code, p, n, layer_add); }
+static void layer_log(uint16_t code, const uint8_t *log, const uint8_t *p, int n) {
+    layer_log_ms = log_time_ms(log);
+    layer_read(code, p, n, layer_add);
+}
 
 #include "diag_gsm.h"
 #include "diag_wcdma.h"
@@ -451,7 +473,7 @@ static const struct { uint16_t code; void (*read)(const uint8_t *payload, int n)
     { 0xB14E, b14e }, { 0xB115, b115 }, { 0xB164, b164 }, { 0xB180, b180 }, { 0xB181, b181 },
     { 0xB184, b184 }, { 0xB193, b193 }, { 0xB168, b168 }, { 0xB179, b179 },
     { 0xB192, b192 }, { 0xB195, b195 }, { 0xB19E, b19e }, { 0xB18F, b18f }, { 0xB197, b197 },   /* not subscribed: in raw logs only */
-    { 0xB067, b067 },   /* the same; read where [modem_up] is on */
+    { 0xB067, b067 }, { 0xB16C, b16c }, { 0xB16F, b16f },   /* the same; read where [modem_up] is on */
     { 0xB883, b883 }, { 0xB884, b884 }, { 0xB8C9, b8c9 }, { 0xB8D2, b8d2 }, { 0xB887, b887 }, { 0xB825, b825 }, { 0xB823, b823 },
     { 0xB97F, b97f }, { 0xB975, b975 }, { 0xB8D8, b8d8 }, { 0xB8DD, b8dd }, { 0xB96A, b96a }, { 0xB8A7, b8a7 }, { 0xB891, b891 }, { 0xB88A, b88a },
     { 0xB885, b885 }, { 0xB890, b890 },
@@ -491,8 +513,16 @@ static void sub_seen(int tagged, int sub, uint16_t code) {
  * group's (nr_scg_log). */
 #define SCG_SUB 0x10
 
+/* The NR logs a modem writes only while a carrier serves: its data channels, DCIs, transmit power, CSI reports, serving SNR
+ * and beam. Not the measurement lists (B97F, B96A): those come for NR neighbours measured from LTE too. */
+static int nr_serving_log(uint16_t code) {
+    return code == 0xB883 || code == 0xB884 || code == 0xB885 || code == 0xB887 || code == 0xB891 || code == 0xB8A7 ||
+           code == 0xB8D2 || code == 0xB8D8 || code == 0xB8DD || code == 0xB975;
+}
+
 /* Dispatches a log to its reader by kind. */
 static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *payload, int size) {
+    if (nr_serving_log(code)) S->nr_heard_at = S->last_log;
     if (code == 0x156E) modem_sip_seen = 1;
     if (l3_code(code)) {
         if (nas_keep(code, sub, payload, size)) l3_keep(code, sub, payload, size);
@@ -500,7 +530,7 @@ static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *
     for (size_t i = 0; i < sizeof READERS / sizeof READERS[0]; i++)
         if (READERS[i].code == code) { READERS[i].read(payload, size); return; }
     if (code == 0xB087 || code == 0xB097 || code == 0xB0A4 || code == 0xB842 || code == 0xB84D || code == 0xB860 || code == 0xB868)
-        layer_log(code, payload, size);
+        layer_log(code, ptr, payload, size);
     else if (code == RTP_LOG) rtp_log(le_bytes(ptr + 4, 8), payload, size);
     else if (code == RTCP_LOG) rtcp_log(payload, size);
     else if (code == ROHC_UP_LOG || code == ROHC_DOWN_LOG) rohc_log(le_bytes(ptr + 4, 8), code == ROHC_UP_LOG, payload, size);
@@ -586,7 +616,7 @@ static int names_its_sim(const uint8_t *packet, int len) {
            (packet[0] == 0x98 && packet[8] == 0x10 && (int)le16(packet + 10) == len - SIM_HEADER);
 }
 
-/* One log from a source. Without the SIM-naming header, every log is SIM 1's. */
+/* One log from a source. Without the SIM-naming header, every log is SIM 1's; the vocoder's name theirs inside (vsid_sim). */
 static void log_from(int source, const uint8_t *packet, int len) {
     if (draining || len < LOG_HEADER) return;
     const int tagged = names_its_sim(packet, len);
@@ -654,6 +684,7 @@ static int event_fits(const uint8_t *p, int len, int at, int *pa, int *pn) {
 /* Puts event [id] of SIM [sub] (payload [pn] bytes at [pl]) in the signalling ring and the call's codec state. Called
  * with the lock held. */
 static void event_ring_locked(int sub, uint16_t id, const uint8_t *pl, int pn) {
+    if (id == EVENT_EVS_PARAMS && pn >= 4) sub = vsid_sim(le32(pl), sub - 1) + 1;
     uint8_t buf[2 + 256];
     buf[0] = (uint8_t)(id & 0xFF);
     buf[1] = (uint8_t)(id >> 8);
@@ -666,11 +697,13 @@ static void event_ring_locked(int sub, uint16_t id, const uint8_t *pl, int pn) {
 static int events_own;
 
 /* Keeps an event of SIM [sub] ([len] bytes at [event], as DCI gives one; payload [pn] bytes at [pa]) in the raw
- * stream, the signalling ring and the call's codec state. Called with the lock held. */
+ * stream and, one of EVENT_IDS, in the signalling ring and the call's codec state: the others, asked for the raw
+ * stream, come tens a second and would push the messages out. Called with the lock held. */
 static void event_keep_locked(int sub, const uint8_t *event, int len, int pa, int pn) {
     stream_keep(0x60, sub, event, len);
     events_own = 1;
-    event_ring_locked(sub, (uint16_t)(le16(event) & 0x0FFF), event + pa, pn);
+    const uint16_t id = (uint16_t)(le16(event) & 0x0FFF);
+    if (event_wanted(id)) event_ring_locked(sub, id, event + pa, pn);
 }
 
 /* Unwraps 0x1FFB, event reports packed in a log: [u16 length][records]. A record: [u16 word: id in bits 0..11,
@@ -1018,17 +1051,52 @@ static int external_modem(int soc, int external, int remote) {
     return (soc < 0 || external < 0) && remote;         /* the library cannot say, and there is a remote device */
 }
 
-/* Starts reading the modem. Returns 0 when it cannot (the reason printed, the library left as found).
+static int session_allowed;          /* the helper's own session may be used ("-md off" says no) */
+static int external_alone;           /* the modem is external and is read by that session, without DCI */
+static int session_denied;           /* the phone gives no such session: an external modem over DCI alone */
+
+/* Starts the session of [processor]'s modem as the only way to it (md_only). 0 when the phone gives none (MD_DENIED):
+ * nothing of it is left then, and none is tried again. A session another process holds, or one the modem does not answer
+ * yet, is no denial: it is tried again later. */
+#define SESSION_WAIT_MS 3000
+static int session_taken(int processor) {
+    char at[160];
+    if (md_find(at, sizeof at) == MD_NOWHERE) return 0;
+    md_only = 1;
+    md_start(processor);
+    int refused = 0;
+    for (const long until = now_ms() + SESSION_WAIT_MS; now_ms() < until; usleep(10 * 1000)) {
+        pthread_mutex_lock(&lock);
+        refused = md_refused;
+        const int settled = refused || md_switched || md_pid <= 0;
+        pthread_mutex_unlock(&lock);
+        if (settled) break;
+    }
+    if (refused != MD_DENIED) return 1;
+    md_finish();
+    pthread_mutex_lock(&lock);
+    md_refused = md_only = 0;
+    pthread_mutex_unlock(&lock);
+    session_denied = 1;
+    return 0;
+}
+
+/* Starts reading the modem over DCI. Returns 0 when it cannot (the reason printed, the library left as found), or when
+ * the modem is external and is for the helper's own session (external_alone).
  *
- * The modem may be external. On a Snapdragon 865/870 it is an X55 on PCIe: its DCI reaches the phone as a remote
- * processor, and the SoC side has no modem, so a client there gets nothing. The library can locate the modem only once
- * a client is registered, so the SoC's source is opened first, and then:
+ * On a Snapdragon 865/870 the modem is a chip of its own on PCIe (an X55), reached as a remote processor; the SoC side
+ * has none, so a client there gets nothing. An external modem gets no DCI client: its DCI logs do not name the SIM, its
+ * events may not come, and beside a session the kernel (4.19, SM8250) logs its DCI stream as broken packets ("Invalid
+ * length in the dci packet field"). Logs, events and commands all go through the session (md_only, diag_md.h).
+ * The library can locate the modem only once a client is registered, so the SoC's source is opened first, and then:
  *   an X50 is beside the SoC's modem (listed by the kernel, or the library names a modem on both): the SoC's source
  *   stays, and where the library has the X50 it is opened too (diag_second.h);
  *   the modem is on the SoC side: that source stays alone;
- *   it is not, and is on processor 1: the external source is opened and the SoC's closed;
- *   the library cannot say, and the driver reports a remote device: both stay open, and whichever brings a log
- *   first feeds the readers (decode_src). */
+ *   it is not, and is on processor 1, or the library cannot say and the kernel lists a modem beside the SoC: the
+ *   session reads the external one, and the library is closed. On a phone that gives no session (session_taken), over
+ *   DCI: the external source is opened, the SoC's closed when the library was sure;
+ *   the library cannot say, the driver reports a remote device and the kernel lists none: both stay open, and whichever
+ *   brings a log first feeds the readers (decode_src). */
 static int diag_start(void) {
     int external_tags;
     uint16_t remote = 0;
@@ -1049,6 +1117,13 @@ static int diag_start(void) {
         return 1;
     }
     if (!external_modem(soc, external, remote != 0)) return 1;
+    if (((soc == 0 && external == 1) || external_listed()) && session_allowed && session_taken(DIAG_PROC_MDM)) {
+        source_close(&sources[SOC]);
+        diag.deinit();
+        external_alone = 1;
+        logs_failed("the modem is external: read by the helper's own session, not over DCI");
+        return 0;
+    }
     if (!source_open(&sources[EXTERNAL], external_log, external_event, &external_tags, "on the external modem")) return 1;
     /* An external modem's events are requested again with its logs every time, whatever it answered first. */
     sources[EXTERNAL].events = diag.events != NULL;
@@ -1121,7 +1196,7 @@ static int say_commands_only(int fd) {
     size_t n = (size_t)snprintf(text, sizeof text, "{\"ok\":true,\"version\":\"" HELPER_VERSION "\",\"no_logs\":\"%s\",\"retry\":%s,\"md_mode\":\"%s\",",
                                 logs_off[0] ? logs_off : "no DCI client", logs_never ? "false" : "true", md_mode);
     n += qrtr_put(text + n, sizeof text - n - 3);
-    if (n + 256 < sizeof text) {
+    if (n + 512 < sizeof text) {
         text[n++] = ',';
         n += sip_cap_raws_json(text + n, sizeof text - n - 3);
     }
@@ -1280,7 +1355,8 @@ static int commands_only(void) {
 
 /* The session the helper took for lack of a DCI client could not be had at all (diag_md.h: md_refused): fall back to
  * commands alone over QRTR, with "no_logs" saying why and "retry" true, so the app starts a fresh helper later to try
- * the session again. Where QRTR has no DIAG server either, the session keeps being retried. */
+ * the session again. Where QRTR has no DIAG server either, the session keeps being retried, as an external modem's is
+ * while the modem answers nothing (it may be starting). */
 static void session_refused(void) {
     char said[sizeof md_state];
     pthread_mutex_lock(&lock);
@@ -1288,7 +1364,7 @@ static void session_refused(void) {
     md_refused = 0;
     snprintf(said, sizeof said, "%s", md_state);
     pthread_mutex_unlock(&lock);
-    if (!refused || !md_only) return;
+    if (!refused || !md_only || (external_alone && refused == MD_SILENT)) return;
     if (!commands_only()) {
         if (!sip_cap_is_active()) return;
         sip_only = 1;
@@ -1303,13 +1379,27 @@ static void session_refused(void) {
 
 /* Without a DCI client: whether the helper can read the modem through its own memory-device session (diag_md.h),
  * unless "-md off" asked for DCI only. The library's calls are dropped then, as for commands alone. */
-static int session_alone(const char *md_arg) {
+static int session_alone(void) {
     char at[160];
-    if ((md_arg && !strcmp(md_arg, "off")) || md_find(at, sizeof at) == MD_NOWHERE) return 0;
+    if (!session_allowed || md_find(at, sizeof at) == MD_NOWHERE) return 0;
     memset(&diag, 0, sizeof diag);
     dci_send = NULL;
     md_only = 1;
     return 1;
+}
+
+/* The processor whose modem is read in MD mode, by the "-md" argument; -1 none. Where the session is the only way
+ * (md_only), always one: the external modem's, else the SoC's. None where the phone gives no session. */
+static int session_processor(const char *md_arg) {
+    if (session_denied) return -1;
+    if (external_alone) return DIAG_PROC_MDM;
+    const int remote_modem = sources[EXTERNAL].open && !second_modem.on;
+    int processor;
+    if (!md_arg || !strcmp(md_arg, "external")) processor = remote_modem ? DIAG_PROC_MDM : -1;
+    else if (!strcmp(md_arg, "auto")) processor = remote_modem ? DIAG_PROC_MDM : DIAG_PROC_MSM;
+    else if (!strcmp(md_arg, "off")) processor = -1;
+    else processor = atoi(md_arg);
+    return md_only && processor < 0 ? DIAG_PROC_MSM : processor;
 }
 
 /* Main loop period when nothing arrives: checks the MD reader, a due resubscription, the watchdog. */
@@ -1322,9 +1412,9 @@ static void end_asked(int signal_number) {
 
 int main(int argc, char **argv) {
     const char *uid = helper_option(argc, argv, "-uid"), *name = helper_option(argc, argv, "-name");
-    /* "-md external" (or none): an external modem is read in MD mode, where its logs name the SIM (its DCI logs do
-     * not), the SoC's own over DCI; "-md auto": whichever modem, the SoC's too; "-md <processor>": that processor
-     * whatever the modem; "-md off": DCI only. */
+    /* "-md external" (or none): an external modem is read in MD mode, without DCI (diag_start), the SoC's own over DCI;
+     * "-md auto": whichever modem, the SoC's too; "-md <processor>": that processor whatever the modem; "-md off": DCI
+     * only. */
     const char *md_arg = helper_option(argc, argv, "-md");
     long app_uid = uid ? strtol(uid, NULL, 10) : -1;
     sip_cap_init(&sip_cap, sip_on_msg);
@@ -1353,12 +1443,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot listen as @%s: %s\n", socket_name, strerror(errno));
         return 1;
     }
-    /* No DCI client: the helper's own memory-device session; where none can be had but the modem's DIAG service is on
-     * QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for SIP capture even when no
-     * DIAG or QRTR path is open yet. */
+    /* No DCI client, or an external modem: the helper's own memory-device session; where none can be had but the
+     * modem's DIAG service is on QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for
+     * SIP capture even when no DIAG or QRTR path is open yet. */
     second_modem.on = second_listed();
     const int want_sip = sip_cap_wanted();
-    if (!modem_open() && !session_alone(md_arg) && !commands_only()) {
+    session_allowed = !md_arg || strcmp(md_arg, "off") != 0;
+    if (!modem_open() && !session_alone() && !commands_only()) {
         if (!want_sip || !sip_cap_start()) return 1;
         memset(&diag, 0, sizeof diag);
         dci_send = NULL;
@@ -1367,19 +1458,14 @@ int main(int argc, char **argv) {
     }
 
     for (int i = 0; i < SIMS; i++) sims[i].window_start = now_ms();
-    /* Which modem is read in MD mode (see md_start); while another process holds that session, DCI only, with MD
-     * retried later. The SoC's own modem names the SIM over DCI too (a Snapdragon 750G gives the same logs for both
-     * SIMs either way), so it uses DCI by default and other diagnostic apps keep working. */
-    const int remote_modem = sources[EXTERNAL].open && !second_modem.on;
-    if (!md_arg || !strcmp(md_arg, "external")) md_want = remote_modem ? DIAG_PROC_MDM : -1;
-    else if (!strcmp(md_arg, "auto")) md_want = remote_modem ? DIAG_PROC_MDM : DIAG_PROC_MSM;
-    else if (!strcmp(md_arg, "off")) md_want = -1;
-    else md_want = atoi(md_arg);
+    /* Which modem is read in MD mode (see md_start); while another process holds that session, DCI only (an external
+     * modem: nothing), with MD retried later. The SoC's own modem names the SIM over DCI too (a Snapdragon 750G gives
+     * the same logs for both SIMs either way), so it uses DCI by default and other diagnostic apps keep working. */
+    md_want = session_processor(md_arg);
     if (md_arg && (!strcmp(md_arg, "auto") || !strcmp(md_arg, "off"))) snprintf(md_mode, sizeof md_mode, "%s", md_arg);
     else if (md_arg && strcmp(md_arg, "external")) snprintf(md_mode, sizeof md_mode, "%d", md_want);
     if (qrtr.on || sip_only) md_want = -1;      /* no log is read this way either */
-    if (md_only && md_want < 0) md_want = DIAG_PROC_MSM;   /* the session is the only way: the SoC's modem */
-    if (md_want >= 0) md_start(md_want);
+    if (md_want >= 0 && !md_started_ms) md_start(md_want);      /* an external modem's began in session_taken */
     /* The X50's session runs beside whichever of these reads the chip's modem. */
     if (second_modem.on && !qrtr.on && !sip_only && strcmp(md_mode, "off")) second_start();
     /* Start packet SIP capture after the initial MD fork so the child never inherits its thread or sockets. */

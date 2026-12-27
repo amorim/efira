@@ -74,9 +74,18 @@ class QmiControlTest {
 
         val journal = ArrayList<String>()
 
+        /** The LTE cell locks the app remembers for a modem that doesn't tell them, by SIM. */
+        val lteCells = HashMap<Int, List<CellLock>>()
+        private val lteLocks = object : LteLocksKept {
+            override fun get(sim: Int) = lteCells[sim]
+            override fun set(sim: Int, cells: List<CellLock>) {
+                lteCells[sim] = cells
+            }
+        }
+
         /** What the app saved of the modem's answers about its NR band lists. */
         val kept = ArrayList<QmiNrLists>()
-        val control = QmiControl(QmiPipe(::exchange), pause = { waits += it }, journal = { sim, text -> journal += "$sim $text" }, known = known, keep = { kept += it })
+        val control = QmiControl(QmiPipe(::exchange), pause = { waits += it }, journal = { sim, text -> journal += "$sim $text" }, known = known, keep = { kept += it }, lteLocks = lteLocks)
 
         /** Messages sent since the last check, excluding reads of the modem's state. */
         fun written(): List<String> = sent.filter { " w " in it }.also { sent.clear() }
@@ -117,12 +126,39 @@ class QmiControlTest {
         assertEquals("[\"0045:01010001\"]", modem.lines.last().getJSONArray("open").toString())
     }
 
+    /** A change that asks for nothing: enough for the modem to be probed. */
+    private val nothing = { _: QmiHeld -> emptyList<QmiRequest>() }
+
     @Test
-    fun theFirstReadAsksWhetherTheNrListsAreApart() {
+    fun readingAModemNotProbedYetWritesNothing() {
+        val modem = Modem()
+        val (held, failure) = modem.control.control(1)
+        assertNull(failure)
+        assertEquals(read + "2/0 0045" + read, modem.sent)
+        modem.control.control(2)
+        modem.control.control(1)
+        assertTrue(modem.written().isEmpty())
+        assertFalse(modem.lines.any { it.optBoolean("write") })
+        // Not known: one NR list is shown and the mode is on offer, until a change tells.
+        assertNull(held.nrLists)
+        assertNull(held.forcing()!!.nrSeparate)
+        assertTrue(BandFamily.NR in held.forcing()!!.families)
+        assertTrue(held.forcing()!!.nrModeSettable)
+        assertTrue(modem.kept.isEmpty())
+        assertTrue(modem.journal.isEmpty())
+        // The first change asks first, and what is read after it knows.
+        val lte = "3/1 w " + QmiForcing.lteBands(setOf(3, 7)).wire
+        val (after, _) = modem.control.control(1) { now -> QmiForcing.requests(ForcingCommand.Bands(BandFamily.LTE, setOf(3, 7)), now) }
+        assertEquals(probes(1) + lte, modem.written())
+        assertEquals(true, after.forcing()!!.nrSeparate)
+    }
+
+    @Test
+    fun theFirstChangeAsksWhetherTheNrListsAreApart() {
         val modem = Modem()
         // Each NR list written back unchanged on the SIM's client after reading the modem's state, and only once
-        // (it is the modem's answer, not the SIM's): SA and NSA are separate from the first read.
-        val (held, failure) = modem.control.control(1)
+        // (it is the modem's answer, not the SIM's): SA and NSA are separate from the first change.
+        val (held, failure) = modem.control.control(1, nothing)
         assertNull(failure)
         assertEquals(read + "2/0 0045" + probes(1) + read, modem.sent)
         assertTrue(modem.waits.isEmpty())
@@ -131,13 +167,13 @@ class QmiControlTest {
         assertEquals(listOf(true to true), modem.kept.map { it.sa to it.nsa })
         assertEquals(listOf("1 NR band lists: SA and NSA apart"), modem.journal)
         modem.sent.clear()
-        modem.control.control(1)
-        modem.control.control(2)
+        modem.control.control(1, nothing)
+        modem.control.control(2, nothing)
         assertTrue(modem.written().isEmpty())
         assertEquals(1, modem.kept.size)
         // Saved from an earlier app start: not asked at all.
         val known = Modem(known = apart)
-        assertTrue(known.control.control(1).first.forcing()!!.nrSeparate!!)
+        assertTrue(known.control.control(1, nothing).first.forcing()!!.nrSeparate!!)
         assertTrue(known.written().isEmpty())
         assertTrue(known.kept.isEmpty())
     }
@@ -147,23 +183,23 @@ class QmiControlTest {
         // "No effect" means the modem accepted the list (unchanged).
         val same = Modem()
         same.says("0033", refusal(QMI_NO_EFFECT))
-        assertEquals(true, same.control.control(1).first.nrLists!!.separate)
+        assertEquals(true, same.control.control(1, nothing).first.nrLists!!.separate)
         assertEquals(1, same.kept.size)
-        // A busy modem: one list for now, asked again at the next start, not saved.
+        // A busy modem: one list for now, asked again after the next start, not saved.
         val busy = Modem()
         busy.says("0033", done, refusal(3))
-        assertEquals(false, busy.control.control(1).first.nrLists!!.separate)
+        assertEquals(false, busy.control.control(1, nothing).first.nrLists!!.separate)
         assertTrue(busy.kept.isEmpty())
         assertEquals(listOf("1 NR band lists: one for both — SA: taken, NSA: the modem refused (QMI error 3)"), busy.journal)
         // No reply to one of them: unknown either way.
         val silent = Modem()
         silent.says("0033", done, null)
-        assertNull(silent.control.control(1).first.nrLists!!.separate)
+        assertNull(silent.control.control(1, nothing).first.nrLists!!.separate)
         assertTrue(silent.kept.isEmpty())
         // A modem that reports no NSA list: that one isn't written, and nothing is saved.
         val alone = Modem()
         alone.says("0034", done + value(0x11, "5c00") + value(0x12, "8001e80e00000200") + value(0x2C, bits))
-        assertNull(alone.control.control(1).first.nrLists!!.separate)
+        assertNull(alone.control.control(1, nothing).first.nrLists!!.separate)
         assertEquals(probes(1).take(1), alone.written())
         assertTrue(alone.kept.isEmpty())
         assertEquals(listOf("1 NR band lists: not known — SA: taken, NSA: not reported"), alone.journal)
@@ -178,7 +214,7 @@ class QmiControlTest {
         val lte = "3/1 w " + QmiForcing.lteBands(setOf(3, 7)).wire
         val (_, failure) = modem.control.control(1) { held -> QmiForcing.requests(ForcingCommand.Bands(BandFamily.LTE, setOf(3, 7)), held) }
         assertNull(failure)
-        // The first change is also the first read: the modem is probed for separate NR lists first.
+        // The first change: the modem is probed for separate NR lists first.
         val all = modem.sent.toList()
         val written = modem.written()
         assertEquals(probes(1) + lte, written)
@@ -237,15 +273,15 @@ class QmiControlTest {
         val modem = Modem()
         // An X52 refuses its own lists and mode written back.
         modem.says("0033", refusal(17))
-        val (held, _) = modem.control.control(1)
+        val (held, _) = modem.control.control(1, nothing)
         assertEquals(false, held.nrLists!!.mode)
         assertFalse(held.forcing()!!.nrModeSettable)
         assertEquals(listOf<Boolean?>(false), modem.kept.map { it.mode })
         assertEquals(listOf("1 NR band lists: one for both — SA: the modem refused (QMI error 17), NSA: the modem refused (QMI error 17); it takes no NR mode"), modem.journal)
-        // A busy one tells nothing: the mode stays on offer, and is asked again at the next start.
+        // A busy one tells nothing: the mode stays on offer, and is asked again after the next start.
         val busy = Modem()
         busy.says("0033", done, done, refusal(3))
-        assertTrue(busy.control.control(1).first.forcing()!!.nrModeSettable)
+        assertTrue(busy.control.control(1, nothing).first.forcing()!!.nrModeSettable)
         assertTrue(busy.kept.isEmpty())
     }
 
@@ -550,6 +586,66 @@ class QmiControlTest {
         modem.says("00d8", refusal(90), refusal(48))
         assertEquals("the modem refused (QMI error 48) with the radio off too", modem.control.control(2, change).second)
         assertEquals(listOf(lock, lowPower, lock, online), modem.written())
+    }
+
+    @Test
+    fun anOlderModemTakesTheLteLockInItsOwnForm() {
+        val modem = Modem(known = apart)
+        // Neither the lock nor its read is known; the older message without cells is refused for the missing ones.
+        modem.says("00d7", refusal(QMI_UNKNOWN_MESSAGE))
+        modem.says("00d8", refusal(QMI_UNKNOWN_MESSAGE))
+        modem.says("00af", refusal(QMI_MISSING_ARGUMENT), done)
+        modem.says("002d", done + value(0x01, "00"))
+        val asked = "3/2 w " + QmiForcing.lteLock(500, listOf(384, 385)).wire
+        val lowPower = "2/0 w 002e:01010001"
+        val online = "2/0 w 002e:01010000"
+        assertNull(modem.control.control(2).first.lteCells)
+        val (held, failure) = modem.control.control(2) { QmiForcing.requests(ForcingCommand.LockCells(500, listOf(384, 385)), it) }
+        assertNull(failure)
+        // Two cells, each a PCI and a channel of 16 bits.
+        assertEquals(listOf(asked, "3/2 w 00af", lowPower, "3/2 w 00af:010900028001f4018101f401100100" + "01", online), modem.written())
+        assertEquals(listOf(CellLock(500, 384), CellLock(500, 385)), held.lteCells)
+        assertEquals(listOf(QmiControl.LOW_POWER_SETTLE_MS), modem.waits)
+        assertEquals(listOf("2 LTE cell lock: an older modem's form; sent with the radio off for a moment — taken"), modem.journal)
+        // The other SIM's lock is its own.
+        assertNull(modem.control.control(1).first.lteCells)
+
+        modem.says("00af", refusal(QMI_MISSING_ARGUMENT), done)
+        val (released, refused) = modem.control.control(2) { QmiForcing.requests(ForcingCommand.ReleaseCells, it) }
+        assertNull(refused)
+        assertEquals("3/2 w 00af:01010000" + "10010001", modem.written()[3])
+        assertEquals(emptyList<CellLock>(), released.lteCells)
+    }
+
+    @Test
+    fun anOlderLteLockThatFailsIsNotRemembered() {
+        val lock = { held: QmiHeld -> QmiForcing.requests(ForcingCommand.LockCells(500, listOf(384)), held) }
+        val modem = Modem(known = apart)
+        modem.says("00d7", refusal(QMI_UNKNOWN_MESSAGE))
+        modem.says("00d8", refusal(QMI_UNKNOWN_MESSAGE))
+        // Without the older message either, the radio stays on.
+        modem.says("00af", refusal(QMI_UNKNOWN_MESSAGE))
+        assertEquals("this modem has no LTE cell lock the app knows (QMI error 71)", modem.control.control(1, lock).second)
+        assertEquals(listOf("3/1 w " + QmiForcing.lteLock(500, listOf(384)).wire, "3/1 w 00af"), modem.written())
+        // In airplane mode nothing is turned on.
+        modem.says("00af", refusal(QMI_MISSING_ARGUMENT))
+        modem.says("002d", done + value(0x01, "01"))
+        assertEquals(
+            "this modem takes an LTE cell lock only with the radio off, and the modem is not online to be put in low power for it",
+            modem.control.control(1, lock).second,
+        )
+        assertFalse(modem.written().any { "002e" in it })
+        // Refused in low power: online again, the error reported.
+        modem.says("002d", done + value(0x01, "00"))
+        modem.says("00af", refusal(QMI_MISSING_ARGUMENT), refusal(48))
+        assertEquals("the modem refused (QMI error 48) with the radio off too", modem.control.control(1, lock).second)
+        assertEquals("2/0 w 002e:01010000", modem.written().last())
+        // No such channel in 16 bits.
+        assertEquals(
+            "this modem locks LTE channels up to 65535, not 66486",
+            modem.control.control(1) { QmiForcing.requests(ForcingCommand.LockCells(66486, listOf(1)), it) }.second,
+        )
+        assertTrue(modem.lteCells.isEmpty())
     }
 
     @Test

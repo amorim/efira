@@ -33,12 +33,15 @@ internal const val QMI_INCOMPATIBLE_STATE = 90
 /** QMI error: a value the modem never takes, e.g. the X52 (Snapdragon 750G) given a single NR list. */
 internal const val QMI_MISSING_ARGUMENT = 17
 
+/** QMI error: the modem doesn't know the message. */
+internal const val QMI_UNKNOWN_MESSAGE = 71
+
 /**
  * QMI errors that refuse the request itself rather than the moment, so the same bytes are refused again: 1 malformed,
  * 17 missing argument ([QMI_MISSING_ARGUMENT]), 25 device unsupported, 48 invalid argument, 58 encoding (a value whose
- * length or form the modem's definition does not have), 71 unknown message, 94 not supported.
+ * length or form the modem's definition does not have), 71 unknown message ([QMI_UNKNOWN_MESSAGE]), 94 not supported.
  */
-internal val QMI_REFUSED_FOR_GOOD = setOf(1, 17, 25, 48, 58, 71, 94)
+internal val QMI_REFUSED_FOR_GOOD = setOf(1, 17, 25, 48, 58, QMI_UNKNOWN_MESSAGE, 94)
 
 /** The modem's operating mode (DMS): online, or low power (all SIM radios off, as in airplane mode). Modem-wide. */
 internal object QmiModemMode {
@@ -253,7 +256,7 @@ class QmiHeld(
     /** Why [selection] is missing, if it is. */
     val failure: String? = null,
 ) {
-    /** The modem has NR and hasn't been probed yet for separate band lists (the first read probes). */
+    /** The modem has NR and hasn't been probed yet for separate band lists (the first change probes). */
     val unprobed: Boolean get() = nrLists == null && !hardware?.nr.isNullOrEmpty()
 
     /**
@@ -370,6 +373,33 @@ object QmiForcing {
         value(0x10) { u8(1) }
     }
 
+    /**
+     * The LTE cell lock of modems older than 0x00D8, without values: refused as an unknown message only where the modem
+     * has no such lock either, and without effect elsewhere, since the cells are missing.
+     */
+    val OLDER_LTE_LOCK = QmiRequest(0x00AF)
+
+    /**
+     * [request], an [lteLock], as older modems take it: the same values with 16-bit channels. The modem has no request
+     * that reads this lock back. Throws [IllegalArgumentException] for a channel that does not fit.
+     */
+    fun olderLteLock(request: QmiRequest): QmiRequest = qmiRequest(OLDER_LTE_LOCK.message) {
+        val cells = lteLockCells(request)
+        cells.firstOrNull { it.earfcn > 0xFFFF }?.let { throw IllegalArgumentException("this modem locks LTE channels up to 65535, not ${it.earfcn}") }
+        value(0x01) {
+            u8(cells.size)
+            for (cell in cells) {
+                u16(cell.pci)
+                u16(cell.earfcn)
+            }
+        }
+        value(0x10) { u8(1) }
+    }
+
+    /** The cells an [lteLock] names; empty for a release. */
+    fun lteLockCells(request: QmiRequest): List<CellLock> =
+        valuesOf(QmiValue(request.values)).getValue(0x01).let { cells -> QmiValue(cells).run { list(u8()) { u16().let { pci -> CellLock(u32().toInt(), pci) } } } }
+
     private val SPACINGS = listOf(15, 30, 60, 120, 240)
 
     private fun spacing(khz: Int): Long = SPACINGS.indexOf(khz).also { require(it >= 0) { "no subcarrier spacing of $khz kHz" } }.toLong()
@@ -434,7 +464,7 @@ object QmiForcing {
      * other than the duration (0x17); the builders above write one each.
      */
     fun name(request: QmiRequest): String = when (request.message) {
-        0x00D8 -> "LTE cell lock"
+        0x00D8, 0x00AF -> "LTE cell lock"
         0x010E -> "NR cell lock"
         0x00BE -> "GSM cell block"
         0x0033 -> when (firstValue(request.values, skip = 0x17)) {
@@ -645,6 +675,9 @@ object QmiForcing {
         }
     }
 
+    /** The modem doesn't know the message at all. */
+    internal fun unknown(answer: QmiPipe.Answer?): Boolean = answer?.reply?.let { !it.ok && it.error == QMI_UNKNOWN_MESSAGE } == true
+
     /** The modem refused the request in its current state (e.g. radio on). */
     internal fun notNow(answer: QmiPipe.Answer): Boolean = answer.reply?.let { !it.ok && it.error == QMI_INCOMPATIBLE_STATE } == true
 
@@ -659,7 +692,7 @@ object QmiForcing {
 
     /**
      * Whether the answer is final for this modem: accepted, or refused as a value it never takes. A busy modem or no
-     * reply is probed again at the next app start.
+     * reply is probed again at the first change after the next app start.
      */
     internal fun lasting(answer: QmiPipe.Answer?): Boolean = answer?.reply?.let { it.ok || it.error == QMI_NO_EFFECT || it.error == QMI_MISSING_ARGUMENT } == true
 }

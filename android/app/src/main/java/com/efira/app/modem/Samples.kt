@@ -1,11 +1,13 @@
 package com.efira.app.modem
 
 import com.efira.app.modem.qc.DiagCarrier
+import com.efira.app.modem.qc.DiagNrCarrier
 import com.efira.app.modem.qc.downMbps
 import com.efira.app.modem.qc.nrDownMbps
 import com.efira.app.modem.qc.nrUpMbps
 import com.efira.app.modem.qc.upMbps
 import kotlin.math.log10
+import kotlin.math.roundToInt
 
 /** Default chart window: the last two minutes, regardless of the reading rate. */
 internal const val HISTORY_MS = 120_000L
@@ -65,6 +67,9 @@ class Sample(
     val band: Int? = null,
     /** The EN-DC NR leg's band; null without a leg. */
     val nrBand: Int? = null,
+    /** LTE and NR: the serving cell's downlink width, and its antenna ports ([com.efira.app.core.CellDetails]). */
+    val widthKhz: Int? = null,
+    val ports: Int? = null,
 )
 
 /**
@@ -79,7 +84,7 @@ internal fun Sample.pooled(pool: ValuePool) = Sample(
     nrDown = pool.of(nrDown), nrUp = pool.of(nrUp), nrRsrp = pool.of(nrRsrp), nrSinr = pool.of(nrSinr),
     nrRsrq = pool.of(nrRsrq), nrRssi = pool.of(nrRssi), nrPusch = pool.of(nrPusch),
     rat = rat, rxDifferences = pool.of(rxDifferences), rxQual = pool.of(rxQual), ta = pool.of(ta),
-    band = pool.of(band), nrBand = pool.of(nrBand),
+    band = pool.of(band), nrBand = pool.of(nrBand), widthKhz = pool.of(widthKhz), ports = pool.of(ports),
 )
 
 /** A cell's band: the modem's, else the one holding its channel ([RadioCell.bandName]). */
@@ -93,9 +98,14 @@ internal fun rxDifference(carrier: DiagCarrier): Double? {
     return second - first
 }
 
-/** RSSI from RSRP and RSRQ over the carrier's RBs (RSRQ = N × RSRP / RSSI). */
-internal fun rssiOf(carrier: DiagCarrier, rsrp: Double? = carrier.rsrp, rsrq: Double? = carrier.rsrq): Double? {
-    val blocks = (carrier.bandwidthMhz ?: return null) * 5
+/**
+ * RSSI from RSRP and RSRQ over the carrier's RBs (RSRQ = N × RSRP / RSSI, 36.214). Qualcomm's own (0xB193) differs from
+ * it by 0.0 dB in the median, 0.3 dB one sigma.
+ */
+internal fun rssiOf(carrier: DiagCarrier, rsrp: Double? = carrier.rsrp, rsrq: Double? = carrier.rsrq): Double? = rssiOf(rsrp, rsrq, carrier.bandwidthMhz)
+
+internal fun rssiOf(rsrp: Double?, rsrq: Double?, bandwidthMhz: Double?): Double? {
+    val blocks = (bandwidthMhz ?: return null) * 5
     if (rsrp == null || rsrq == null || blocks <= 0) return null
     return rsrp - rsrq + 10 * log10(blocks)
 }
@@ -105,6 +115,10 @@ private fun sum(lists: List<List<Long>?>): List<Long>? {
     if (present.isEmpty()) return null
     return List(present.maxOf { it.size }) { index -> present.sumOf { it.getOrElse(index) { 0 } } }
 }
+
+/** Past a handover the diagnostics may still be the last cell's. */
+private fun DiagCarrier.isOf(cell: RadioCell): Boolean = pci == cell.pci && earfcn == cell.arfcn?.toLong()
+private fun DiagNrCarrier.isOf(cell: RadioCell): Boolean = pci == cell.pci && arfcn == cell.arfcn?.toLong()
 
 internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
     val cell = sim.primary ?: return null
@@ -123,6 +137,7 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
             s1Rsrp = scell?.rsrp, s1Sinr = scell?.sinr, s1Rssi = scell?.rssi,
             pusch = pcell?.ulPower ?: diag?.totals?.nrTxPower, down = diag?.downMbps, up = diag?.upMbps, rbs = pcell?.rbs,
             mods = pcell?.mods, ulMods = pcell?.ulMods, ranks = null, rat = Rat.NR, band = bandOf(cell),
+            widthKhz = cell.bandwidthKhz ?: pcell?.takeIf { it.isOf(cell) }?.bandwidthMhz?.times(1000), ports = pcell?.takeIf { it.isOf(cell) }?.csiPorts,
         )
     }
     if (cell.rat == Rat.WCDMA) {
@@ -140,7 +155,7 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
         )
     }
     if (cell.rat == Rat.GSM) {
-        // GSM: RxLev and C/I; in a call RxQual and the network-ordered TX power; with GPRS its TX power and user data
+        // GSM: RxLev and C/I; in a call RxQual and the network-ordered TX power, else the phone's own; with GPRS user data
         // rates (RLC rates where the modem doesn't count user data: Shannon).
         val gprs = diag?.gprs
         val dedicated = diag?.gsm?.dedicated
@@ -148,7 +163,7 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
         return Sample(
             at = at, cellId = cell.cellId, rsrp = null, rsrq = null, sinr = diag?.gsm?.ci, rssi = cell.rssi,
             s1Rsrp = null, s1Sinr = null, s1Rssi = null,
-            pusch = ordered?.toDouble() ?: gprs?.txDbm?.toDouble(), down = (gprs?.dlKbps ?: gprs?.dlRlcKbps)?.div(1000), up = (gprs?.ulKbps ?: gprs?.ulRlcKbps)?.div(1000), rbs = null,
+            pusch = (ordered ?: gprs?.txDbm ?: diag?.gsm?.txDbm)?.toDouble(), down = (gprs?.dlKbps ?: gprs?.dlRlcKbps)?.div(1000), up = (gprs?.ulKbps ?: gprs?.ulRlcKbps)?.div(1000), rbs = null,
             mods = null, ulMods = null, ranks = null, rxQual = dedicated?.rxQualSub?.toDouble(), rat = Rat.GSM, band = cell.band,
         )
     }
@@ -178,6 +193,8 @@ internal fun sampleOf(at: Long, sim: SimRadio): Sample? {
         // The leg's uplink: the cell group's PCell carrier, else any carrier that transmitted, else NR's as a whole.
         nrPusch = leg?.let { diag?.nr?.let { nr -> (nr.firstOrNull { it.pcell == true && it.ulPower != null } ?: nr.firstOrNull { it.ulPower != null })?.ulPower } ?: diag?.totals?.nrTxPower },
         rat = cell.rat, ta = cell.timingAdvance.takeIf { cell.rat == Rat.LTE }, band = bandOf(cell), nrBand = leg?.let(::bandOf),
+        widthKhz = (first?.takeIf { it.isOf(cell) }?.bandwidthMhz?.let { (it * 1000).roundToInt() } ?: cell.bandwidthKhz).takeIf { cell.rat == Rat.LTE },
+        ports = first?.takeIf { cell.rat == Rat.LTE && it.isOf(cell) }?.txAntennas,
         rxDifferences = diag?.let { d -> d.caCarriers.ifEmpty { d.carriers.filter { it.slot == 0 } }.map(::rxDifference).takeIf { list -> list.any { it != null } } },
     )
 }

@@ -11,6 +11,9 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -142,7 +145,7 @@ internal fun ScriptsPage(
     val state by scripts.state.collectAsStateWithLifecycle()
     val unit = services.speedTests.options.collectAsStateWithLifecycle().value.unit
     val source = services.modem.state.collectAsStateWithLifecycle().value.source
-    val rooted = source?.rooted == true
+    val rooted = source?.rooted == true && !services.modem.readsWithoutRoot
     // Only these modems can be restarted.
     val restarts = source == com.efira.app.modem.SourceKind.QUALCOMM || source == com.efira.app.modem.SourceKind.SHANNON
     // Moving mobile data to a SIM needs root or Shizuku.
@@ -216,10 +219,16 @@ internal fun ScriptsPage(
                 val line = if (state.running) "▶ ${state.script?.name.orEmpty()}" else (list.firstOrNull { it.id == selected } ?: list.firstOrNull())?.name.orEmpty()
                 Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (screen == Screen.Home) {
-                TitleIcon(R.drawable.ic_folder, stringResource(R.string.script_open_file), openFile)
-                TitleIcon(R.drawable.ic_clipboard_paste, stringResource(R.string.script_paste), ::paste)
-                TitleIcon(R.drawable.ic_plus, stringResource(R.string.script_new), ::newScript)
+            AnimatedVisibility(
+                screen == Screen.Home,
+                enter = fadeIn(tween(200)) + expandHorizontally(tween(220), clip = false),
+                exit = fadeOut(tween(140)) + shrinkHorizontally(tween(220), clip = false),
+            ) {
+                Row {
+                    TitleIcon(R.drawable.ic_folder, stringResource(R.string.script_open_file), openFile)
+                    TitleIcon(R.drawable.ic_clipboard_paste, stringResource(R.string.script_paste), ::paste)
+                    TitleIcon(R.drawable.ic_plus, stringResource(R.string.script_new), ::newScript)
+                }
             }
         }
         AnimatedContent(

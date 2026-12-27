@@ -323,6 +323,8 @@ private fun fieldName(field: CellField): String = stringResource(
         CellField.NAME -> R.string.file_field_name
         CellField.GNB_BITS -> R.string.file_field_gnb_bits
         CellField.ACCURACY -> R.string.file_field_accuracy
+        CellField.BANDWIDTH -> R.string.file_field_bandwidth
+        CellField.PORTS -> R.string.file_field_ports
         CellField.ADDRESS -> R.string.file_field_address
         CellField.DESCRIPTION -> R.string.file_field_description
     },

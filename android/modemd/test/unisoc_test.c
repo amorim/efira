@@ -636,6 +636,8 @@ static int m_at(void *ctx, const char *line, char *reply, size_t cap) {
     snprintf(reply, cap, "\r\nOK\r\n");
     if (strcmp(line, "AT+ARMLOG=1") == 0) return m->on_ok ? 0 : -1;
     if (strcmp(line, "AT+ARMLOG=0") == 0) return m->off_ok ? 0 : -1;
+    /* A modem without it: the session goes on. */
+    if (strcmp(line, "AT+SPCAPLOG=1") == 0) return -1;
     assert(0);
     return -1;
 }
@@ -646,13 +648,18 @@ static void m_mark(void *ctx, int set) {
     m->marker = set;
 }
 
+static void m_drain(void *ctx, int fd) {
+    assert(fd == 7);
+    m_note(ctx, "drain");
+}
+
 static void check_session(const modem_t *m, const char *const *want, int n) {
     assert(m->log_count == n);
     for (int i = 0; i < n; i++) assert(strcmp(m->log[i], want[i]) == 0);
 }
 
 static void test_log_session(void) {
-    unisoc_log_ops_t ops = { NULL, m_held, m_open_read, m_close, m_at, m_mark };
+    unisoc_log_ops_t ops = { NULL, m_held, m_open_read, m_close, m_at, m_mark, m_drain };
     unisoc_log_t s;
 
     /* Off before: switched on, the marker set first; the stop puts it back and clears the marker. */
@@ -660,8 +667,8 @@ static void test_log_session(void) {
     ops.ctx = &a;
     assert(unisoc_log_start(&ops, "/dev/slog_lte", &s) == 1 && s.fd == 7 && s.ours == 1 && a.marker == 1);
     unisoc_log_stop(&ops, &s);
-    const char *want_a[] = { "open-read", "AT+ARMLOG?", "mark", "AT+ARMLOG=1", "AT+ARMLOG=0", "unmark", "close" };
-    check_session(&a, want_a, 7);
+    const char *want_a[] = { "open-read", "AT+ARMLOG?", "drain", "mark", "AT+ARMLOG=1", "AT+SPCAPLOG=1", "AT+ARMLOG=0", "unmark", "close" };
+    check_session(&a, want_a, 9);
     assert(a.marker == 0 && s.fd < 0);
 
     /* On before (the vendor's logger or the user switched it on): left on. */
@@ -693,12 +700,12 @@ static void test_log_session(void) {
     ops.ctx = &e;
     assert(unisoc_log_start(&ops, "/dev/slog_lte", &s) == 0 && e.marker == 1 && s.fd < 0 && s.ours == 0);
     assert(strstr(s.why, "AT+ARMLOG=1") != NULL);
-    const char *want_e[] = { "open-read", "AT+ARMLOG?", "mark", "AT+ARMLOG=1", "AT+ARMLOG=0", "close" };
-    check_session(&e, want_e, 6);
+    const char *want_e[] = { "open-read", "AT+ARMLOG?", "drain", "mark", "AT+ARMLOG=1", "AT+ARMLOG=0", "close" };
+    check_session(&e, want_e, 7);
     modem_t e2 = { .armlog = "+ARMLOG: 0\r\nOK", .on_ok = 0, .off_ok = 0 };
     ops.ctx = &e2;
     assert(unisoc_log_start(&ops, "/dev/slog_lte", &s) == 0 && e2.marker == 1);
-    check_session(&e2, want_e, 6);
+    check_session(&e2, want_e, 7);
 
     /* AT+ARMLOG=0 not confirmed at the stop: the marker stays for the next start. */
     modem_t f = { .armlog = "+ARMLOG: 0\r\nOK", .on_ok = 1, .off_ok = 0 };

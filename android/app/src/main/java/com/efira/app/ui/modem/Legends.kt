@@ -10,7 +10,7 @@ import org.json.JSONObject
 import kotlin.math.sqrt
 
 /**
- * A colour legend's key: an element the modem bars show (LTE_ and NR_ separate), i.e. a measurement ([level], which
+ * A colour legend's key: an element the modem bars show (each RAT's separate), i.e. a measurement ([level], which
  * provides the defaults) on a RAT; [rat] null for the map track's rates, which are not per RAT.
  */
 internal enum class LegendKey(val rat: Rat?, val level: Level, val title: String, val unit: String) {
@@ -29,10 +29,19 @@ internal enum class LegendKey(val rat: Rat?, val level: Level, val title: String
     NR_HEADROOM(Rat.NR, Level.HEADROOM, "Pwr Headroom", "dB"),
     WCDMA_RSCP(Rat.WCDMA, Level.RSCP, "RSCP", "dBm"),
     WCDMA_ECN0(Rat.WCDMA, Level.ECN0, "Ec/N0", "dB"),
+    WCDMA_RSSI(Rat.WCDMA, Level.RSSI, "RSSI", "dBm"),
+    WCDMA_BLER(Rat.WCDMA, Level.BLER, "BLER", "%"),
+    WCDMA_TXPOWER(Rat.WCDMA, Level.TX_POWER, "TxPower", "dBm"),
     GSM_RXLEV(Rat.GSM, Level.RXLEV, "RxLev", "dBm"),
     GSM_C2I(Rat.GSM, Level.C2I, "C/I", "dB"),
     GSM_RXQUAL(Rat.GSM, Level.RXQUAL, "RxQual", ""),
     GSM_TXPOWER(Rat.GSM, Level.GSM_TX_POWER, "MS TxPower", "dBm"),
+    GSM_BLER(Rat.GSM, Level.BLER, "BLER", "%"),
+    CDMA_RSSI(Rat.CDMA, Level.RSSI, "RSSI", "dBm"),
+    CDMA_ECIO(Rat.CDMA, Level.ECN0, "Ec/Io", "dB"),
+    CDMA_SINR(Rat.CDMA, Level.SINR, "SINR", "dB"),
+    CDMA_FER(Rat.CDMA, Level.BLER, "FER / PER", "%"),
+    CDMA_TXPOWER(Rat.CDMA, Level.TX_POWER, "TxPower", "dBm"),
     DOWN_RATE(null, Level.DOWN, "DL", "Mbps"),
     UP_RATE(null, Level.UP, "UL", "Mbps");
 
@@ -41,20 +50,23 @@ internal enum class LegendKey(val rat: Rat?, val level: Level, val title: String
 
     companion object {
         /**
-         * The key for a measurement on [rat]: UMTS and GSM have their own; LTE's serve everything except NR. Headroom is
-         * shown for NR only; rates have one each.
+         * The key for a measurement on [rat]: the RAT's own where it has one, else LTE's. CDMA and EV-DO share theirs.
+         * Headroom is shown for NR only; rates have one each.
          */
         fun of(level: Level, rat: Rat): LegendKey = when (level) {
             Level.HEADROOM -> NR_HEADROOM
             Level.RSCP -> WCDMA_RSCP
-            Level.ECN0 -> WCDMA_ECN0
+            Level.ECN0 -> if (rat == Rat.CDMA || rat == Rat.EVDO) CDMA_ECIO else WCDMA_ECN0
             Level.RXLEV -> GSM_RXLEV
             Level.C2I -> GSM_C2I
             Level.RXQUAL -> GSM_RXQUAL
             Level.GSM_TX_POWER -> GSM_TXPOWER
             Level.DOWN -> DOWN_RATE
             Level.UP -> UP_RATE
-            else -> entries.first { it.level == level && it.rat == (if (rat == Rat.NR) Rat.NR else Rat.LTE) }
+            else -> {
+                val own = if (rat == Rat.EVDO) Rat.CDMA else rat
+                entries.firstOrNull { it.level == level && it.rat == own } ?: entries.first { it.level == level && it.rat == Rat.LTE }
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.efira.app.modem.mtk
 
 import com.efira.app.modem.qc.DiagStats
+import com.efira.app.modem.qc.hexToBytes
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -38,6 +39,17 @@ class MtkNrTest {
     }
 
     private fun twos(value: Int, width: Int): Long = (value.toLong() and ((1L shl width) - 1))
+
+    /** A Dimensity 9400 writes 0x9008 v9 in records of 192 bits, not v9's 224, and leaves the real power empty. */
+    @Test
+    fun srsPowerByTheRecordsOwnLength() {
+        val short = hexToBytes("09fd0818b00220080c1c81047d0020011700f3ff0000188000000000b40238080c1c81047d0020011800f4ff0000188000000000b80208080c1c81047d0020011700f4ff0000174002000000")
+        assertEquals(listOf(23L, 24L, 23L), MtkNr.read(MtkIcdLayouts.NR_SRS, short)!!.signedRecords.map { it["SRS TX pwer"] })
+        assertEquals(listOf(0L, 0L, 0L), MtkNr.read(MtkIcdLayouts.NR_SRS, short)!!.signedRecords.map { it["SRS real power"] })
+        // As long as v9 has them: four bytes more in each.
+        val long = short.copyOf(4) + (0 until 3).flatMap { k -> short.copyOfRange(4 + 24 * k, 28 + 24 * k).toList() + List(4) { 0.toByte() } }
+        assertEquals(listOf(23L, 24L, 23L), MtkNr.read(MtkIcdLayouts.NR_SRS, long)!!.signedRecords.map { it["SRS TX pwer"] })
+    }
 
     @Test
     fun carriersOfAPrimaryCellAndAnScell() {

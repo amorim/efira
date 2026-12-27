@@ -38,12 +38,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
+import com.efira.app.modem.mtk.MediatekSource.LogState
+import com.efira.app.modem.shizuku.NoRootWay
+import com.efira.app.modem.shizuku.SamsungSilentLog
 import com.efira.app.modem.shizuku.ServiceModeReading
 import com.efira.app.modem.shizuku.ServiceModeWindow
 import com.efira.app.modem.shizuku.ServiceModeWindow.Phase
 import com.efira.app.modem.shizuku.ServiceModeWindow.Reason
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.GlassModalSheet
+import com.efira.app.ui.settings.AppSwitch
 import com.efira.app.ui.settings.BtnKind
 import com.efira.app.ui.settings.Card
 import com.efira.app.ui.settings.CardRows
@@ -262,12 +266,71 @@ internal fun ServiceModeWait(modem: ModemMonitor, slot: Int) {
     }
 }
 
-/** On a Samsung read without root: what the service mode adds, with the switch. */
+/** The switch on the page of permissions, with what the state asks of the user under it. */
+@Composable
+internal fun ServiceModeAccess(modem: ModemMonitor) {
+    val window = modem.samsungWindow
+    val state by window.state.collectAsStateWithLifecycle()
+    val turn = { if (state.on) window.turnOff() else window.turnOn() }
+    Column {
+        AccessLine(
+            R.drawable.ic_wave_square, stringResource(R.string.shizuku_samsung_sm_title), stringResource(R.string.shizuku_samsung_sm_offer_text),
+            lit = state.phase == Phase.READING, onClick = turn,
+            below = {
+                Unfolding(state.on) {
+                    Fading(words(state) ?: Words(stringResource(R.string.shizuku_samsung_sm_active, state.sim), appColors.emerald)) { shown ->
+                        Text(shown.text, style = AppType.xs, color = shown.ink ?: appColors.mutedForeground, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+            },
+        ) { AppSwitch(state.on, onToggle = turn) }
+        Unfolding(state.on && state.phase != Phase.OFF && state.phase != Phase.STARTING) {
+            Box(Modifier.padding(start = ACCESS_TEXT, end = ACCESS_EDGE, bottom = 12.dp)) { StartButton(window, state) }
+        }
+    }
+}
+
+@Composable
+private fun Unfolding(shown: Boolean, content: @Composable () -> Unit) = AnimatedVisibility(
+    shown,
+    enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
+    exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
+) { content() }
+
+/**
+ * Whether the service mode is the best left without root. The modem's own log gives more: where the phone has a logger to
+ * switch on, only once reading that has failed.
+ */
+@Composable
+private fun logGivenUp(modem: ModemMonitor): Boolean {
+    val way by modem.noRootWay.collectAsStateWithLifecycle()
+    // Null while the log neither reads nor has failed: it is off, or on its way.
+    val fails: Boolean? = when (way) {
+        null -> null
+        NoRootWay.SAMSUNG_LOG -> when (modem.samsungLogState.collectAsStateWithLifecycle().value) {
+            is SamsungSilentLog.State.Failed -> true
+            SamsungSilentLog.State.Reading -> false
+            else -> null
+        }
+        NoRootWay.MEDIATEK_LOG -> when (modem.mediatekLogState.collectAsStateWithLifecycle().value) {
+            LogState.Closed, LogState.NoFile, is LogState.NoLogger, is LogState.Problem -> true
+            LogState.Reading -> false
+            else -> null
+        }
+        NoRootWay.UNISOC_LOG, NoRootWay.SERVICE_MODE -> true
+    }
+    // Kept through the retries, which say "starting" in between.
+    var givenUp by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(fails) { fails?.let { givenUp = it } }
+    return givenUp
+}
+
+/** On a Samsung read without root: what the service mode adds, with the switch, unless the modem's log is to be had ([logGivenUp]). */
 @Composable
 internal fun ServiceModeOffer(modem: ModemMonitor) {
     val state by modem.samsungWindow.state.collectAsStateWithLifecycle()
     AnimatedVisibility(
-        !state.on,
+        !state.on && logGivenUp(modem),
         enter = expandVertically(tween(ANIM_MS)) + fadeIn(tween(ANIM_MS)),
         exit = shrinkVertically(tween(ANIM_MS)) + fadeOut(tween(ANIM_MS)),
     ) {

@@ -63,7 +63,7 @@ internal object RrcRules {
     private val PLACE_OR_TIME = Regex(
         "(?i)rootSequenceIndex|^l(839|139|571|1151)$|^groupAssignmentPUSCH$|mbsfn-AreaId|mbms-SAI|ran-AreaCode|^ranac$|tn-AreaId|intendedServiceAreaId|dcn-ID|^csg|" +
             "timeInfoUTC|localTimeOffset|leapSeconds|^ref(Days|Seconds|MilliSeconds|QuarterMicroSeconds|TenNanoSeconds)|" +
-            "latitude|longitude|altitude|position[XYZ]$|velocity|zoneId|eccentric|anomaly|inclination|periapsis|ascending|semiMajor|epoch|satelliteId|" +
+            "latitude|longitude|altitude|position[XYZ]$|velocity|zoneId|eccentric|anomaly|inclination|periapsis|perigee|ascending|ascension|meanMotion|^bStar|semiMajor|epoch|satelliteId|^n?ta-Common|" +
             "elevationAngle|^offset(Lon|Lat)$|^height|radius$|distance(Thresh|From)|^sat(ellite)?Assistance|^t-Service|circularAreaRadius|gps|" +
             "preRegistrationZone|pilotPnPhase|stationCount|^slssid$|^sl-(SSID|PSFCH-HopID|UEIdentityRemote)$",
     )

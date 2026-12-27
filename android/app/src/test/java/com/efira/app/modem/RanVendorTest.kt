@@ -205,6 +205,40 @@ class RanVendorTest {
         assertEquals(RanVendor.NOKIA, NrVendorGuess.of(NrVendorClues(-104, 4, 20, 37, -90, 1000, 400, 3000, 400)))
     }
 
+    private val nokia = NrSib1Layout(listOf(3, 2, 4, 5), coresetZero = true, searchSpaces = listOf(1, 2, 3), pucchHopping = false)
+    private val ericsson = NrSib1Layout(listOf(2, 4, 5), coresetZero = false, searchSpaces = listOf(1), pucchHopping = true)
+
+    @Test
+    fun sib1sLayoutNamesTheVendorWhateverTheValues() {
+        // Orange F, n78 and n28 of one gNB; Free; T-Mobile US n41.
+        for (values in listOf(
+            NrVendorClues(-120, 2, 5, 35, -106, 400, 400, 3000, 400), NrVendorClues(-110, 4, 10, 35, -100, 400, 400, 3000, 400),
+            NrVendorClues(-104, 2, 20, 19, -90, 400, 400, 3000, 400), NrVendorClues(-114, 2, 20, 37, -100, 1000, 1000, 3000, 400),
+        )) assertEquals(RanVendor.NOKIA, NrVendorGuess.of(values.copy(layout = nokia)))
+        // EE, AT&T n5, NTT Docomo.
+        for (values in listOf(
+            NrVendorClues(-116, 4, 10, 0, -116, 1000, 400, 3000, 400), NrVendorClues(-110, 4, 10, null, -100, 1000, 2000, 10000, 400),
+            NrVendorClues(-110, 4, 10, null, -112, 1000, 1000, 30000, 400),
+        )) assertEquals(RanVendor.ERICSSON, NrVendorGuess.of(values.copy(layout = ericsson)))
+        assertEquals(RanVendor.HUAWEI, NrVendorGuess.of(NrSib1Layout(listOf(2, 4, 5), coresetZero = true, searchSpaces = listOf(1, 8), pucchHopping = false)))
+        // Of a broadcast nothing was read of, the layout alone says nothing.
+        assertNull(NrVendorGuess.of(NrVendorClues(layout = nokia)))
+    }
+
+    @Test
+    fun aLayoutShortOfAVendorsLeavesItToTheValues() {
+        // The search spaces come in any order; SIB3 has to be there, before SIB2.
+        assertEquals(RanVendor.NOKIA, NrVendorGuess.of(nokia.copy(searchSpaces = listOf(2, 1, 3))))
+        assertNull(NrVendorGuess.of(nokia.copy(sibs = listOf(2, 3, 4, 5))))
+        assertNull(NrVendorGuess.of(nokia.copy(sibs = listOf(3))))
+        assertNull(NrVendorGuess.of(nokia.copy(pucchHopping = true)))
+        assertNull(NrVendorGuess.of(ericsson.copy(pucchHopping = false)))
+        assertNull(NrVendorGuess.of(ericsson.copy(coresetZero = true)))
+        // 1&1's layout is no one else's: Rakuten by its values.
+        val rakuten = NrSib1Layout(listOf(2, 3, 5), coresetZero = false, searchSpaces = listOf(2, 3, 4), pucchHopping = false)
+        assertEquals(RanVendor.RAKUTEN, NrVendorGuess.of(NrVendorClues(-90, 2, 10, 11, -98, 1000, 1000, 3000, 2000, rakuten)))
+    }
+
     @Test
     fun ericssonAndHuaweiAreToldApartByTheValuesTheyDoNotShare() {
         // Same ramping, attempts, SSB threshold and t300: four points each before the rest.
@@ -245,7 +279,8 @@ class RanVendorTest {
         assertTrue(tracker.on(sib1))
         val cell = RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, mcc = "311", mnc = "480", cellId = 0x4000)
         val known = tracker.snapshot().getValue(VendorTracker.keyOf(cell)!!)
-        assertEquals(NrVendorClues(-110, 2, 20, 46, -110, 600, 2000, 5000, 600), known.nr)
+        val layout = NrSib1Layout(listOf(2, 3, 4, 5, 9), coresetZero = true, searchSpaces = listOf(1), pucchHopping = false)
+        assertEquals(NrVendorClues(-110, 2, 20, 46, -110, 600, 2000, 5000, 600, layout), known.nr)
         assertEquals(RanVendor.SAMSUNG, known.vendor)
         assertTrue(known.seen)
         // A repeat changes nothing.

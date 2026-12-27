@@ -37,6 +37,9 @@ class SdmLastReports {
     /** By slot (high half) and item key: the last report and the one before. */
     private val kept = HashMap<Int, Pair<Report, Report?>>()
 
+    /** Forgets the reports kept, for a new helper or stream. */
+    fun clear() = kept.clear()
+
     /** [items] of [slot] as returned at [now] (ms, any clock), plus previous reports under their keys. */
     fun add(slot: Int, items: Map<Int, SdmItem>, now: Long): Map<Int, SdmItem> {
         var out = items

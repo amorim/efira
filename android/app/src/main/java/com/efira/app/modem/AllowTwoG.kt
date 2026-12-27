@@ -3,10 +3,10 @@ package com.efira.app.modem
 import android.content.Context
 import android.os.Build
 import android.telephony.SubscriptionManager
+import com.efira.app.modem.qc.RootShell
 import com.efira.app.modem.shizuku.Hidden
 import com.efira.app.modem.shizuku.NetworkTypes
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 /**
  * Android's per-SIM 2G switch (allowed network types, reason ALLOW_2G; Android 12+). When it is off, telephony keeps
@@ -23,21 +23,10 @@ internal class AllowTwoG(private val context: Context) {
         if (Rat.GSM in technologies || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         val subscription = SimSlots.subscription(context.getSystemService(SubscriptionManager::class.java), slot) ?: return false
         known[subscription]?.let { (held, off) -> if (held == technologies) return off }
-        // Cached whatever the result: each `su` takes time and, with Magisk, shows a toast.
-        val off = runCatching { offIn(shell("service call phone ${Hidden.number(TELEPHONY, CALL)} i32 $subscription i32 ${NetworkTypes.ALLOW_2G}")) }.getOrNull() == true
+        // Cached whatever the result: each read holds up the page.
+        val off = runCatching { offIn(RootShell.runAsShellUser("service call phone ${Hidden.number(TELEPHONY, CALL)} i32 $subscription i32 ${NetworkTypes.ALLOW_2G}", WAIT_MS)) }.getOrNull() == true
         known[subscription] = technologies to off
         return off
-    }
-
-    private fun shell(command: String): String {
-        val process = ProcessBuilder("su", "2000", "-c", command).redirectErrorStream(true).start()
-        try {
-            process.outputStream.close()
-            if (!process.waitFor(WAIT_MS, TimeUnit.MILLISECONDS)) return ""
-            return process.inputStream.bufferedReader().readText()
-        } finally {
-            process.destroy()
-        }
     }
 
     companion object {

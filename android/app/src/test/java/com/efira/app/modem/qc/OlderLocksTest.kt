@@ -2,12 +2,23 @@ package com.efira.app.modem.qc
 
 import com.efira.app.modem.BandFamily
 import com.efira.app.modem.CellLock
+import com.efira.app.modem.CellRole
 import com.efira.app.modem.Forcing
 import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.ForcingResult
 import com.efira.app.modem.GsmCellId
+import com.efira.app.modem.HeardChannel
+import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.NrMode
+import com.efira.app.modem.OlderSearch
+import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
+import com.efira.app.modem.ResolvedCell
+import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.SimRadio
+import com.efira.app.modem.channelsHeard
+import com.efira.app.modem.extendedGsm
+import com.efira.app.modem.extendedGsmChannels
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -66,8 +77,26 @@ class OlderLocksTest {
         files.done.clear()
         locks.writeGsm(0, emptyList())
         assertEquals(emptyList<String>(), files.done)
-        assertThrows(IllegalArgumentException::class.java) { locks.writeGsm(0, (1..7).toList()) }
+        assertThrows(IllegalArgumentException::class.java) { locks.writeGsm(0, (1..21).toList()) }
         assertThrows(IllegalArgumentException::class.java) { locks.writeGsm(0, listOf(1024)) }
+    }
+
+    @Test
+    fun aGsmLockOfTwentyChannels() {
+        val locks = OlderLocks(x52())
+        val channels = (975..994).toList()
+        locks.writeGsm(0, channels)
+        assertEquals(channels, locks.held(0).gsm)
+    }
+
+    /** E-GSM outside P-GSM is 975–1023 and 0; the strongest go first, those without a level last. */
+    @Test
+    fun theExtendedGsmChannelsHeard() {
+        assertEquals(listOf(0, 975, 1023), listOf(0, 1, 74, 124, 512, 974, 975, 1023).filter(::extendedGsm))
+        val heard = listOf(74 to -50.0, 976 to -93.0, 1020 to -72.0, 0 to null, 975 to -90.0, 1020 to -80.0)
+        assertEquals(listOf(1020, 975, 976, 0), extendedGsmChannels(heard, 20))
+        assertEquals(listOf(1020, 975), extendedGsmChannels(heard, 2))
+        assertEquals(emptyList<Int>(), extendedGsmChannels(listOf(74 to -50.0), 20))
     }
 
     /** Six places with 0xFFFF in the unused ones; without the switch it holds nothing. */
@@ -98,7 +127,7 @@ class OlderLocksTest {
         val state = forcing(setOf(Rat.GSM, Rat.LTE))
         val shown = OlderLocks.shown(state, OlderLocks.Held(listOf(976, 977), 3007, true))
         assertEquals(listOf(CellLock(976, -1), CellLock(977, -1)), shown.gsmCells)
-        assertEquals(6, shown.older.channels[Rat.GSM])
+        assertEquals(20, shown.older.channels[Rat.GSM])
         val gsmOnly = OlderLocks.shown(state.copy(hardware = state.hardware - BandFamily.WCDMA), OlderLocks.Held(emptyList(), 3007, true))
         assertNull(gsmOnly.wcdmaCells)
         assertNull(gsmOnly.wcdmaStay)
@@ -153,7 +182,7 @@ class OlderLocksTest {
     private val hardware = mapOf(BandFamily.GSM to setOf(900), BandFamily.WCDMA to setOf(1), BandFamily.LTE to setOf(3), BandFamily.NR to setOf(78))
     private fun forcing(technologies: Set<Rat>) = Forcing(technologies, hardware, NrMode.BOTH, hardware, emptyList(), null, gsmCells = emptyList(), wcdmaCells = emptyList(), older = OlderLocks.RULES)
 
-    private class Memory(var kept: Set<Rat>? = null) : OlderLockSteps.Memory {
+    private class Memory(var kept: Set<Rat>? = null, override var searching: Rat? = null, override var byPhone: Boolean = false) : OlderLockSteps.Memory {
         override fun get() = kept
         override fun set(technologies: Set<Rat>?) {
             kept = technologies
@@ -220,6 +249,130 @@ class OlderLocksTest {
         assertEquals(setOf(Rat.GSM, Rat.LTE), modem.memory.kept)
         modem.steps.release(ForcingCommand.ReleaseCellOf(Rat.GSM))
         assertEquals(setOf(Rat.GSM, Rat.LTE), modem.state.technologies)
+    }
+
+    @Test
+    fun aSearchGivesTheTechnologiesBack() = runBlocking {
+        val modem = Modem(forcing(setOf(Rat.GSM, Rat.LTE)))
+        val over = modem.steps.search(Rat.GSM, modem.state) {
+            assertEquals(setOf(Rat.GSM), modem.state.technologies)
+            assertEquals(Rat.GSM, modem.memory.searching)
+            null
+        }
+        assertNull(over.error)
+        assertEquals(listOf(ForcingCommand.Technologies(setOf(Rat.GSM)), ForcingCommand.Technologies(setOf(Rat.GSM, Rat.LTE))), modem.sent)
+        assertEquals(setOf(Rat.GSM, Rat.LTE), over.state?.technologies)
+        assertNull(modem.memory.kept)
+        assertNull(modem.memory.searching)
+    }
+
+    @Test
+    fun nrThePhoneItselfKeepsOffIsNotGivenBack() = runBlocking {
+        // A phone that leaves NR to the data SIM: the other SIM has the rest of it and no forcing.
+        val own = setOf(Rat.GSM, Rat.WCDMA, Rat.LTE)
+        val back = ForcingCommand.Technologies(own, byPhone = true)
+        val searched = Modem(forcing(own).copy(technologiesByPhone = true))
+        searched.steps.search(Rat.GSM, searched.state) { null }
+        assertEquals(listOf(ForcingCommand.Technologies(setOf(Rat.GSM)), back), searched.sent)
+        val locked = Modem(forcing(own).copy(technologiesByPhone = true))
+        locked.steps.lock(lock, locked.state)
+        locked.steps.release(ForcingCommand.ReleaseCellOf(Rat.GSM))
+        assertEquals(back, locked.sent.last())
+        // The same set chosen by the user is a forcing when given back.
+        val chosen = Modem(forcing(own))
+        chosen.memory.byPhone = true
+        chosen.steps.search(Rat.GSM, chosen.state) { null }
+        assertEquals(ForcingCommand.Technologies(own), chosen.sent.last())
+    }
+
+    @Test
+    fun aSearchThatLocksLeavesTheTechnologiesToTheRelease() = runBlocking {
+        val modem = Modem(forcing(all))
+        val locked = modem.steps.search(Rat.GSM, modem.state) { lock }
+        assertEquals(listOf(ForcingCommand.Technologies(setOf(Rat.GSM)), lock), modem.sent)
+        assertEquals(listOf(CellLock(976, -1)), locked.state?.gsmCells)
+        assertNull(modem.memory.searching)
+        modem.steps.release(ForcingCommand.ReleaseCellOf(Rat.GSM))
+        assertEquals(all, modem.state.technologies)
+    }
+
+    @Test
+    fun aLockRefusedAfterASearchGivesTheTechnologiesBack() = runBlocking {
+        val modem = Modem(forcing(all)) { it is ForcingCommand.LockCellOf }
+        val refused = modem.steps.search(Rat.GSM, modem.state) { lock }
+        assertEquals("refused", refused.error)
+        assertEquals(all, modem.state.technologies)
+        assertNull(modem.memory.kept)
+        assertNull(modem.memory.searching)
+    }
+
+    @Test
+    fun aSearchNotLetToTheTechnologyDoesNotListen() = runBlocking {
+        val modem = Modem(forcing(all)) { it is ForcingCommand.Technologies }
+        val refused = modem.steps.search(Rat.GSM, modem.state) { throw AssertionError("listened") }
+        assertEquals("refused", refused.error)
+        assertEquals(1, modem.sent.size)
+        assertNull(modem.memory.kept)
+        assertNull(modem.memory.searching)
+    }
+
+    @Test
+    fun aSearchCutOffByTheAppsEndIsUndone() = runBlocking {
+        val modem = Modem(forcing(setOf(Rat.GSM)))
+        modem.memory.kept = emptySet()
+        assertNull(modem.steps.undoSearch())
+        modem.memory.searching = Rat.GSM
+        assertEquals(all, modem.steps.undoSearch()?.state?.technologies)
+        assertNull(modem.memory.kept)
+        assertNull(modem.memory.searching)
+    }
+
+    @Test
+    fun aSearchThatFailsToGiveBackIsTriedAgain() = runBlocking {
+        var refuse = true
+        val modem = Modem(forcing(setOf(Rat.GSM, Rat.LTE))) { it == ForcingCommand.Technologies(setOf(Rat.GSM, Rat.LTE)) && refuse }
+        assertEquals("refused", modem.steps.search(Rat.GSM, modem.state) { null }.error)
+        assertEquals(setOf(Rat.GSM, Rat.LTE), modem.memory.kept)
+        assertEquals(Rat.GSM, modem.memory.searching)
+        refuse = false
+        assertEquals(setOf(Rat.GSM, Rat.LTE), modem.steps.undoSearch()?.state?.technologies)
+        assertNull(modem.memory.searching)
+    }
+
+    @Test
+    fun aChoiceOrALockSinceACutOffSearchStays() = runBlocking {
+        val chosen = Modem(forcing(setOf(Rat.LTE)))
+        chosen.memory.kept = emptySet()
+        chosen.memory.searching = Rat.GSM
+        assertNull(chosen.steps.undoSearch())
+        assertNull(chosen.memory.kept)
+        assertNull(chosen.memory.searching)
+        val locked = Modem(forcing(setOf(Rat.GSM)).copy(gsmCells = listOf(CellLock(976, -1))))
+        locked.memory.kept = emptySet()
+        locked.memory.searching = Rat.GSM
+        assertNull(locked.steps.undoSearch())
+        // The lock's release still gives the others back.
+        assertEquals(emptySet<Rat>(), locked.memory.kept)
+        assertNull(locked.memory.searching)
+    }
+
+    @Test
+    fun aSearchKeepsEachChannelOnceWithItsLastLevel() {
+        val first = OlderSearch(Rat.GSM, OlderSearch.Stage.LISTENING).with(listOf(1020 to -81.0, 976 to null))
+        assertEquals(listOf(1020 to -83.0, 976 to -91.0, 74 to null), first.with(listOf(976 to -91.0, 1020 to -83.0, 74 to null)).heard)
+        assertEquals(listOf(1020 to -81.0, 976 to null), first.with(listOf(1020 to null)).heard)
+    }
+
+    @Test
+    fun channelsHeardAreThoseOfTheTechnologyTheSimIsOn() {
+        fun cell(rat: Rat, role: CellRole, arfcn: Int?, level: Double?) = ResolvedCell(RadioCell(rat, role, arfcn = arfcn, rssi = level), null)
+        fun sim(primary: ResolvedCell?, vararg neighbours: ResolvedCell) = ResolvedSim(SimRadio(1, 0, "", NetworkMode.NONE, emptyList()), null, primary, emptyList(), neighbours.toList())
+        val near = cell(Rat.GSM, CellRole.NEIGHBOUR, 976, -91.0)
+        assertEquals(listOf(1020 to -81.0, 976 to -91.0), channelsHeard(sim(cell(Rat.GSM, CellRole.PRIMARY, 1020, -81.0), near, cell(Rat.LTE, CellRole.NEIGHBOUR, 1600, null)), Rat.GSM))
+        assertEquals(listOf(976 to -91.0), channelsHeard(sim(null, near), Rat.GSM))
+        // Still on LTE; channel 0 is an E-GSM one like any other.
+        assertEquals(emptyList<HeardChannel>(), channelsHeard(sim(cell(Rat.LTE, CellRole.PRIMARY, 1600, null), near), Rat.GSM))
+        assertEquals(listOf(0 to -90.0), channelsHeard(sim(cell(Rat.GSM, CellRole.PRIMARY, 0, -90.0)), Rat.GSM))
     }
 
     @Test

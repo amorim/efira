@@ -3,11 +3,13 @@
  * and sends records: an NR L1 record per second plus two OTA messages (LTE and NR). test/mtkd/run.sh builds and runs
  * both. GPL-3.0.
  *
- *   fake_logger <abstract socket> <port> <seconds deep_start takes> <0: mute | 1: answers>  [deep_start's result] [classic] */
+ *   fake_logger <abstract socket> <port> <seconds deep_start takes> <0: mute | 1: answers>  [deep_start's result] [classic]
+ *   fake_logger wwan <path>    the modem alone, behind a device of its own at <path> */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pty.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -151,9 +153,34 @@ static void confirm(unsigned msg, uint8_t access, uint32_t lid, unsigned record,
     send_record(r, n);
 }
 
+/* What the modem writes as it builds its capabilities: traces of the task 1012, two asked for (one with the head's flag 4) and
+ * one not, and the LTE lists' message to the logging task (17), the same number to another one too. */
+static void combinations(void) {
+    for (unsigned number = 40; number <= 42; number++) {
+        uint8_t r[34] = {0x15};
+        int flag = number != 42 ? 4 : 0;
+        r[4] = (uint8_t)flag; r[5] = 1; r[6] = 0xF8; r[7] = (uint8_t)(r[4] ^ r[5] ^ r[6]);
+        if (flag) w32(r + 8, 0x90123456);
+        w32(r + 8 + flag, 1012u << 20 | number); r[13 + flag] = 1; w16(r + 14 + flag, 1013);
+        r[16 + flag] = 7;
+        send_record(r, 30 + flag);
+    }
+    for (unsigned to = 17; to <= 18; to++) {
+        static uint8_t r[8 + 24 + 7972];
+        memset(r, 0, sizeof r);
+        r[0] = 0x15; r[6] = 0xF8; r[7] = 0xF8;
+        w16(r + 8, 797); w16(r + 10, to); w16(r + 12, 581); w16(r + 14, 24467); w32(r + 16, 7972);
+        r[32] = 1; w16(r + 34, 7972);
+        /* Longer than send_record's frame. */
+        w16(r + 1, sizeof r);
+        send_frame(0x00450010, r, sizeof r);
+    }
+}
+
 static void dhl_command(const uint8_t *q, int n) {
     uint8_t command = q[5];
     fprintf(stderr, "dhl %d\n", command);
+    if (command == 14) combinations();
     if (command != 0x0E || n < 8 + 5 + 32 + 1 + 16 + 4) return;
     const uint8_t *message = q + 8, *ilm = message + 5, *local = ilm + 32 + 1;
     unsigned src = ilm[0] | ilm[1] << 8, dst = ilm[2] | ilm[3] << 8, sap = ilm[4] | ilm[5] << 8, msg = ilm[6] | ilm[7] << 8;
@@ -250,7 +277,23 @@ static void *modem(void *unused) {
     return NULL;
 }
 
+/* The modem behind a terminal whose other side [path] names: as a device of its own it takes and gives bytes. */
+static int wwan(const char *path) {
+    int slave;
+    char name[128];
+    if (openpty((int *)&port, &slave, name, NULL, NULL) < 0) { perror("openpty"); return 1; }
+    struct termios m;
+    if (tcgetattr(slave, &m) == 0) { cfmakeraw(&m); tcsetattr(slave, TCSANOW, &m); }
+    fcntl(port, F_SETFL, O_NONBLOCK);
+    unlink(path);
+    if (symlink(name, path) != 0) { perror(path); return 1; }
+    running = 1;
+    modem(NULL); /* the slave stays open here: the device outlives its readers */
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "wwan")) { signal(SIGPIPE, SIG_IGN); return wwan(argv[2]); }
     if (argc < 5) return 2;
     signal(SIGPIPE, SIG_IGN);
     port_path = argv[2];

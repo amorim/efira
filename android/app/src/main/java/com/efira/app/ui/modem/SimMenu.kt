@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -43,6 +44,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.stringResource
@@ -54,6 +56,7 @@ import com.efira.app.modem.SimControl
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.settings.Spinner
 import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -81,6 +84,20 @@ internal class PhoneSims(val control: SimControl) {
     var esims by mutableStateOf(emptyList<SimControl.Esim>())
         private set
 
+    /** Slots whose SIM is on its way back to the network, and what took it off. */
+    var rejoining by mutableStateOf(emptyMap<Int, Rejoin>())
+        private set
+
+    /** Runs [work] with [slot] marked as [rejoining]. */
+    suspend fun <T> rejoin(slot: Int, by: Rejoin, work: suspend () -> T): T {
+        rejoining = rejoining + (slot to by)
+        try {
+            return work()
+        } finally {
+            rejoining = rejoining - slot
+        }
+    }
+
     suspend fun refresh() {
         list = withContext(Dispatchers.IO) { runCatching { control.read() }.getOrDefault(emptyList()) }
     }
@@ -96,13 +113,19 @@ internal class PhoneSims(val control: SimControl) {
     }
 }
 
+/** Ways to have a SIM join its network again: its radio off and on, or a detach and attach on the cell it is on. */
+internal enum class Rejoin { RADIO, DATA }
+
 /** Lets the SIM switch read the phone's SIMs (turned-off ones included) and open a SIM's menu. */
-internal class SimMenuHost(val phone: PhoneSims, val open: (slot: Int, bounds: Rect) -> Unit)
+internal class SimMenuHost(val phone: PhoneSims, val open: (slot: Int, bounds: Rect, atStart: Boolean) -> Unit)
 
 internal val LocalSimMenu = staticCompositionLocalOf<SimMenuHost?> { null }
 
-/** An open SIM menu: the slot, the switch's bounds on screen, and the route for changes. */
-internal class SimMenu(val slot: Int, val bounds: Rect, val route: SimControl.Route)
+/**
+ * An open SIM menu: the slot, the bounds on screen of what it hangs from, and the route for changes. It lines up with the
+ * end of those bounds, or with their start ([atStart]).
+ */
+internal class SimMenu(val slot: Int, val bounds: Rect, val route: SimControl.Route, val atStart: Boolean = false)
 
 /** A SIM's menu. Without a route (no root or Shizuku) it offers only Android's own SIM settings. */
 @Composable
@@ -115,8 +138,12 @@ internal fun SimMenuOverlay(
     esims: List<SimControl.Esim>,
     /** False for a physical SIM on a radio that cannot turn it off. */
     canTurnOff: Boolean,
+    /** Whether [Rejoin.DATA] is on offer ([canReattach]). */
+    canReattach: Boolean,
+    /** Under way for this SIM; both ways wait for it. */
+    rejoining: Rejoin?,
     onData: () -> Unit,
-    onReregister: () -> Unit,
+    onRejoin: (Rejoin) -> Unit,
     onEsim: (SimControl.Esim) -> Unit,
     onEnabled: (Boolean) -> Unit,
     onSettings: () -> Unit,
@@ -131,6 +158,7 @@ internal fun SimMenuOverlay(
     if (visible) Box(Modifier.fillMaxSize().clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss))
     val shown = remember { MutableTransitionState(false) }
     shown.targetState = visible
+    val corner = TransformOrigin(if (menu.atStart) 0f else 1f, 0f)
     LaunchedEffect(shown.isIdle, shown.currentState, visible) {
         if (!visible && shown.isIdle && !shown.currentState) onGone()
     }
@@ -138,8 +166,8 @@ internal fun SimMenuOverlay(
         content = {
             AnimatedVisibility(
                 shown,
-                enter = fadeIn(tween(100)) + scaleIn(tween(100), initialScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)),
-                exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.95f, transformOrigin = TransformOrigin(1f, 0f)),
+                enter = fadeIn(tween(100)) + scaleIn(tween(100), initialScale = 0.95f, transformOrigin = corner),
+                exit = fadeOut(tween(100)) + scaleOut(tween(100), targetScale = 0.95f, transformOrigin = corner),
             ) {
                 GlassBox(colors.glassSheet, RoundedCornerShape(10.dp), coversWhole(), shadow = 8.dp) {
                     // Min width on the column, not just the glass, so rows fill the menu. Rows loaded after opening
@@ -155,7 +183,10 @@ internal fun SimMenuOverlay(
                                 Item(R.drawable.ic_settings, stringResource(R.string.modem_sim_settings), onClick = onSettings)
                             sim.enabled -> {
                                 Item(R.drawable.ic_cellular, stringResource(R.string.modem_sim_data), checked = sim.data && sim.dataOn, onClick = onData)
-                                Item(R.drawable.ic_refresh, stringResource(R.string.modem_sim_reregister), onClick = onReregister)
+                                Item(R.drawable.ic_refresh, stringResource(R.string.modem_sim_reregister), enabled = rejoining == null, running = rejoining == Rejoin.RADIO) { onRejoin(Rejoin.RADIO) }
+                                AnimatedVisibility(canReattach, enter = UNFOLD, exit = FOLD) {
+                                    Item(R.drawable.ic_swap_vertical, stringResource(R.string.modem_sim_reattach), enabled = rejoining == null, running = rejoining == Rejoin.DATA) { onRejoin(Rejoin.DATA) }
+                                }
                                 // Keeps the last multi-profile list so the rows fade out unchanged.
                                 val profiles = remember { mutableStateOf(esims) }
                                 if (esims.size > 1) profiles.value = esims
@@ -189,9 +220,9 @@ internal fun SimMenuOverlay(
         val placeable = measurables.firstOrNull()?.measure(constraints.copy(minWidth = 0, minHeight = 0))
             ?: return@Layout layout(constraints.maxWidth, constraints.maxHeight) {}
         val margin = 12.dp.roundToPx()
-        // Below the switch, right-aligned with it.
+        // Below what it hangs from, lined up with it.
         val y = (menu.bounds.bottom - origin.y).toInt() + 4.dp.roundToPx()
-        val x = ((menu.bounds.right - origin.x).toInt() - placeable.width).coerceIn(margin, (constraints.maxWidth - placeable.width - margin).coerceAtLeast(margin))
+        val x = (if (menu.atStart) (menu.bounds.left - origin.x).toInt() else (menu.bounds.right - origin.x).toInt() - placeable.width).coerceIn(margin, (constraints.maxWidth - placeable.width - margin).coerceAtLeast(margin))
         layout(constraints.maxWidth, constraints.maxHeight) { placeable.place(x, y) }
     }
 }
@@ -229,18 +260,25 @@ private fun easedWidth(): Modifier {
 @Composable
 private fun Line() = Box(Modifier.padding(vertical = 4.dp).fillMaxWidth().height(1.dp).background(appColors.border))
 
-/** A menu row. Without an icon its space is kept so titles line up. */
+/** A menu row; [running] shows a spinner at its end. Without an icon its space is kept so titles line up. */
 @Composable
-private fun Item(icon: Int?, title: String, checked: Boolean = false, tint: Color = appColors.foreground, onClick: () -> Unit) {
+private fun Item(
+    icon: Int?, title: String, checked: Boolean = false, tint: Color = appColors.foreground,
+    enabled: Boolean = true, running: Boolean = false, onClick: () -> Unit,
+) {
     val colors = appColors
+    val strength by animateFloatAsState(if (enabled) 1f else 0.45f, tween(180), label = "row")
     Row(
-        Modifier.fillMaxWidth().height(40.dp).pressable(onClick, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f).padding(horizontal = 8.dp),
+        Modifier.fillMaxWidth().height(40.dp).pressable(onClick, enabled = enabled, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f)
+            .graphicsLayer { alpha = strength }.padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (icon != null) AppIcon(icon, tint = tint, size = 16.dp) else Box(Modifier.size(16.dp))
         Text(title, style = AppType.sm, color = tint, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        if (checked) AppIcon(R.drawable.ic_check, tint = colors.primary, size = 16.dp)
-        else Box(Modifier.size(16.dp))
+        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+            if (checked) AppIcon(R.drawable.ic_check, tint = colors.primary, size = 16.dp)
+            androidx.compose.animation.AnimatedVisibility(running, enter = fadeIn(tween(180)), exit = fadeOut(tween(180))) { Spinner(tint) }
+        }
     }
 }

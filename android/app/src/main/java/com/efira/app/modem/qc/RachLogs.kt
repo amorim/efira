@@ -108,6 +108,8 @@ class RachTrigger(
     val config: RachConfig?,
     /** Another try of the access whose last try just failed (Shannon tells of each preamble alike). */
     val retry: Boolean = false,
+    /** The reason is that of the access before this one (a Helio's, [com.efira.app.modem.mtk.MtkRach]). */
+    val before: Boolean = false,
 ) : RachLog()
 
 /** 0xB167 / 0xB240: a preamble sent (LTE, Cat-M1, or NB-IoT). */

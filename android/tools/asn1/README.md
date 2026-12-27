@@ -1,11 +1,13 @@
 # RRC message schemas for the decoder
 
-The app decodes the contents of LTE, NR, WCDMA (3G), PC5/V2X sidelink RRC, LPP, and ULP (SUPL) messages (Modem → Signalling) with the schemas
+The app decodes the contents of LTE, NB-IoT, NR, WCDMA (3G), PC5/V2X sidelink RRC, LPP, and ULP (SUPL) messages (Modem → Signalling) with the schemas
 `app/src/main/assets/asn1/lte-rrc.schema`, `nr-rrc.schema`, `umts-rrc.schema`, `lpp.schema` and `ulp.schema`. A schema is the ASN.1 of the 3GPP/OMA
 specifications, compiled and laid out as a compact list of nodes (gzip over JSON); the decoder itself
 (`modem/asn1/Uper.kt`) knows nothing of the messages and reads only what the schema describes.
 
 - `EUTRA-RRC-Definitions.asn`, `PC5-RRC-Definitions-LTE.asn`, `EUTRA-Sidelink-Preconf.asn` — TS 36.331 V19.3.0.
+- `NBIOT-RRC-Definitions.asn` — the NB-IoT module of TS 36.331, Release 18, from
+  [pycrate](https://github.com/pycrate-org/pycrate); `SetupRelease {T}` is written out as its CHOICE, as in the file above.
 - `NR-RRC-Definitions.asn`, `PC5-RRC-Definitions-NR.asn`, `NR-Sidelink-Preconf.asn`, `NR-Sidelink-DiscoveryMessage.asn` — TS 38.331.
 - `LPP-PDU-Definitions.asn` — TS 36.355 / TS 37.355 (LPP).
 - `ULP.asn`, `ULP-Components.asn`, `SUPL.asn` — OMA-TS-ULP-V2_0 (SUPL user-plane location).
@@ -21,7 +23,7 @@ python3 -m pip install --target /tmp/pyasn asn1tools
 ```
 
 ```bash
-PYTHONPATH=/tmp/pyasn python3 make_schema.py ../../app/src/main/assets/asn1/lte-rrc.schema BCCH-BCH-Message,BCCH-DL-SCH-Message,BCCH-DL-SCH-Message-BR,PCCH-Message,DL-CCCH-Message,DL-DCCH-Message,UL-CCCH-Message,UL-DCCH-Message,MCCH-Message,SC-MCCH-Message-r13,UE-EUTRA-Capability,UECapabilityEnquiry,UE-EUTRA-Capability-v9a0-IEs,SBCCH-SL-BCH-Message,SBCCH-SL-BCH-Message-V2X-r14,MasterInformationBlock-SL,MasterInformationBlock-SL-V2X-r14,SL-Preconfiguration-r12,SL-V2X-Preconfiguration-r14 EUTRA-RRC-Definitions.asn PC5-RRC-Definitions-LTE.asn EUTRA-Sidelink-Preconf.asn
+PYTHONPATH=/tmp/pyasn python3 make_schema.py ../../app/src/main/assets/asn1/lte-rrc.schema BCCH-BCH-Message,BCCH-DL-SCH-Message,BCCH-DL-SCH-Message-BR,PCCH-Message,DL-CCCH-Message,DL-DCCH-Message,UL-CCCH-Message,UL-DCCH-Message,MCCH-Message,SC-MCCH-Message-r13,UE-EUTRA-Capability,UECapabilityEnquiry,UE-EUTRA-Capability-v9a0-IEs,SBCCH-SL-BCH-Message,SBCCH-SL-BCH-Message-V2X-r14,MasterInformationBlock-SL,MasterInformationBlock-SL-V2X-r14,SL-Preconfiguration-r12,SL-V2X-Preconfiguration-r14,BCCH-BCH-Message-NB,BCCH-DL-SCH-Message-NB,PCCH-Message-NB,DL-CCCH-Message-NB,DL-DCCH-Message-NB,UL-CCCH-Message-NB,UL-DCCH-Message-NB,SC-MCCH-Message-NB EUTRA-RRC-Definitions.asn PC5-RRC-Definitions-LTE.asn EUTRA-Sidelink-Preconf.asn NBIOT-RRC-Definitions.asn
 ```
 
 ```bash

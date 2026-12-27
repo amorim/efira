@@ -109,7 +109,8 @@ internal class MediatekWay(
             return throughRadio()
         }
         var held = modem.cellLock().first
-        if (held == null) {
+        for (read in 1..READS_BACK) {
+            if (held != null) break
             pause(READ_BACK_MS)
             held = modem.cellLock().first
         }
@@ -182,7 +183,9 @@ internal class MediatekWay(
     }
 
     private companion object {
-        const val READ_BACK_MS = 1_000L
+        /** How often, and how far apart, a lock not shown at once is read again. */
+        const val READS_BACK = 5
+        const val READ_BACK_MS = 200L
 
         /** The modem's "no PCI" value. */
         const val NO_PCI = 65535

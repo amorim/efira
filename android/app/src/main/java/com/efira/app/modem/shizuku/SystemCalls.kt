@@ -239,6 +239,14 @@ internal class Ear(kind: Class<*>, private val heard: (call: String, carried: Li
  */
 internal fun <T> IBinder.callByNumber(number: Int, write: Parcel.() -> Unit, read: Parcel.() -> T): T {
     val named = interfaceDescriptor ?: throw IOException("the service does not say what it is")
+    return transactNumbered(named, number, write, read)
+}
+
+/** As [callByNumber], for a caller that already knows the AIDL interface name. */
+internal fun <T> IBinder.callByNumberAs(interfaceName: String, number: Int, write: Parcel.() -> Unit, read: Parcel.() -> T): T =
+    transactNumbered(interfaceName, number, write, read)
+
+private fun <T> IBinder.transactNumbered(named: String, number: Int, write: Parcel.() -> Unit, read: Parcel.() -> T): T {
     val request = Parcel.obtain()
     val answer = Parcel.obtain()
     try {

@@ -1,14 +1,20 @@
 package com.efira.app.modem
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.SystemClock
+import android.telecom.TelecomManager
+import android.telephony.AccessNetworkConstants
+import android.telephony.NetworkRegistrationInfo
+import android.telephony.ServiceState
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import com.efira.app.modem.qc.RootAccess
 import com.efira.app.modem.qc.RootShell
+import com.efira.app.modem.sec.ShannonNv
 import com.efira.app.modem.shizuku.Hidden
 import com.efira.app.modem.shizuku.ShizukuAccess
 import com.efira.app.modem.shizuku.ShizukuShell
@@ -19,8 +25,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import java.io.IOException
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.milliseconds
 
 /**
@@ -50,6 +54,18 @@ class SimControl(private val context: Context) {
         VONR("VoNR", "isVoNrEnabled", "setVoNrEnabled"),
         VOLTE("VoLTE", "isAdvancedCallingSettingEnabled", "setAdvancedCallingSettingEnabled"),
         WIFI("Wi-Fi calling", "isVoWiFiSettingEnabled", "setVoWiFiSettingEnabled"),
+    }
+
+    /** How a SIM's return to the network went ([awaitRegistered]). */
+    sealed interface Registration {
+        /** Registered since [at] (SystemClock.elapsedRealtime). */
+        data class Back(val at: Long) : Registration
+
+        /** Not registered within the wait. */
+        data object Away : Registration
+
+        /** Neither Android nor the shell says. */
+        data object Unknown : Registration
     }
 
     /** How changes are made: as root, as the shell user via Shizuku, or not at all. */
@@ -197,17 +213,19 @@ class SimControl(private val context: Context) {
     }
 
     /**
-     * Takes [sim] off the network briefly (its radio only; the other SIM stays up) so it searches and registers again,
-     * as after airplane mode.
+     * Takes [sim] off the network briefly (its radio only; an X52's other SIM loses service too, for some 6 s) so it
+     * searches and registers again, as after airplane mode. Returns when it was first seen registered again
+     * (SystemClock.elapsedRealtime); null if it wasn't by the time the radio settled ([awaitRegistered] waits on).
      */
-    suspend fun reregister(sim: PhoneSim) {
-        val telephony = context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(sim.subId)
-        // Null if Android doesn't say (no permission): then timing alone decides.
-        fun poweredOff(): Boolean? = runCatching { telephony?.serviceState?.state?.let { it == android.telephony.ServiceState.STATE_POWER_OFF } }.getOrNull()
+    suspend fun reregister(sim: PhoneSim): Long? {
+        if (throughModem(sim)) return null
+        // Null if neither Android nor the shell says: then timing alone decides.
+        suspend fun poweredOff(): Boolean? = service(sim)?.let { it.voice == ServiceState.STATE_POWER_OFF }
         suspend fun on() = call("phone", TELEPHONY, "setRadioForSubscriber", "i32 ${sim.subId} i32 1")
-        call("phone", TELEPHONY, "setRadioForSubscriber", "i32 ${sim.subId} i32 0")
-        // Must finish even if the caller is cancelled: the radio must not be left off.
-        withContext(NonCancellable) {
+        // Must finish even if the caller is cancelled, from the "off" on: the radio must not be left off.
+        return withContext(NonCancellable) {
+            var registeredAt: Long? = null
+            call("phone", TELEPHONY, "setRadioForSubscriber", "i32 ${sim.subId} i32 0")
             // Android powers the radio off only after the SIM's data and IMS are torn down (9 to 31 s); an "on" sent
             // before that counts as already done, so the off lands afterwards and sticks.
             val deadline = SystemClock.elapsedRealtime() + RADIO_WAIT_MS
@@ -236,9 +254,11 @@ class SimControl(private val context: Context) {
                         on()
                         sawOff = true
                         onSince = 0L
+                        registeredAt = null
                     }
                     sawOff && onSince == 0L -> onSince = now
                 }
+                if (onSince != 0L && registeredAt == null && registered(sim) == true) registeredAt = now
                 if (onSince != 0L && now - onSince >= RADIO_SETTLE_MS) break
                 if (now >= deadline) {
                     on()
@@ -246,8 +266,76 @@ class SimControl(private val context: Context) {
                 }
                 delay(1000)
             }
+            registeredAt
         }
     }
+
+    /**
+     * [reregister] on a Pixel with root, by the modem's own command: telephony, with two SIMs, turns one's radio off only
+     * after 10 s of waiting for the other's data to end. False if the modem didn't do it, or not all of it.
+     */
+    private suspend fun throughModem(sim: PhoneSim): Boolean {
+        if (!ShannonNv.pixel || route() != Route.ROOT) return false
+        return withContext(NonCancellable + Dispatchers.IO) {
+            try {
+                ShannonNv.of(context).cycleRadio(sim.slot, SimSlots.home(context, sim.slot))
+                awaitLost(sim, LOST_SOON_MS)
+                true
+            } catch (failure: IOException) {
+                ModemJournal.add("Re-register through telephony: ${failure.message}", sim.slot)
+                false
+            }
+        }
+    }
+
+    /** A SIM's state on the cellular network, for calls and for packet data (ServiceState.STATE_*). */
+    internal data class Service(val voice: Int, val data: Int)
+
+    /** [sim]'s state from Android, or as the shell user where an app gets none (MIUI); null if neither says. */
+    @Suppress("DEPRECATION") // isRegistered: its successor needs Android 14
+    private suspend fun service(sim: PhoneSim): Service? {
+        val own = runCatching { context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(sim.subId)?.serviceState }.getOrNull()
+            ?: return try {
+                serviceOf(shell("dumpsys telephony.registry | grep -E 'Phone Id=|mServiceState='"), sim.slot)
+            } catch (_: IOException) {
+                null
+            }
+        val packet = if (Build.VERSION.SDK_INT < 30) emptyList() else own.networkRegistrationInfoList.filter {
+            it.transportType == AccessNetworkConstants.TRANSPORT_TYPE_WWAN && it.domain and NetworkRegistrationInfo.DOMAIN_PS != 0
+        }
+        // Before Android 11 (and where the list is empty) only the state for calls.
+        return Service(own.state, if (packet.isEmpty()) own.state else if (packet.any { it.isRegistered }) ServiceState.STATE_IN_SERVICE else ServiceState.STATE_OUT_OF_SERVICE)
+    }
+
+    /** Whether [sim] is registered ([data]: for packet data), not for emergency calls only; null if nothing says. */
+    private suspend fun registered(sim: PhoneSim, data: Boolean = false): Boolean? =
+        service(sim)?.let { it.data == ServiceState.STATE_IN_SERVICE || (!data && it.voice == ServiceState.STATE_IN_SERVICE) }
+
+    /** Waits up to [SERVICE_WAIT_MS] until [sim] is registered ([registered]). */
+    suspend fun awaitRegistered(sim: PhoneSim, data: Boolean = false): Registration =
+        awaitRegistration(SERVICE_WAIT_MS, SERVICE_POLL_MS, SystemClock::elapsedRealtime) { registered(sim, data) }
+
+    /** Waits until [sim] is seen off the network; false if it is still on it after [waitMs]. */
+    private suspend fun awaitLost(sim: PhoneSim, waitMs: Long): Boolean {
+        val until = SystemClock.elapsedRealtime() + waitMs
+        while (registered(sim) == true) {
+            if (SystemClock.elapsedRealtime() >= until) return false
+            delay(SERVICE_POLL_MS)
+        }
+        return true
+    }
+
+    /**
+     * Once [sim]'s radio was told to go off and on: waits until it is off the network, which telephony may put off by
+     * 10 s, then until it is back. Unknown if it was never seen off.
+     */
+    suspend fun awaitReturn(sim: PhoneSim): Registration = if (awaitLost(sim, LOST_WAIT_MS)) awaitRegistered(sim) else Registration.Unknown
+
+    /** [inCall] of the companion. */
+    fun inCall(): Boolean = inCall(context)
+
+    /** Waits out the call; whether what it held back is [still] wanted then. */
+    suspend fun afterCall(still: () -> Boolean): Boolean = afterCall(CALL_POLL_MS, ::inCall, still)
 
     /**
      * Moves mobile data to [sim] (and turns it on), then waits until it is up there; false if not within [timeoutMs].
@@ -332,25 +420,9 @@ class SimControl(private val context: Context) {
     private suspend fun helper(args: String, timeoutMs: Long): String {
         val command = "CLASSPATH=${context.applicationInfo.sourceDir.asShellWord()} app_process /system/bin ${SimHelper::class.java.name} $args"
         return when (route()) {
-            Route.ROOT -> runInterruptible(Dispatchers.IO) { asShell(command, timeoutMs) }
+            Route.ROOT -> runInterruptible(Dispatchers.IO) { RootShell.runAsShellUser(command, timeoutMs) }
             Route.SHIZUKU -> ShizukuShell.run(command, timeoutMs.milliseconds)
             Route.NONE -> throw IOException("no root, no Shizuku")
-        }
-    }
-
-    /** Runs [command] as the shell user via root's `su`: shell permissions and package, as with Shizuku. */
-    private fun asShell(command: String, timeoutMs: Long): String {
-        val process = ProcessBuilder("su", "2000", "-c", command).redirectErrorStream(true).start()
-        try {
-            process.outputStream.close()
-            val out = StringBuffer()
-            // Read on another thread so the timeout applies to the wait below, not to a read.
-            val reader = thread(isDaemon = true, name = "efira-sim-helper") { runCatching { process.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } } }
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) throw IOException("no answer within ${timeoutMs / 1000} s")
-            reader.join(500)
-            return out.toString()
-        } finally {
-            process.destroy()
         }
     }
 
@@ -360,17 +432,21 @@ class SimControl(private val context: Context) {
      */
     private suspend fun call(service: String, stub: String, method: String, args: String): List<Int> = withContext(Dispatchers.IO) {
         val code = transaction(stub, method) ?: throw IOException("$method is not in this Android")
-        val command = "service call $service $code $args".trim()
-        val out = when (route()) {
-            // As the shell user, like Shizuku: MIUI's telephony looks up the caller's packages and finds none for root.
-            Route.ROOT -> runInterruptible(Dispatchers.IO) { asShell(command, CALL_MS) }
-            Route.SHIZUKU -> ShizukuShell.run(command)
-            Route.NONE -> throw IOException("no root, no Shizuku")
-        }
+        val out = shell("service call $service $code $args".trim())
         val words = parcelWords(out) ?: throw IOException(out.trim().ifEmpty { "no answer" })
         val exception = words.firstOrNull() ?: 0
         if (exception != 0) throw IOException(exceptionMessage(words) ?: "exception $exception")
         words.drop(1)
+    }
+
+    /**
+     * Runs [command] as the shell user, through root or Shizuku; not as root itself, since MIUI's telephony looks up the
+     * caller's packages and finds none for root.
+     */
+    private suspend fun shell(command: String): String = when (route()) {
+        Route.ROOT -> runInterruptible(Dispatchers.IO) { RootShell.runAsShellUser(command, CALL_MS) }
+        Route.SHIZUKU -> ShizukuShell.run(command)
+        Route.NONE -> throw IOException("no root, no Shizuku")
     }
 
     private fun remember(slot: Int, subId: Int, name: String, embedded: Boolean) {
@@ -412,6 +488,46 @@ class SimControl(private val context: Context) {
 
         /** If radio state can't be read: how long to wait after "off" before "on". */
         private const val RADIO_BLIND_MS = 40_000L
+
+        /** How long a SIM may take to register once its radio is on or it is told to attach. */
+        private const val SERVICE_WAIT_MS = 60_000L
+        private const val SERVICE_POLL_MS = 500L
+
+        /** How long a SIM told to leave the network may still read as registered: by the modem itself, and through telephony. */
+        private const val LOST_SOON_MS = 2_000L
+        private const val LOST_WAIT_MS = 13_000L
+
+        /** Whether the phone is in a call, on either SIM or over the internet; false without the phone permission. */
+        @SuppressLint("MissingPermission")
+        fun inCall(context: Context): Boolean = runCatching { context.getSystemService(TelecomManager::class.java)?.isInCall == true }.getOrDefault(false)
+
+        /** Asks [inCall] every [pollMs] until the call is over, then [still], once. */
+        internal suspend fun afterCall(pollMs: Long, inCall: () -> Boolean, still: () -> Boolean): Boolean {
+            while (inCall()) delay(pollMs)
+            return still()
+        }
+
+        private const val CALL_POLL_MS = 1_000L
+
+        /** The state of the SIM in [slot] from telephony.registry's dump (lines «Phone Id=» and «mServiceState=»). */
+        internal fun serviceOf(dump: String, slot: Int): Service? {
+            val line = dump.lineSequence().dropWhile { it.trim() != "Phone Id=$slot" }.drop(1).takeWhile { "Phone Id=" !in it }.firstOrNull { "mServiceState=" in it } ?: return null
+            fun state(of: String) = Regex("$of=(\\d+)").find(line)?.groupValues?.get(1)?.toInt()
+            return Service(state("mVoiceRegState") ?: return null, state("mDataRegState") ?: return null)
+        }
+
+        /** Asks [registered] every [pollMs] until it says yes, for up to [waitMs] of [now]'s clock. */
+        internal suspend fun awaitRegistration(waitMs: Long, pollMs: Long, now: () -> Long, registered: suspend () -> Boolean?): Registration {
+            val until = now() + waitMs
+            while (true) {
+                when (registered()) {
+                    true -> return Registration.Back(now())
+                    null -> return Registration.Unknown
+                    false -> if (now() >= until) return Registration.Away
+                }
+                delay(pollMs)
+            }
+        }
 
         /** How long Android takes to settle the call and SMS SIM after a SIM appears. */
         private const val DEFAULTS_SETTLE_MS = 3_000L

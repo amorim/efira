@@ -204,14 +204,22 @@ class MtkWcdmaTest {
         val dc = MediatekSource.withWcdma(sim(android), mapOf(1 to mapOf(pilots.first.name to pilots, hspaStats.first.name to hspaStats))).snapshot.sims.single().diag!!.wcdma!!
         assertEquals(listOf("10712/123 0", "10737/315 1"), dc.cells.map { "${it.uarfcn}/${it.psc} ${it.set}" })
         // Connected mode: cell_type 1 (intra-monitored) is NOT active set (only 0 is active set).
-        val dch = fallbackAgent(500, 4 + 2 * 84) { b ->
-            b.put(60 + 2, 2)
+        fun cells(b: ByteBuffer) {
             // Stronger cell is monitored (type 1); weaker cell is active (type 0).
             b.putShort(60 + 4, 10712); b.putShort(60 + 6, 400); b.putInt(60 + 8, -70); b.putInt(60 + 12, -4); b.put(60 + 16, 1)
             b.putShort(60 + 4 + 84, 10712); b.putShort(60 + 6 + 84, 123); b.putInt(60 + 8 + 84, -82); b.putInt(60 + 12 + 84, -6); b.put(60 + 16 + 84, 0)
         }
-        val dchOut = MediatekSource.withWcdma(sim(android, listed), mapOf(1 to mapOf(dch.first.name to dch))).snapshot.sims.single()
-        assertEquals(123, dchOut.primary!!.pci)
-        assertEquals(listOf(400), dchOut.neighbours.map { it.pci })
+        val whole = 4 + 32 * 84
+        val forms = listOf(
+            fallbackAgent(500, 4 + 2 * 84) { b -> b.put(60 + 2, 2); cells(b) },
+            fallbackAgent(500, whole) { b -> b.put(60 + 1, 1); b.put(60 + 2, 2); cells(b) },
+            // MOLY.NR15: the count a byte earlier, the flag after the 32 cells.
+            fallbackAgent(500, whole + 4) { b -> b.put(60 + 1, 2); b.put(60 + whole, 1); cells(b) },
+        )
+        for (dch in forms) {
+            val out = MediatekSource.withWcdma(sim(android, listed), mapOf(1 to mapOf(dch.first.name to dch))).snapshot.sims.single()
+            assertEquals(123, out.primary!!.pci)
+            assertEquals(listOf(400), out.neighbours.map { it.pci })
+        }
     }
 }

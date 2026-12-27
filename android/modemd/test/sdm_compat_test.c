@@ -5,6 +5,7 @@
  * - NR PHY SSB SINR (0xF1 8) in packed 7-bit (7.02/7.03) and 8-bit (9.00) layouts -> 0x83:14; 0xF1 9 (PDSCH SINR) not summed
  * - NR PHY CSI Report (0xF1 29) fallback rank/CQI -> 0x83:6
  * - ICD 7.03 LTE L2 PDCP (0x02:0x4C) [upMs, 0, downMs] header in voice_record()
+ * - NB-IoT RRC (0x02:0x81, v64): kept as a message, its fragments joined
  *
  * Build & run on host:
  *   cc -Wall -Wextra -Wno-unused-function -Werror -fsanitize=address,undefined -I android/modemd/test/host \
@@ -216,12 +217,43 @@ static void test_dm_port(void) {
     CHECK(DM_PORTS_N == 2 && !strcmp(DM_PORTS[0], "/dev/umts_dm0") && !strcmp(DM_PORTS[1], "/dev/nr_dm0"), "dm port order");
 }
 
+/* NB-IoT RRC (LTE 0x81): each message kept in the ring, fragments joined like LTE 0x54's; SIM 2, as an Exynos 5400 sends it. */
+static void feed_nb(const char *hex) {
+    uint8_t p[1024] = {0x7f};
+    int n = unhex(hex, p + 15);
+    p[8] = 0xa1;
+    p[9] = (2 << 5) | 0x02;
+    p[10] = 0x81;
+    p[15 + n] = 0x7e;
+    packet(p, 16 + n);
+}
+
+static int last_msg_is(const char *hex) {
+    uint8_t want[1024];
+    int n = unhex(hex, want);
+    const Msg *m = &ring[(next_number - 1) % RING];
+    return m->key == ((2 << 16) | (0x02 << 8) | 0x81) && m->len == n && !memcmp(m->data, want, n);
+}
+
+static void test_nbiot_rrc(void) {
+    reset_state();
+    int64_t before = (int64_t)next_number;
+    feed_nb("01010102000500e000c0001a");                       /* MIB-NB, whole */
+    CHECK((int64_t)next_number == before + 1 && last_msg_is("01010102000500e000c0001a"), "NB-IoT MIB kept as a message");
+    CHECK(kept(2, 0x02, 0x81) == NULL, "NB-IoT RRC is no periodic item");
+    feed_nb("02010503000300405550");                           /* two fragments: joined into one */
+    CHECK((int64_t)next_number == before + 1, "NB-IoT first fragment waits for the second");
+    feed_nb("02020503000200c80a");
+    CHECK((int64_t)next_number == before + 2 && last_msg_is("01010503000500405550c80a"), "NB-IoT fragments joined");
+}
+
 int main(void) {
     test_dm_port();
     test_lte_dl_older_icds();
     test_lte_ul_older_icds();
     test_nr_phy_sinr_and_csi();
     test_voice_pdcp_703();
+    test_nbiot_rrc();
     printf(failures ? "%d failed\n" : "sdm_compat_test: all passed\n", failures);
     return failures != 0;
 }

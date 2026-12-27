@@ -91,6 +91,10 @@ class CellTable internal constructor(
     fun cellName(row: Int): String = cells.names?.get(row).orEmpty()
     fun gnbBits(row: Int): Int = cells.gnbBits.int(row)
 
+    /** The downlink width, kHz, and the antenna ports; −1 for none. */
+    fun widthKhz(row: Int): Int = cells.width.int(row).let { if (it < 0) it else it * 100 }
+    fun ports(row: Int): Int = cells.ports.int(row)
+
     /** The full cell identity as a modem reports it: CI, RNC × 65536 + C-Id, ECI, NCI; −1 if unknown. */
     fun id(row: Int): Long {
         val cell = cell(row)
@@ -238,6 +242,9 @@ internal class CellColumns(
     val band: Numbers,
     val azimuth: Numbers,
     val gnbBits: Numbers,
+    /** Hundreds of kHz, so that it takes two bytes. */
+    val width: Numbers,
+    val ports: Numbers,
     val bands: Array<String?>,
     val names: Array<String?>?,
 )
@@ -266,6 +273,8 @@ internal class CellTableBuilder(private val rows: Int) {
     private val bands = Numbers(rows)
     private val azimuths = Numbers(rows)
     private val gnbBits = Numbers(rows)
+    private val widths = Numbers(rows)
+    private val ports = Numbers(rows)
     private val accuracies = Numbers(rows)
     private var lats = DoubleArray(rows)
     private var lons = DoubleArray(rows)
@@ -330,11 +339,13 @@ internal class CellTableBuilder(private val rows: Int) {
     /**
      * [site] is an id of [siteNames], [address] of [addresses] and [description] of [descriptions], −1 if the row has
      * none; [network] and [band] as the functions of those names give them. A site takes the first [address] and
-     * [description] its rows have. [accuracy]: how far off the place may be, metres; 0 if it is the place.
+     * [description] its rows have. [accuracy]: how far off the place may be, metres; 0 if it is the place. [widthKhz] and
+     * [ports] are −1 if the row has none.
      */
     fun add(
         site: Int, network: Int, lat: Double, lon: Double, tech: CellTech, area: Int, node: Long, cell: Long, code: Int, channel: Int,
         band: Int, azimuth: Int, gnbBits: Int, name: String?, address: Int = -1, description: Int = -1, accuracy: Int = 0,
+        widthKhz: Int = -1, ports: Int = -1,
     ) {
         val row = size
         lats[row] = lat
@@ -353,6 +364,8 @@ internal class CellTableBuilder(private val rows: Int) {
         azimuths.add(azimuth.toLong())
         this.gnbBits.add(gnbBits.toLong())
         accuracies.add(accuracy.toLong())
+        widths.add(if (widthKhz < 0) -1 else widthKhz / 100L)
+        this.ports.add(ports.toLong())
         if (!name.isNullOrEmpty()) (cellNames ?: arrayOfNulls<String>(rows).also { cellNames = it })[row] = name
     }
 
@@ -455,7 +468,7 @@ internal class CellTableBuilder(private val rows: Int) {
         val columns = CellColumns(
             tech = techs.take(order), area = areas.take(order), node = nodes.take(order), cell = cells.take(order),
             code = codes.take(order), channel = channels.take(order), band = bands.take(order),
-            azimuth = azimuths.take(order), gnbBits = gnbBits.take(order),
+            azimuth = azimuths.take(order), gnbBits = gnbBits.take(order), width = widths.take(order), ports = ports.take(order),
             bands = arrayOfNulls<String>(1) + bandNames.all(), names = names?.let { all -> Array(count) { all[order[it]] } },
         )
         val siteNames = Array(sites) { site ->
@@ -545,7 +558,7 @@ internal class CellTableBuilder(private val rows: Int) {
 
     companion object {
         /** Heap taken per row while a file is read, with its share of the sites' tables. */
-        const val ROW_BYTES = 64L
+        const val ROW_BYTES = 68L
 
         private const val SITE_SPREAD_M = 1_500.0
 
@@ -724,18 +737,29 @@ internal class TextTable {
             slot = (slot + 1) and (slots.size - 1)
         }
         if (size == texts.size) {
-            texts = texts.copyOf(size * 2)
-            slots = IntArray(slots.size * 2)
-            for (id in 0 until size) {
-                var free = slotOf(texts[id].hashCode())
-                while (slots[free] != 0) free = (free + 1) and (slots.size - 1)
-                slots[free] = id + 1
-            }
+            grow()
             slot = slotOf(hash)
             while (slots[slot] != 0) slot = (slot + 1) and (slots.size - 1)
         }
         texts[size] = String(chars, from, to - from)
         slots[slot] = size + 1
+        return size++
+    }
+
+    private fun grow() {
+        texts = texts.copyOf(size * 2)
+        slots = IntArray(slots.size * 2)
+        for (id in 0 until size) {
+            var free = slotOf(texts[id].hashCode())
+            while (slots[free] != 0) free = (free + 1) and (slots.size - 1)
+            slots[free] = id + 1
+        }
+    }
+
+    /** An id of its own for a [text] that may be there already and stands for something else here. */
+    fun again(text: String): Int {
+        if (size == texts.size) grow()
+        texts[size] = text
         return size++
     }
 

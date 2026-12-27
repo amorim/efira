@@ -37,7 +37,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.efira.app.BuildConfig
 import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.modem.SimControl
@@ -67,12 +66,6 @@ internal fun SettingsFooter(services: EfiraApp.Services, below: Dp) {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://efira.app/")).addCategory(Intent.CATEGORY_BROWSABLE))
             }
         }
-        Text(
-            stringResource(R.string.set_app_version, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE),
-            style = AppType.xs,
-            color = colors.mutedForeground,
-            modifier = Modifier.padding(top = 2.dp, bottom = 4.dp),
-        )
         Column(
             Modifier.widthIn(max = 320.dp).fillMaxWidth().padding(top = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,

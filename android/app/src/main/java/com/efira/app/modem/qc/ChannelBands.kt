@@ -38,13 +38,24 @@ private val LTE_CHANNELS = listOf(
     LteChannels(103, 70646, 70655, 757.0), LteChannels(106, 70656, 70705, 935.0),
 )
 
-private fun lteChannels(earfcn: Int): LteChannels? = LTE_CHANNELS.firstOrNull { earfcn >= it.first && earfcn <= it.last }
+/**
+ * Bands for satellites (TS 36.102, table 5.4A.2-1). Apart from the others: a phone uses them only in its satellite mode,
+ * and no lock may take their channels ([lteBandForEarfcn]).
+ */
+private val SATELLITE_CHANNELS = listOf(LteChannels(255, 228736, 229075, 1525.0), LteChannels(256, 229076, 229375, 2170.0))
+
+private fun List<LteChannels>.of(earfcn: Int): LteChannels? = firstOrNull { earfcn >= it.first && earfcn <= it.last }
+
+private fun lteChannels(earfcn: Int): LteChannels? = LTE_CHANNELS.of(earfcn)
 
 /** The band of a downlink EARFCN; LTE channel numbers never overlap, so a channel identifies its band. */
 fun lteBandForEarfcn(earfcn: Int): Int? = lteChannels(earfcn)?.band
 
+/** The satellite band (255, 256) of a downlink EARFCN; null for every other channel. */
+fun satelliteBandForEarfcn(earfcn: Int): Int? = SATELLITE_CHANNELS.of(earfcn)?.band
+
 /** The centre frequency of a downlink EARFCN, in MHz. */
-fun lteDownlinkMhz(earfcn: Int): Double? = lteChannels(earfcn)?.let { it.firstMhz + (earfcn - it.first) / 10.0 }
+fun lteDownlinkMhz(earfcn: Int): Double? = (lteChannels(earfcn) ?: SATELLITE_CHANNELS.of(earfcn))?.let { it.firstMhz + (earfcn - it.first) / 10.0 }
 
 /** Every LTE band in the table, in numeric order. */
 val LTE_BANDS: List<Int> = LTE_CHANNELS.map { it.band }

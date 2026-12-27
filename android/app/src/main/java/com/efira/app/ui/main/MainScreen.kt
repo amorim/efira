@@ -3,6 +3,7 @@ package com.efira.app.ui.main
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -67,6 +68,7 @@ import com.efira.app.ui.settings.coversShade
 import com.efira.app.ui.settings.coversWhole
 import com.efira.app.ui.theme.appColors
 import com.efira.app.ui.modem.barAway
+import kotlinx.coroutines.flow.collectLatest
 
 /**
  * The app's main screen. `onMapDarkness` reports whether the content under the status bar is dark: the map's darkness
@@ -101,7 +103,11 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
     val navBottom = maxOf(12.dp, bottomInset + 4.dp)
     // The pages' blur as last drawn (px), for the bars over identities in screenshots
     val pageBlur = remember { floatArrayOf(0f) }
-    val modalBlur by animateFloatAsState(if (modalHost.anyVisible) 1f else 0f, tween(if (modalHost.anyVisible) 200 else 160), label = "modal-blur")
+    // Read only at draw: a sheet stepping aside for the screen under it ([ModalHost.covering]) recomposes nothing here.
+    val modalBlur = remember { Animatable(0f) }
+    LaunchedEffect(modalHost) {
+        snapshotFlow { modalHost.covering }.collectLatest { covering -> modalBlur.animateTo(if (covering) 1f else 0f, tween(if (covering) 200 else 160)) }
+    }
 
     // The map engine is created when its section first opens (or the map first stands beside the modem pages), then kept.
     val modemMap = modemNav.section == ModemSection.MAP
@@ -161,10 +167,10 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
           Box(
             Modifier.fillMaxSize().graphicsLayer {
                 // Blur under a screenshot (ui/shot)
-                val radius = maxOf(4.dp.toPx() * modalBlur, com.efira.app.ui.shot.underShot(this, shutter))
+                val radius = maxOf(4.dp.toPx() * modalBlur.value, com.efira.app.ui.shot.underShot(this, shutter))
                 renderEffect = if (radius > 0.5f) BlurEffect(radius, radius, TileMode.Clamp) else null
                 pageBlur[0] = radius
-            }.coversBlur { pageBlur[0] }.coversShade { MODAL_SHADE * modalBlur },
+            }.coversBlur { pageBlur[0] }.coversShade { MODAL_SHADE * modalBlur.value },
           ) {
           // What the shutter captures; not the bar or sheets
           com.efira.app.ui.shot.ShotSource(shutter) {

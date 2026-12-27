@@ -1,7 +1,9 @@
 package com.efira.app.modem.mtk
 
 import com.efira.app.modem.BandFamily
+import com.efira.app.modem.NrMode
 import com.efira.app.modem.Rat
+import java.io.IOException
 
 /**
  * MediaTek forcing commands (NOT TESTED on a phone): what the modem may use is set by MediaTek's own AT commands.
@@ -57,6 +59,36 @@ object MediatekAt {
     }
 
     private const val PREFER_NR = 128
+
+    // ── Packet network ──
+
+    /**
+     * Detaches from the packet network and attaches again; [ask] sends a command and throws on an error or without an
+     * answer. Each answer comes once the network has done its part, which may outlast the wait for it, so the state
+     * itself (`+CGATT?`) decides. Null when attached again, else what the modem said.
+     */
+    fun reattach(ask: (String) -> String): String? {
+        fun attached(): Boolean? = runCatching { ATTACHED.find(ask("AT+CGATT?"))?.groupValues?.get(1)?.let { it == "1" } }.getOrNull()
+        try {
+            ask("AT+CGATT=0")
+        } catch (failure: IOException) {
+            if (attached() == true) return "the detach: ${failure.message}"
+        }
+        var said: String? = null
+        repeat(ATTACH_TRIES) {
+            try {
+                ask("AT+CGATT=1")
+                return null
+            } catch (failure: IOException) {
+                said = failure.message
+            }
+            if (attached() == true) return null
+        }
+        return "detached, but the attach after it: $said"
+    }
+
+    private const val ATTACH_TRIES = 3
+    private val ATTACHED = Regex("\\+CGATT: ?(\\d)")
 
     /** The preferred technology of an `+ERAT?` answer (its fourth number); null if absent. */
     fun preferred(reply: String): Int? = numbersAfter(reply, "+ERAT:")?.getOrNull(3)?.toInt()?.takeIf { it >= 0 }
@@ -199,6 +231,33 @@ object MediatekAt {
     fun lockModeOf(reply: String): Int? {
         val numbers = numbersAfter(reply, "+EMMCHLCK:") ?: return null
         return if (numbers.firstOrNull() == 1L) numbers.getOrNull(5)?.toInt() else null
+    }
+
+    // ── NR mode ──
+
+    /**
+     * `+E5GOPT: <options>`: the 5G deployments the modem may use, as bits: 1 always set, 2 option 2 (SA), 4 option 3 (NSA).
+     * The modem keeps it across restarts, a setting per SIM, and may take it only at the SIM's next registration.
+     */
+    const val NR_OPTIONS = "AT+E5GOPT?"
+
+    fun nrOptions(mode: NrMode): Int = when (mode) {
+        NrMode.SA -> 3
+        NrMode.NSA -> 5
+        NrMode.BOTH -> 7
+    }
+
+    fun nrOptionsCommand(options: Int): String = "AT+E5GOPT=$options"
+
+    /** The options of an `+E5GOPT?` answer; null if unreadable. */
+    fun nrOptionsOf(reply: String): Int? = numbersAfter(reply, "+E5GOPT:")?.firstOrNull()?.takeIf { it in 0..7 }?.toInt()
+
+    /** The mode [options] stand for; null with neither SA nor NSA (NR off). */
+    fun nrMode(options: Int): NrMode? = when (options and 6) {
+        6 -> NrMode.BOTH
+        4 -> NrMode.NSA
+        2 -> NrMode.SA
+        else -> null
     }
 
     // ── Carrier aggregation ──

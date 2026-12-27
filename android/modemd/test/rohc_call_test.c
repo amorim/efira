@@ -40,6 +40,9 @@ static void feed(int sub, uint16_t code, uint64_t us, const uint8_t *body, int n
     decode_locked(sub, 1, log, LOG_HEADER + n);
 }
 
+/* The SIM of the call. The vocoder's logs come under SIM 1 for either, with the SIM's own session. */
+static int calling = 1;
+
 /* A packet through RoHC: [profile] 1 RTP, 2 UDP; [error] of the decompressor. */
 static void rohc(int sent, uint64_t us, uint32_t instance, uint32_t profile, uint32_t error, uint32_t small, uint32_t sn, uint32_t ts) {
     uint8_t p[76] = { 0 };
@@ -51,7 +54,7 @@ static void rohc(int sent, uint64_t us, uint32_t instance, uint32_t profile, uin
     put32(p, 36, 40);
     put32(p, 40, sn);
     put32(p, 56, ts);
-    feed(1, sent ? 0x1361 : 0x1362, us, p, sizeof p);
+    feed(calling, sent ? 0x1361 : 0x1362, us, p, sizeof p);
 }
 
 /* A vocoder frame: [head] the frame header, [speech] bytes after it. */
@@ -62,7 +65,7 @@ static void vocoder(int sent, uint64_t us, uint32_t media, int head, int speech)
     p[6] = 1; p[8] = 38;
     put32(p, 10, 0x131E1);
     p[14] = 1;
-    put32(p, 16, 0x11C05000);
+    put32(p, 16, calling == 2 ? 0x11DC5000 : 0x11C05000);
     p[22] = 7;
     put32(p, 28, 0x131E4);
     p[32] = 4; p[33] = 0x14;
@@ -86,7 +89,7 @@ static void rtp(uint64_t us, uint16_t seq) {
 }
 
 static char line[65536];
-static void stats(void) { memset(line, 0, sizeof line); write_stats(line, sizeof line, 1); test_ms += 1000; }
+static void stats(void) { memset(line, 0, sizeof line); write_stats(line, sizeof line, calling); test_ms += 1000; }
 
 static void check(const char *what, const char *key, const char *want) {
     char mark[40], got[400];
@@ -109,7 +112,7 @@ int main(void) {
     uint32_t sn = 1, ts = 5000;
 
     /* EVS 24.4 both ways, a second each. The first is not reported yet. */
-    static const uint8_t swb[11] = { 0, 0x50, 0xC0, 0x11, 2, 2, 2, 0x0F, 0xFF, 0xFF, 0xFF };
+    uint8_t swb[11] = { 0, 0x50, 0xC0, 0x11, 2, 2, 2, 0x0F, 0xFF, 0xFF, 0xFF };
     event_ring_locked(1, 2883, swb, sizeof swb);
     for (int second = 0; second < 2; second++) {
         for (int i = 0; i < 50; i++, t += 20000, sn++, ts += 320) {
@@ -183,6 +186,28 @@ int main(void) {
         stats();
     }
     check("no packets", "speech", "[\"AMR 12.20\",null]");
+    vocoder(0, t, 0x10FC6, 0x00, 0);
+    stats();
+    check("an empty record at the end", "speech", "[\"AMR 12.20\",null]");
     check("no packets", "rtp_down", "none");
+
+    /* The other SIM's call, EVS then AMR. */
+    for (int i = 0; i < 6; i++) stats();
+    calling = 2;
+    swb[1] = 0x50; swb[2] = 0xDC;
+    event_ring_locked(1, 2883, swb, sizeof swb);
+    for (int second = 0; second < 2; second++) {
+        for (int i = 0; i < 50; i++, t += 20000, sn++, ts += 320) {
+            vocoder(1, t, 0x10FD8, 0x16, 61); vocoder(0, t, 0x10FD8, 0x16, 61);
+            rohc(1, t, 1, 1, 0, 3, sn, ts); rohc(0, t, 2, 1, 0, 1, sn + 7, ts + 9);
+        }
+        stats();
+    }
+    check("SIM 2", "speech", "[\"EVS-SWB 24.4\",\"EVS-SWB 24.4\"]");
+    check("SIM 2", "rtp_down", "[1000,50,3050,0,61,-1,0.00,16000,100,0,null,null,0]");
+    memset(line, 0, sizeof line);
+    write_stats(line, sizeof line, 1);
+    check("SIM 1 beside it", "speech", "none");
+    check("SIM 1 beside it", "rtp_down", "none");
     return failed;
 }

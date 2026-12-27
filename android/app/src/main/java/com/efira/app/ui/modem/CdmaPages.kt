@@ -20,6 +20,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.modem.RadioCell
+import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.qc.CdmaPilot
 import com.efira.app.modem.qc.cdmaBandFrequency
@@ -49,18 +50,25 @@ internal fun CdmaDataPage(sim: ResolvedSim, problem: String?) {
     val freq = if (band != null && ch != null) cdmaDownlinkMhz(band, ch) else null
     val rssi = cdma?.rssi ?: cell?.rssi
     val ecio = cdma?.ecio ?: cell?.rsrq
-    val rxDiv = cdma?.rssiRx?.takeIf { it.size >= 2 && (it[0] != null || it[1] != null) }
-        ?.let { "${it[0]?.let(::legacyDbm) ?: "–"} / ${it[1]?.let(::legacyDbm) ?: "–"}" }
 
     Card {
         Column(Modifier.animateContentSize(tween(200))) {
             TitleChip("CDMA Radio Link", ModemInk.lte)
             Facts("Band Class", band?.let { b -> listOfNotNull("BC$b", cdmaBandFrequency(b)).joinToString(" · ") }, "Channel / Freq", ch?.let { c -> freq?.let { "$c / ${legacyMhz(it)}" } ?: c.toString() })
-            Facts("Serving PN", (cdma?.pn ?: cell?.pci)?.let { hideId(it) }, "Searcher State", cdma?.state)
-            Facts("RSSI", rssi?.let(::legacyDbm), "Ec/Io", ecio?.let(::legacyDb))
-            Facts("UE TxPower", cdma?.txPower?.let(::legacyDbm), "Forward FER", cdma?.fer?.let(::legacyPct))
-            Facts("Rx Diversity", rxDiv, "Radio Config", cdma?.radioConfig?.let { "RC$it" })
-            Facts("SID / NID", listOfNotNull(cell?.let(::sidOf), cell?.tac?.toString()).takeIf { it.isNotEmpty() }?.joinToString(" / "), "Base ID", cell?.cellId?.let { hideId(it) })
+            Facts("Serving PN", (cdma?.pn ?: cell?.pci)?.let { hideId(it) }, "Searcher State", cdma?.state, copies = CopyFirst)
+            FactCells {
+                Cell("RSSI", null, 1f) { RssiLevel(rssi) }
+                Cell("Ec/Io", null, 1f) { EcioLevel(ecio) }
+            }
+            FactCells {
+                Cell("UE TxPower", null, 1f) { TxLevel(cdma?.txPower) }
+                Cell("Forward FER", null, 1f) { ErrorLevel(cdma?.fer) }
+            }
+            FactCells {
+                Cell("Rx Diversity", null, 1f) { RssiPair(cdma?.rssiRx, Rat.CDMA) }
+                Cell("Radio Config", cdma?.radioConfig?.let { "RC$it" }, 1f)
+            }
+            Facts("SID / NID", listOfNotNull(cell?.let(::sidOf), cell?.tac?.toString()).takeIf { it.isNotEmpty() }?.joinToString(" / "), "Base ID", cell?.cellId?.let { hideId(it) }, copies = CopySecond)
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -77,8 +85,14 @@ internal fun CdmaDedicatedPage(sim: ResolvedSim) {
         Column(Modifier.animateContentSize(tween(200))) {
             Spacer(Modifier.height(4.dp))
             Facts("State", cdma?.state, "Radio Config", cdma?.radioConfig?.let { "RC$it" })
-            Facts("UE TxPower", cdma?.txPower?.let(::legacyDbm), "Forward FER", cdma?.fer?.let(::legacyPct))
-            Facts("RSSI", (cdma?.rssi ?: cell?.rssi)?.let(::legacyDbm), "Ec/Io", (cdma?.ecio ?: cell?.rsrq)?.let(::legacyDb))
+            FactCells {
+                Cell("UE TxPower", null, 1f) { TxLevel(cdma?.txPower) }
+                Cell("Forward FER", null, 1f) { ErrorLevel(cdma?.fer) }
+            }
+            FactCells {
+                Cell("RSSI", null, 1f) { RssiLevel(cdma?.rssi ?: cell?.rssi) }
+                Cell("Ec/Io", null, 1f) { EcioLevel(cdma?.ecio ?: cell?.rsrq) }
+            }
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -100,8 +114,6 @@ internal fun EvdoDataPage(sim: ResolvedSim, problem: String?) {
     val rssi = evdo?.rssi ?: cell?.rssi
     val ecio = evdo?.ecio ?: cell?.rsrq
     val sinr = evdo?.sinr ?: cell?.sinr
-    val rxDiv = evdo?.rssiRx?.takeIf { it.size >= 2 && (it[0] != null || it[1] != null) }
-        ?.let { "${it[0]?.let(::legacyDbm) ?: "–"} / ${it[1]?.let(::legacyDbm) ?: "–"}" }
 
     AnimatedVisibility(visible = evdo?.dlKbps != null, enter = legacyEnter, exit = legacyExit) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -115,10 +127,19 @@ internal fun EvdoDataPage(sim: ResolvedSim, problem: String?) {
             TitleChip("1xEV Air Link", ModemInk.nr)
             Facts("AT State", evdo?.state, "Session State", evdo?.sessionState)
             Facts("Band Class", band?.let { b -> listOfNotNull("BC$b", cdmaBandFrequency(b)).joinToString(" · ") }, "Channel / Freq", ch?.let { c -> freq?.let { "$c / ${legacyMhz(it)}" } ?: c.toString() })
-            Facts("Serving PN", (evdo?.pn ?: cell?.pci)?.let { hideId(it) }, "Color Code", evdo?.colorCode?.toString())
-            Facts("DRC Index", evdo?.drc?.let { d -> evdo.dlKbps?.let { "DRC $d (${legacyKbps(it)})" } ?: "DRC $d" }, "PER", evdo?.per?.let(::legacyPct))
-            Facts("RSSI / Io", rssi?.let(::legacyDbm), "Ec/Io", ecio?.let(::legacyDb))
-            Facts("SINR", sinr?.let(::legacyDb), "Rx Diversity", rxDiv)
+            Facts("Serving PN", (evdo?.pn ?: cell?.pci)?.let { hideId(it) }, "Color Code", evdo?.colorCode?.toString(), copies = CopyFirst)
+            FactCells {
+                Cell("DRC Index", evdo?.drc?.let { d -> evdo.dlKbps?.let { "DRC $d (${legacyKbps(it)})" } ?: "DRC $d" }, 1f)
+                Cell("PER", null, 1f) { ErrorLevel(evdo?.per) }
+            }
+            FactCells {
+                Cell("RSSI / Io", null, 1f) { RssiLevel(rssi) }
+                Cell("Ec/Io", null, 1f) { EcioLevel(ecio) }
+            }
+            FactCells {
+                Cell("SINR", null, 1f) { SinrLevel(sinr) }
+                Cell("Rx Diversity", null, 1f) { RssiPair(evdo?.rssiRx, Rat.EVDO) }
+            }
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -132,8 +153,14 @@ internal fun EvdoDataPage(sim: ResolvedSim, problem: String?) {
             Card {
                 Column(Modifier.animateContentSize(tween(200))) {
                     TitleChip("1xEV Power Control", ModemInk.up)
-                    Facts("TX Total", evdo?.txPower?.let(::legacyDbm), "TX Pilot", evdo?.txPilotPower?.let(::legacyDbm))
-                    Facts("TX Open Loop", evdo?.txOpenLoop?.let(::legacyDbm), "TX Closed Adj", evdo?.txClosedLoop?.let(::legacyDb))
+                    FactCells {
+                        Cell("TX Total", null, 1f) { TxLevel(evdo?.txPower) }
+                        Cell("TX Pilot", null, 1f) { TxLevel(evdo?.txPilotPower) }
+                    }
+                    FactCells {
+                        Cell("TX Open Loop", null, 1f) { TxLevel(evdo?.txOpenLoop) }
+                        Cell("TX Closed Adj", evdo?.txClosedLoop?.let(::legacyDb), 1f)
+                    }
                     Spacer(Modifier.height(4.dp))
                 }
             }
@@ -152,8 +179,14 @@ internal fun EvdoDedicatedPage(sim: ResolvedSim) {
             Spacer(Modifier.height(4.dp))
             Facts("AT State", evdo?.state, "Session State", evdo?.sessionState)
             Facts("Hybrid Mode", evdo?.hybrid?.let { if (it) "On" else "Off" }, "DRC", evdo?.drc?.toString())
-            Facts("TX Total", evdo?.txPower?.let(::legacyDbm), "TX Pilot", evdo?.txPilotPower?.let(::legacyDbm))
-            Facts("PER", evdo?.per?.let(::legacyPct), "SINR", evdo?.sinr?.let(::legacyDb))
+            FactCells {
+                Cell("TX Total", null, 1f) { TxLevel(evdo?.txPower) }
+                Cell("TX Pilot", null, 1f) { TxLevel(evdo?.txPilotPower) }
+            }
+            FactCells {
+                Cell("PER", null, 1f) { ErrorLevel(evdo?.per) }
+                Cell("SINR", null, 1f) { SinrLevel(evdo?.sinr) }
+            }
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -175,7 +208,10 @@ private fun PilotSetsCard(title: String, pilots: List<CdmaPilot>) {
                             else -> "Nbr"
                         }
                         val chan = listOfNotNull(p.band?.let { "BC$it" }, p.channel?.toString()).joinToString(" / ").ifEmpty { null }
-                        Facts("$tag · PN ${hideId(p.pn)}", p.ecio?.let(::legacyDb), "Ch", chan)
+                        FactCells {
+                            Cell("$tag · PN ${hideId(p.pn)}", null, 1f) { EcioLevel(p.ecio) }
+                            Cell("Ch", chan, 1f)
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                 }
@@ -189,6 +225,23 @@ private fun PilotSetsCard(title: String, pilots: List<CdmaPilot>) {
  * the MNC is the network's and the SID is not known.
  */
 internal fun sidOf(cell: RadioCell): String? = cell.mnc.takeIf { cell.mcc == null }
+
+/* 1x and EV-DO share their legends, so one [Rat] serves both. */
+
+@Composable
+private fun RssiLevel(dbm: Double?) = LevelBar(Level.RSSI, dbm, dbm?.let(::legacyDbm), rat = Rat.CDMA)
+
+@Composable
+private fun EcioLevel(db: Double?) = LevelBar(Level.ECN0, db, db?.let(::legacyDb), rat = Rat.CDMA)
+
+@Composable
+private fun SinrLevel(db: Double?) = LevelBar(Level.SINR, db, db?.let(::legacyDb), rat = Rat.CDMA)
+
+@Composable
+private fun TxLevel(dbm: Double?) = LevelBar(Level.TX_POWER, dbm, dbm?.let(::legacyDbm), rat = Rat.CDMA)
+
+@Composable
+private fun ErrorLevel(percent: Double?) = LevelBar(Level.BLER, percent, percent?.let(::legacyPct), rat = Rat.CDMA)
 
 private fun legacyDbm(v: Double): String = String.format(Locale.US, "%.1f dBm", v).replace('-', '−')
 private fun legacyDb(v: Double): String = String.format(Locale.US, "%.1f dB", v).replace('-', '−')

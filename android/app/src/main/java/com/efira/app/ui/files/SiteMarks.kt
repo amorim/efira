@@ -188,13 +188,12 @@ internal fun LooksButton(choosing: Boolean, onClick: () -> Unit, modifier: Modif
 
 /**
  * What the marks' colours and shapes mean: the networks of the files that are on, the largest first. A tap on one takes
- * it off the map and back, a long press leaves it alone there; the looks button opens the choice of their looks, and
- * while it is open a tap on one chooses whose. The button is the last chip, or with [choosing] the caller's
- * ([LooksButton]). [below] as in [LookPicker].
+ * it off the map and back, a long press leaves it alone there; while the choice of their looks is open ([choosing], the
+ * caller's [LooksButton]) a tap on one chooses whose.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun NetworkLegend(files: CellFiles, kept: List<CellFiles.Entry>, modifier: Modifier = Modifier, below: Dp = 0.dp, choosing: Boolean? = null) {
+internal fun NetworkLegend(files: CellFiles, kept: List<CellFiles.Entry>, choosing: Boolean, modifier: Modifier = Modifier) {
     val chosen by NetworkLooks.chosen.collectAsStateWithLifecycle()
     val hidden by files.hidden.collectAsStateWithLifecycle()
     val networks = remember(kept, chosen) { NetworkShare.merge(kept.filter { it.enabled }.flatMap { it.data?.networks.orEmpty() }).map { it.network } }
@@ -203,8 +202,6 @@ internal fun NetworkLegend(files: CellFiles, kept: List<CellFiles.Entry>, modifi
     val last = remember { arrayOf(networks) }
     if (named) last[0] = networks
     var all by remember { mutableStateOf(false) }
-    var ownChoosing by remember { mutableStateOf(false) }
-    val picking = choosing ?: ownChoosing
     // The network whose look is being chosen, by its key, the first until one is tapped; kept for the next time.
     var tapped by remember { mutableStateOf<String?>(null) }
     val whose = tapped?.takeIf { key -> networks.any { it.key == key } } ?: networks.firstOrNull()?.key
@@ -218,8 +215,8 @@ internal fun NetworkLegend(files: CellFiles, kept: List<CellFiles.Entry>, modifi
                 for (network in last[0].take(most)) {
                     val key = network.key
                     LegendChip(
-                        network, shown = key !in hidden, chosen = picking && whose == key,
-                        onClick = { if (picking) tapped = key else files.setHidden(if (key in hidden) hidden - key else hidden + key) },
+                        network, shown = key !in hidden, chosen = choosing && whose == key,
+                        onClick = { if (choosing) tapped = key else files.setHidden(if (key in hidden) hidden - key else hidden + key) },
                         onLongClick = {
                             val others = networks.map { it.key }.toSet() - key
                             files.setHidden(if (key !in hidden && hidden.containsAll(others)) hidden - others else hidden - key + others)
@@ -227,12 +224,9 @@ internal fun NetworkLegend(files: CellFiles, kept: List<CellFiles.Entry>, modifi
                     )
                 }
                 val more = last[0].size - most
-                if (more > 0) LegendButton(false, { all = true }) { Text("+$more", style = AppType.xs, color = appColors.mutedForeground, modifier = Modifier.padding(horizontal = 8.dp)) }
-                if (choosing == null) LegendButton(ownChoosing, { ownChoosing = !ownChoosing }) {
-                    AppIcon(R.drawable.ic_palette, Modifier.padding(horizontal = 7.dp), tint = if (ownChoosing) appColors.primary else appColors.mutedForeground, size = 15.dp, description = stringResource(R.string.files_looks))
-                }
+                if (more > 0) LegendMore(more) { all = true }
             }
-            LookPicker(last[0].firstOrNull { picking && it.key == whose }, files::setLook, Modifier.padding(top = 8.dp), below)
+            LookPicker(last[0].firstOrNull { choosing && it.key == whose }, files::setLook, Modifier.padding(top = 8.dp))
         }
     }
 }
@@ -256,12 +250,15 @@ private fun LegendChip(network: SiteNetwork, shown: Boolean, chosen: Boolean, on
     }
 }
 
+/** The networks beyond the first ones, unfolded by a tap. */
 @Composable
-private fun LegendButton(on: Boolean, onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun LegendMore(count: Int, onClick: () -> Unit) {
     val colors = appColors
     val shape = RoundedCornerShape(8.dp)
-    val fill by animateColorAsState(if (on) colors.primary.copy(alpha = 0.16f) else colors.muted.copy(alpha = if (colors.isDark) 0.6f else 0.8f), tween(TURN_MS), label = "legend button")
-    Box(Modifier.pressable(onClick, shape = shape, pressedScale = 0.94f).height(28.dp).background(fill, shape), contentAlignment = Alignment.Center) { content() }
+    Box(
+        Modifier.pressable(onClick, shape = shape, pressedScale = 0.94f).height(28.dp).background(colors.muted.copy(alpha = if (colors.isDark) 0.6f else 0.8f), shape),
+        contentAlignment = Alignment.Center,
+    ) { Text("+$count", style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 8.dp)) }
 }
 
 /** A mark turning into another, ms. */

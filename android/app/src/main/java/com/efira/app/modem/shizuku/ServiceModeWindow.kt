@@ -636,6 +636,8 @@ class ServiceModeWindow internal constructor(
         val before = _state.value
         _state.value = next
         if (before.phase == next.phase && before.reason == next.reason && before.sim == next.sim) return
+        // Back to reading after an unlock or on the other SIM is no news.
+        if (next.phase == Phase.READING && said == Phase.READING) return
         val line = when (next.phase) {
             Phase.OFF -> if (before.phase != Phase.OFF) "Samsung ServiceMode window stopped" else null
             Phase.STARTING -> null
@@ -646,8 +648,13 @@ class ServiceModeWindow internal constructor(
             Phase.SETUP_REQUIRED -> "Samsung ServiceMode window needs setup: ${next.reason?.name?.lowercase()}${next.detail?.let { " ($it)" }.orEmpty()}"
             Phase.ERROR -> "Samsung ServiceMode window failed: ${next.detail ?: next.reason?.name?.lowercase()}"
         }
-        line?.let(ModemJournal::add)
+        if (line == null) return
+        said = next.phase
+        ModemJournal.add(line)
     }
+
+    /** The phase last journaled. */
+    private var said = Phase.OFF
 
     /** Real backend talking to [ServiceModeHelper] over a Shizuku `app_process` stdin/stdout session. */
     private class AppProcessBackend(private val context: Context) : Backend {

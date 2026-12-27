@@ -4,7 +4,8 @@ import java.io.File
 
 /**
  * A MediaTek modem's own description of its classic trace: md1_mdmlayout, an image from the modem's partition (the
- * helper restores it next to itself, readable by the app). Text, "###### VER 2.0 ######", in sections:
+ * helper restores it next to itself, readable by the app; without root it writes the same out of the modem's database
+ * beside the logger's files). Text, "###### VER 2.0 ######", in sections:
  * - `#OTA_INFO`: `NAME(id), OTA_MSG_OFFSET, n`: a trace record carrying an over-the-air message and the byte its
  *   message header starts at; `NAME(id), PARAM_k, offset, size`: its other fields;
  * - `#MSG_INFO`: `MSG_ID_NAME(id), field, offset, size`: an engineering (EM) message's fields, arrays per element

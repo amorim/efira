@@ -112,5 +112,16 @@ class GnbLengthsTest {
         assertEquals(26, identity.gnbLength)
     }
 
+    @Test
+    fun aNetworkWithoutACountryHasThatOfTheOneBefore() {
+        fun digits(name: String, value: String) = AsnNode(name, null, value.mapIndexed { index, digit -> AsnNode("[$index]", digit.toString(), emptyList()) })
+        fun network(mcc: String?, mnc: String) = AsnNode("[]", null, listOfNotNull(mcc?.let { digits("mcc", it) }, digits("mnc", mnc)))
+        fun entry(nci: String, vararg networks: AsnNode) = AsnNode("[]", null, listOf(AsnNode("plmn-IdentityList", null, networks.toList()), AsnNode("cellIdentity", "$nci (36 bits)", emptyList())))
+        val list = AsnNode("plmn-IdentityInfoList", null, listOf(entry("0068140d30", network("262", "01"), network(null, "02")), entry("0068140d40", network(null, "03"), network("232", "01"))))
+        val told = NciSplit.ofSib1(AsnNode("sib1", null, listOf(list)))
+        assertEquals(listOf("262-01", "262-02", "262-03", "232-01"), told.map { "${it.mcc}-${it.mnc}" })
+        assertEquals(listOf(0x68140d3L, 0x68140d3L, 0x68140d4L, 0x68140d4L), told.map { it.nci })
+    }
+
     private fun bytes(hex: String) = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
 }

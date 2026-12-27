@@ -110,6 +110,19 @@ class MtkAccessTest {
         assertEquals("15 2 127", kept.last!!.let { "${it.actualTxPower} ${it.ssb} ${it.pci}" })
     }
 
+    /** A Dimensity 9400's preambles: one with its power and path loss, one with neither filled in, whose power is unknown. */
+    @Test
+    fun aPreambleWithoutItsPower() {
+        fun power(hex: String): Double? {
+            val access = MtkAccess()
+            logs(access, 0x9006, hexToBytes(hex))
+            return (logs(access, MtkIcdLayouts.NR_RACH_TRY, body(MtkIcdLayouts.NR_RACH_TRY, 4, "Rach Attempt Counter" to 1, "Rach Result" to 0)).single() as NrRachTry).txPower?.toDouble()
+        }
+        val rest = "00".repeat(40)
+        assertEquals(23.0, power("0c00000c04000100573b0000004c00001700177e00000000591bac86600d01008d019c00$rest"))
+        assertNull(power("0c00000c03000100a938000004b800000000000000000000ab185401b00200008d015400$rest"))
+    }
+
     /**
      * How long the access took, as the modem measured it, on Dimensity 8400 records: LTE's comes in a second's record
      * after the access (0 in the others), NR's right after its attempt.

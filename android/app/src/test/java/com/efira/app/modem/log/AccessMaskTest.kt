@@ -37,10 +37,12 @@ class AccessMaskTest {
         val config = RachConfig(-104, 2, 28, 52, 10, 64, 18, 23, 6, 3, 12, 620, 5, false, 5, 10)
         val tick = RadioTick(892, 1)
         val logs = listOf(
-            RachTrigger(5, 1_000, 1, 2, true, 111, config), RachTrigger(5, 1_000, 1, null, null, null, null),
+            RachTrigger(5, 1_000, 1, 2, true, 111, config), RachTrigger(5, 1_000, 1, null, null, null, null), RachTrigger(5, 1_000, 1, 0, null, null, config, before = true),
             RachMsg1(5, 1_000, 1, 10, 507, 357, 7, 8, tick, RadioTick(892, 4), RadioTick(893, 4), 2), RachMsg2(5, 1_000, 1, tick, 3, 37_624),
             RachMsg3(5, 1_000, 1, tick, 4, 2, 5, 1), RachMsg4(5, 1_000, 1, tick, true),
             RachAttemptEnd(5, 1_000, 1, 1, 0, true, 9, -104, 20, 37_624, 3, RachGrant(true, 5, 2, false, true), 12, 19_300, 14, 9, 2, config, 111, 1_300, null),
+            // Preamble 0 is one on any modem that tells its preambles.
+            RachAttemptEnd(5, 1_000, 1, 1, 0, true, 0, -104, 20, 37_624, 3, RachGrant(true, 5, 2, false, true), 12, 19_300, 14, 9, 2, config, 111, 1_300, null),
             NrRachTrigger(5, 1_000, 1, 4, true, 4_660), NrRachTry(5, 1_000, 1, 1, 3, 0, false, true, true, 17, 33, 100, 7, tick, RadioTick(893, 2), 17_000, 4),
             RachDelay(5, 1_000, 1, false, 30), RachDelay(5, 1_000, 1, true, 20),
         )

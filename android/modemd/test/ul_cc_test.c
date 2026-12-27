@@ -29,7 +29,7 @@ static int unhex(const char *s, uint8_t *out) {
     return n;
 }
 
-static void feed(const char *hex, int cc, void (*change)(uint8_t *)) {
+static void feed_hex(const char *hex, int cc, void (*change)(uint8_t *)) {
     uint8_t b[64];
     int n = unhex(hex, b);
     b[4] = (uint8_t)((b[4] & 0xf0) | cc);
@@ -76,15 +76,15 @@ int main(void) {
     const char *grant = "0300000000000000000000004941f537a0ae00002f00010002000004";                     /* MCS 15, process 0 */
     const char *sent = "0b000000b0fa0100c2880402e002080200000000000000000000000488050000df000000";    /* 4 RB, 16QAM, new, 1416 bits, 22.3 dBm */
     const char *debug = "01000000d0390200000000000907e2e2000000000c0000000000000016000000140000001800000017000000000000000000000001000000";
-    feed(grant, 0, NULL);
-    feed(grant, 0, NULL);
-    feed(sent, 0, NULL);
-    feed(sent, 0, NULL);
-    feed(debug, 0, NULL);
-    feed(grant, 2, scell_grant);
-    feed(sent, 2, scell_sent);
-    feed(debug, 2, scell_power);
-    feed(sent, 3, NULL);
+    feed_hex(grant, 0, NULL);
+    feed_hex(grant, 0, NULL);
+    feed_hex(sent, 0, NULL);
+    feed_hex(sent, 0, NULL);
+    feed_hex(debug, 0, NULL);
+    feed_hex(grant, 2, scell_grant);
+    feed_hex(sent, 2, scell_sent);
+    feed_hex(debug, 2, scell_power);
+    feed_hex(sent, 3, NULL);
     second += 1000;
     sched_turn(second);
 

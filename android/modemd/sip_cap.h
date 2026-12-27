@@ -4,10 +4,11 @@
  * stream carries no SIP logs. Shared by efira-diagd.c and efira-sdmd.c.
  *
  * Captures IPv4 and IPv6 traffic through an AF_PACKET SOCK_DGRAM socket with a kernel BPF filter (ESP, IPv6
- * fragments, SIP/NAT-T UDP, and TCP on SIP ports), tracks active kernel IPsec security associations via NETLINK_XFRM
+ * fragments, SIP/NAT-T UDP, and TCP on SIP ports) and a ring the kernel copies packets into (sip_ring_open), tracks active kernel IPsec security associations via NETLINK_XFRM
  * (both an initial XFRM_MSG_GETSA dump and live XFRMGRP_SA updates), decrypts ESP (NULL, AES-128/192/256-CBC,
  * RFC 3686 AES-CTR, RFC 4106 AES-GCM, 3DES-CBC, DES-CBC), reassembles fragmented IPv4/IPv6 packets and TCP streams,
- * and hands each complete SIP request or response to a callback.
+ * and hands each complete SIP request or response to a callback, with the SIM it belongs to: the one whose data
+ * connection has the phone's address of that message (`dumpsys telephony.registry`).
  */
 #ifndef SIP_CAP_H
 #define SIP_CAP_H
@@ -32,6 +33,8 @@
 #include <linux/xfrm.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/system_properties.h>
 #include <sys/wait.h>
@@ -41,6 +44,8 @@
 /* ── Portable XFRM wire definitions (for host unit tests outside Linux) ───────────────────────────────────── */
 
 #ifndef __linux__
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #ifndef AF_INET
 #define AF_INET 2
 #endif
@@ -476,13 +481,41 @@ struct sip_seen {
     int64_t at_ms;
 };
 
+/* ── The SIM of a message ─────────────────────────────────────────────────────────────────────────────────── */
+
+#define SIP_LINKS 32
+#define SIP_LINKS_TEXT (256 * 1024)
+#define SIP_LINKS_WAIT_MS 2000   /* the registry's dump takes 0.1-0.3 s */
+#define SIP_LINKS_AGAIN_MS 3000  /* an address the registry does not name is not asked about more often */
+#define SIP_HELD 16
+
+/* An address of one SIM's data connection. */
+struct sip_link {
+    uint16_t family;
+    uint8_t addr[16];
+    int sim;                   /* 1 or 2 */
+};
+
+/* A message waiting for the registry's dump. */
+struct sip_held {
+    int uplink;
+    int len;
+    uint16_t family;
+    uint8_t ue[16];
+    int64_t at_ms;
+    uint8_t *data;
+};
+
 /* ── Capture context ──────────────────────────────────────────────────────────────────────────────────────── */
 
-typedef void (*sip_cap_cb)(int uplink, const uint8_t *msg, int len);
+/* [ago_ms]: how long before this call the message was on the wire. */
+typedef void (*sip_cap_cb)(int sim, int uplink, const uint8_t *msg, int len, int ago_ms);
 
 struct sip_cap {
     int active;
     int pkt_fd;
+    uint8_t *ring;             /* pkt_fd's frames, NULL without a ring */
+    int ring_at;               /* the next frame to read */
     int xfrm_fd;
     uint32_t xfrm_seq;
     int64_t last_xfrm_dump_ms;
@@ -496,13 +529,27 @@ struct sip_cap {
     struct sip_seen seen[SIP_DEDUP_SLOTS];
     int seen_next;
 
+    struct sip_link links[SIP_LINKS];
+    int links_n;
+    int links_fd;              /* the running dump's output, -1 when none runs */
+    int links_pid;
+    int64_t links_at_ms;       /* when the last dump was started */
+    char *links_text;
+    size_t links_len;
+    struct sip_held held[SIP_HELD];
+    int held_n;
+
     /* Diagnostic counters for debug archives. */
     long pkts;
     long esp_pkts;
     long esp_dec;
     long esp_null;
     long esp_miss;
+    long esp_bad;              /* an SA is known, yet the packet makes no sense decrypted */
+    int bad[5];                /* the last of those: cipher, ICV length, ESP length, pad length, next header */
     long sip_out;
+    long sip_down;
+    long sip_guess;            /* the registry did not name the address: the SIM is a guess */
 };
 
 #ifdef __linux__
@@ -521,6 +568,7 @@ static void sip_cap_init(struct sip_cap *c, sip_cap_cb cb) {
     memset(c, 0, sizeof *c);
     c->pkt_fd = -1;
     c->xfrm_fd = -1;
+    c->links_fd = -1;
     c->on_sip = cb;
 }
 
@@ -783,6 +831,191 @@ static void sip_xfrm_drain(struct sip_cap *c, int wait_done_ms) {
 }
 #endif
 
+/* ── Which SIM an address is of ───────────────────────────────────────────────────────────────────────────── */
+
+/*
+ * Reads the addresses out of `dumpsys telephony.registry`: under each "Phone Id=<slot>" the line with that phone's
+ * data connections, "… link properties: {InterfaceName: … LinkAddresses: [ <address>/<prefix>,… ] …". The history below
+ * them names no phone in this form and is not read.
+ */
+static int sip_links_parse(struct sip_link *out, int cap, const char *text) {
+    static const char PHONE[] = "Phone Id=", CONNECTIONS[] = "mPreciseDataConnectionState", LINK[] = "LinkAddresses: [";
+    int n = 0, sim = 0;
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) end = line + strlen(line);
+        const char *p = line;
+        while (p < end && (*p == ' ' || *p == '\t')) p++;
+        if (!strncmp(p, PHONE, sizeof PHONE - 1)) {
+            sim = atoi(p + sizeof PHONE - 1) + 1;
+        } else if (sim > 0 && !strncmp(p, CONNECTIONS, sizeof CONNECTIONS - 1)) {
+            while ((p = strstr(p, LINK)) != NULL && p < end) {
+                p += sizeof LINK - 1;
+                while (p < end && *p != ']') {
+                    size_t len = strcspn(p, " ,/]\n");
+                    char one[64];
+                    struct sip_link link;
+                    memset(&link, 0, sizeof link);
+                    link.sim = sim;
+                    if (len > 0 && len < sizeof one && n < cap) {
+                        memcpy(one, p, len);
+                        one[len] = 0;
+                        link.family = strchr(one, ':') ? AF_INET6 : AF_INET;
+                        if (inet_pton(link.family, one, link.addr) == 1) out[n++] = link;
+                    }
+                    p += len;
+                    if (p < end && *p == '/') p += strcspn(p, " ,]\n");
+                    while (p < end && (*p == ' ' || *p == ',')) p++;
+                }
+            }
+        }
+        line = *end ? end + 1 : end;
+    }
+    return n;
+}
+
+/* The SIM whose connection has [ue]; an IPv6 connection owns its whole /64. 0 when none is known to. */
+static int sip_link_sim(const struct sip_cap *c, uint16_t family, const uint8_t *ue) {
+    for (int i = 0; i < c->links_n; i++)
+        if (c->links[i].family == family && memcmp(c->links[i].addr, ue, family == AF_INET6 ? 8 : 4) == 0) return c->links[i].sim;
+    return 0;
+}
+
+/* Without the address in the registry: the only SIM with a data connection, else the first. */
+static int sip_likely_sim(const struct sip_cap *c) {
+    for (int i = 1; i < c->links_n; i++) if (c->links[i].sim != c->links[0].sim) return 1;
+    return c->links_n > 0 ? c->links[0].sim : 1;
+}
+
+static void sip_give(struct sip_cap *c, uint16_t family, const uint8_t *ue, int uplink, const uint8_t *p, int n, int ago_ms) {
+    int sim = sip_link_sim(c, family, ue);
+    if (!sim) {
+        sim = sip_likely_sim(c);
+        c->sip_guess++;
+    }
+    if (c->on_sip) c->on_sip(sim, uplink, p, n, ago_ms);
+}
+
+/* Hands over what waited, in its order. */
+static void sip_give_held(struct sip_cap *c, int64_t now) {
+    for (int i = 0; i < c->held_n; i++) {
+        struct sip_held *h = &c->held[i];
+        sip_give(c, h->family, h->ue, h->uplink, h->data, h->len, (int)(now - h->at_ms));
+        free(h->data);
+        h->data = NULL;
+    }
+    c->held_n = 0;
+}
+
+static int sip_hold(struct sip_cap *c, uint16_t family, const uint8_t *ue, int uplink, const uint8_t *p, int n, int64_t now) {
+    if (c->held_n >= SIP_HELD) return 0;
+    struct sip_held *h = &c->held[c->held_n];
+    h->data = malloc((size_t)n);
+    if (!h->data) return 0;
+    memcpy(h->data, p, (size_t)n);
+    h->len = n;
+    h->uplink = uplink;
+    h->family = family;
+    memcpy(h->ue, ue, (size_t)sip_addr_len(family));
+    h->at_ms = now;
+    c->held_n++;
+    return 1;
+}
+
+/* The dump is over (or given up): its addresses replace the old ones, unless it named none. */
+static void sip_links_done(struct sip_cap *c, int64_t now) {
+    if (c->links_text) {
+        struct sip_link fresh[SIP_LINKS];
+        c->links_text[c->links_len] = 0;
+        int n = sip_links_parse(fresh, SIP_LINKS, c->links_text);
+        if (n > 0) {
+            memcpy(c->links, fresh, sizeof fresh[0] * (size_t)n);
+            c->links_n = n;
+        }
+        free(c->links_text);
+        c->links_text = NULL;
+    }
+    c->links_len = 0;
+    sip_give_held(c, now);
+}
+
+#ifdef __linux__
+static void sip_links_end(struct sip_cap *c) {
+    close(c->links_fd);
+    c->links_fd = -1;
+    if (c->links_pid > 0) {
+        kill(-c->links_pid, SIGKILL);
+        kill(c->links_pid, SIGKILL);
+        while (waitpid(c->links_pid, NULL, 0) < 0 && errno == EINTR) { }
+    }
+    c->links_pid = 0;
+}
+
+/* Starts a dump, unless one was started a moment ago. Its output is read as it comes (sip_links_read). */
+static int sip_links_ask(struct sip_cap *c, int64_t now) {
+    if (c->links_fd >= 0) return 1;
+    if (c->links_at_ms && now - c->links_at_ms < SIP_LINKS_AGAIN_MS) return 0;
+    c->links_at_ms = now;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) < 0) return 0;
+    c->links_text = malloc(SIP_LINKS_TEXT + 1);
+    c->links_len = 0;
+    const pid_t pid = c->links_text ? fork() : -1;
+    if (pid == 0) {
+        /* Only async-signal-safe calls here: the helper has other threads. */
+        static char *const env[] = { "PATH=/system/bin", "ANDROID_ROOT=/system", "ANDROID_DATA=/data", NULL };
+        static char *const args[] = { "sh", "-c",
+            "dumpsys telephony.registry | grep -E '^ *(Phone Id=|mPreciseDataConnectionState)'", NULL };
+        setpgid(0, 0);
+        const int null = open("/dev/null", O_RDWR);
+        dup2(null, STDIN_FILENO);
+        dup2(p[1], STDOUT_FILENO);
+        dup2(null, STDERR_FILENO);
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        execve("/system/bin/sh", args, env);
+        _exit(127);
+    }
+    close(p[1]);
+    if (pid < 0) {
+        close(p[0]);
+        free(c->links_text);
+        c->links_text = NULL;
+        return 0;
+    }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    c->links_fd = p[0];
+    c->links_pid = pid;
+    return 1;
+}
+
+/* Reads what the dump has written; at its end, or when it takes too long, hands over the messages that waited. */
+static void sip_links_read(struct sip_cap *c, int64_t now) {
+    if (c->links_fd < 0) return;
+    int over = now - c->links_at_ms >= SIP_LINKS_WAIT_MS;
+    char rest[4096];
+    for (;;) {
+        const size_t room = SIP_LINKS_TEXT - c->links_len;
+        const ssize_t n = read(c->links_fd, room ? c->links_text + c->links_len : rest, room ? room : sizeof rest);
+        if (n > 0) { if (room) c->links_len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n == 0 || errno != EAGAIN) over = 1;
+        break;
+    }
+    if (!over) return;
+    sip_links_end(c);
+    sip_links_done(c, now);
+}
+
+/* How long poll() may sleep: forever (-1), or until a running dump is given up. */
+static inline int sip_cap_poll_ms(const struct sip_cap *c) {
+    if (c->links_fd < 0) return -1;
+    const int64_t left = c->links_at_ms + SIP_LINKS_WAIT_MS - sip_mono_ms();
+    return left > 0 ? (int)left : 0;
+}
+#else
+static inline int sip_links_ask(struct sip_cap *c, int64_t now) { (void)c; (void)now; return 0; }
+#endif
+
 /* ── SIP message recognition & framing ────────────────────────────────────────────────────────────────────── */
 
 static int sip_has_prefix(const uint8_t *p, int n, const char *prefix) {
@@ -830,7 +1063,7 @@ static uint64_t sip_fnv1a(int uplink, const uint8_t *p, int n) {
 }
 
 /* Delivers a validated SIP message while suppressing identical stacked-interface duplicates (< SIP_DEDUP_MS). */
-static void sip_emit(struct sip_cap *c, int uplink, const uint8_t *p, int n, int64_t now) {
+static void sip_emit(struct sip_cap *c, uint16_t family, const uint8_t *ue, int uplink, const uint8_t *p, int n, int64_t now) {
     while (n > 0 && (p[n - 1] == '\0')) n--;
     if (!sip_valid_message(p, n)) return;
     uint64_t h = sip_fnv1a(uplink, p, n);
@@ -845,7 +1078,12 @@ static void sip_emit(struct sip_cap *c, int uplink, const uint8_t *p, int n, int
     slot->uplink = uplink;
     slot->at_ms = now;
     c->sip_out++;
-    if (c->on_sip) c->on_sip(uplink, p, n);
+    if (!uplink) c->sip_down++;
+    /* A connection made since the last dump: its messages wait for a new one, and those after them keep their order. */
+    if ((c->held_n > 0 || !sip_link_sim(c, family, ue)) && sip_links_ask(c, now) &&
+        sip_hold(c, family, ue, uplink, p, n, now)) return;
+    sip_give_held(c, now);
+    sip_give(c, family, ue, uplink, p, n, 0);
 }
 
 /* Finds the end of SIP headers (index right after \r\n\r\n or \n\n), or -1 if incomplete. */
@@ -930,12 +1168,12 @@ static void sip_tcp_drain(struct sip_cap *c, struct sip_tcp_flow *f, int64_t now
         if (total > SIP_TCP_BUF) {
             /* Larger than buffer: emit what we have once full, else wait. */
             if (f->len < SIP_TCP_BUF) return;
-            sip_emit(c, f->uplink, f->buf, f->len, now);
+            sip_emit(c, f->family, f->uplink ? f->saddr : f->daddr, f->uplink, f->buf, f->len, now);
             f->len = 0;
             return;
         }
         if (f->len < total) return;
-        sip_emit(c, f->uplink, f->buf, total, now);
+        sip_emit(c, f->family, f->uplink ? f->saddr : f->daddr, f->uplink, f->buf, total, now);
         if (f->len > total) memmove(f->buf, f->buf + total, (size_t)(f->len - total));
         f->len -= total;
     }
@@ -1091,7 +1329,7 @@ static void sip_handle_udp(struct sip_cap *c, uint16_t family, const uint8_t *sa
         sip_handle_esp(c, family, saddr, daddr, pl, plen, uplink, now, depth);
         return;
     }
-    sip_emit(c, uplink, pl, plen, now);
+    sip_emit(c, family, uplink ? saddr : daddr, uplink, pl, plen, now);
 }
 
 static int sip_esp_padding_ok(const uint8_t *plain, int plain_len, int *inner_len, uint8_t *next_hdr) {
@@ -1150,6 +1388,7 @@ static void sip_handle_esp(struct sip_cap *c, uint16_t family, const uint8_t *sa
     const uint8_t *plain = NULL;
     int plain_len = 0;
     int inner_len = 0;
+    int tried = 0;             /* bytes of plain_buf a cipher has filled */
     uint8_t nh = 0;
 
     if (sa) {
@@ -1165,7 +1404,7 @@ static void sip_handle_esp(struct sip_cap *c, uint16_t family, const uint8_t *sa
             int clen = len - 24 - icv;
             if (clen >= 16 && clen <= (int)sizeof plain_buf && !(clen & 15) &&
                 sip_aes_cbc_decrypt(sa->key, sa->key_len, esp + 8, esp + 24, plain_buf, clen) &&
-                sip_esp_padding_ok(plain_buf, clen, &inner_len, &nh)) {
+                sip_esp_padding_ok(plain_buf, tried = clen, &inner_len, &nh)) {
                 plain = plain_buf;
                 c->esp_dec++;
             }
@@ -1174,7 +1413,7 @@ static void sip_handle_esp(struct sip_cap *c, uint16_t family, const uint8_t *sa
             uint32_t start = sa->alg == SIP_ALG_AES_GCM ? 2U : 1U;
             if (clen >= 2 && clen <= (int)sizeof plain_buf &&
                 sip_aes_ctr_decrypt(sa->key, sa->key_len, esp + 8, start, esp + 16, plain_buf, clen) &&
-                sip_esp_padding_ok(plain_buf, clen, &inner_len, &nh)) {
+                sip_esp_padding_ok(plain_buf, tried = clen, &inner_len, &nh)) {
                 plain = plain_buf;
                 c->esp_dec++;
             }
@@ -1182,10 +1421,18 @@ static void sip_handle_esp(struct sip_cap *c, uint16_t family, const uint8_t *sa
             int clen = len - 16 - icv;
             if (clen >= 8 && clen <= (int)sizeof plain_buf && !(clen & 7) &&
                 sip_des_cbc_decrypt(sa->key, sa->key_len, esp + 8, esp + 16, plain_buf, clen) &&
-                sip_esp_padding_ok(plain_buf, clen, &inner_len, &nh)) {
+                sip_esp_padding_ok(plain_buf, tried = clen, &inner_len, &nh)) {
                 plain = plain_buf;
                 c->esp_dec++;
             }
+        }
+        if (!plain) {
+            c->esp_bad++;
+            c->bad[0] = (int)sa->alg;
+            c->bad[1] = icv;
+            c->bad[2] = len;
+            c->bad[3] = tried >= 2 ? plain_buf[tried - 2] : -1;
+            c->bad[4] = tried >= 2 ? plain_buf[tried - 1] : -1;
         }
     } else {
         c->esp_miss++;
@@ -1581,6 +1828,42 @@ static int sip_attach_bpf(int fd) {
     return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof prog) == 0;
 }
 
+/*
+ * The kernel copies a packet into the ring while it is being received. What recvfrom() gives instead shares its pages
+ * with the packet that goes on into the stack, and esp6_input() may decrypt in place there: pskb_may_pull() gives the
+ * packet a head of its own, after which it no longer counts as cloned, and copy-on-write is skipped (net/ipv6/esp6.c,
+ * net/ipv4/esp4.c, drivers that receive into pages). A reader that wakes up later then finds the ESP header as it was
+ * and the payload already plain. Without a ring (no memory for one) recvfrom() is all there is.
+ */
+#define SIP_RING_FRAME 16384
+#define SIP_RING_FRAMES 64
+#define SIP_RING_BYTES ((size_t)SIP_RING_FRAME * SIP_RING_FRAMES)
+
+static void sip_ring_open(struct sip_cap *c) {
+    const int version = TPACKET_V2;
+    struct tpacket_req req = {
+        .tp_block_size = SIP_RING_FRAME * 4, .tp_block_nr = SIP_RING_FRAMES / 4,
+        .tp_frame_size = SIP_RING_FRAME, .tp_frame_nr = SIP_RING_FRAMES,
+    };
+    if (setsockopt(c->pkt_fd, SOL_PACKET, PACKET_VERSION, &version, sizeof version) < 0 ||
+        setsockopt(c->pkt_fd, SOL_PACKET, PACKET_RX_RING, &req, sizeof req) < 0) return;
+    void *at = mmap(NULL, SIP_RING_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, c->pkt_fd, 0);
+    if (at == MAP_FAILED) {
+        memset(&req, 0, sizeof req);
+        setsockopt(c->pkt_fd, SOL_PACKET, PACKET_RX_RING, &req, sizeof req);
+        return;
+    }
+    c->ring = at;
+    c->ring_at = 0;
+}
+
+static void sip_pkt_close(struct sip_cap *c) {
+    if (c->ring) munmap(c->ring, SIP_RING_BYTES);
+    c->ring = NULL;
+    if (c->pkt_fd >= 0) close(c->pkt_fd);
+    c->pkt_fd = -1;
+}
+
 static int sip_cap_open(struct sip_cap *c, sip_cap_cb cb) {
     sip_cap_init(c, cb);
     int pfd = socket(AF_PACKET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, htons(ETH_P_ALL));
@@ -1592,6 +1875,7 @@ static int sip_cap_open(struct sip_cap *c, sip_cap_cb cb) {
     setsockopt(pfd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
     sip_attach_bpf(pfd);
     c->pkt_fd = pfd;
+    sip_ring_open(c);
 
     int xfd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_XFRM);
     if (xfd >= 0) {
@@ -1608,30 +1892,56 @@ static int sip_cap_open(struct sip_cap *c, sip_cap_cb cb) {
     }
     c->xfrm_fd = xfd;
     if (xfd >= 0 && sip_xfrm_dump_send(c)) sip_xfrm_drain(c, 50);
+    sip_links_ask(c, sip_mono_ms());
     c->active = 1;
     return 1;
 }
 
 static void sip_cap_close(struct sip_cap *c) {
-    if (c->pkt_fd >= 0) { close(c->pkt_fd); c->pkt_fd = -1; }
+    sip_pkt_close(c);
     if (c->xfrm_fd >= 0) { close(c->xfrm_fd); c->xfrm_fd = -1; }
+    if (c->links_fd >= 0) {
+        sip_links_end(c);
+        sip_links_done(c, sip_mono_ms());
+    }
     c->active = 0;
+}
+
+/* A packet of pkt_fd as [sll] describes it. */
+static void sip_pkt(struct sip_cap *c, const struct sockaddr_ll *sll, const uint8_t *data, int n) {
+    if (sll->sll_hatype == ARPHRD_LOOPBACK) return;
+    const uint16_t proto = ntohs(sll->sll_protocol);
+    if (proto != ETH_P_IP && proto != ETH_P_IPV6) return;
+    sip_cap_feed(c, data, n, sll->sll_pkttype == PACKET_OUTGOING, sip_mono_ms());
+}
+
+/* Reads the ring's filled frames and gives each back to the kernel. */
+static void sip_ring_read(struct sip_cap *c) {
+    for (int limit = 0; limit < 2 * SIP_RING_FRAMES; limit++) {
+        uint8_t *frame = c->ring + (size_t)c->ring_at * SIP_RING_FRAME;
+        struct tpacket2_hdr *h = (struct tpacket2_hdr *)frame;
+        if (!(__atomic_load_n(&h->tp_status, __ATOMIC_ACQUIRE) & TP_STATUS_USER)) break;
+        if (h->tp_net < SIP_RING_FRAME && h->tp_snaplen <= SIP_RING_FRAME - h->tp_net)
+            sip_pkt(c, (const struct sockaddr_ll *)(frame + TPACKET_ALIGN(sizeof *h)), frame + h->tp_net, (int)h->tp_snaplen);
+        __atomic_store_n(&h->tp_status, TP_STATUS_KERNEL, __ATOMIC_RELEASE);
+        c->ring_at = (c->ring_at + 1) % SIP_RING_FRAMES;
+    }
 }
 
 /* Drains all pending packets from pkt_fd (call when POLLIN fires). */
 static void sip_cap_on_pkt(struct sip_cap *c) {
     if (c->pkt_fd < 0) return;
+    if (c->ring) {
+        sip_ring_read(c);
+        return;
+    }
     uint8_t buf[16384];
     for (int limit = 0; limit < 128; limit++) {
         struct sockaddr_ll sll;
         socklen_t sl = sizeof sll;
         ssize_t n = recvfrom(c->pkt_fd, buf, sizeof buf, MSG_DONTWAIT, (struct sockaddr *)&sll, &sl);
         if (n <= 0) break;
-        if (sll.sll_hatype == ARPHRD_LOOPBACK) continue;
-        uint16_t proto = ntohs(sll.sll_protocol);
-        if (proto != ETH_P_IP && proto != ETH_P_IPV6) continue;
-        int uplink = sll.sll_pkttype == PACKET_OUTGOING;
-        sip_cap_feed(c, buf, (int)n, uplink, sip_mono_ms());
+        sip_pkt(c, &sll, buf, (int)n);
     }
 }
 
@@ -1640,14 +1950,21 @@ static void sip_cap_on_xfrm(struct sip_cap *c) {
 }
 
 /*
- * What poll() said of the two sockets (0 for one it was not asked about). An error alone (an interface went down) is
- * cleared by reading; a socket that is no more is let go. Left alone, either would end every following poll() at once.
+ * What poll() said of the two sockets (0 for one it was not asked about); a running dump of the registry is read each
+ * time, whatever woke poll(). An error alone (an interface went down) is cleared by reading, or by asking for it
+ * where a ring is read; a socket that is no more is let go. Left alone, either would end every following poll() at once.
  */
 static void sip_cap_ready(struct sip_cap *c, short pkt, short xfrm) {
     if (xfrm & (POLLIN | POLLERR)) sip_cap_on_xfrm(c);
+    if ((pkt & POLLERR) && c->ring) {
+        int error = 0;
+        socklen_t size = sizeof error;
+        getsockopt(c->pkt_fd, SOL_SOCKET, SO_ERROR, &error, &size);
+    }
     if (pkt & (POLLIN | POLLERR)) sip_cap_on_pkt(c);
     if ((xfrm & (POLLHUP | POLLNVAL)) && c->xfrm_fd >= 0) { close(c->xfrm_fd); c->xfrm_fd = -1; }
-    if ((pkt & (POLLHUP | POLLNVAL)) && c->pkt_fd >= 0) { close(c->pkt_fd); c->pkt_fd = -1; }
+    if (pkt & (POLLHUP | POLLNVAL)) sip_pkt_close(c);
+    sip_links_read(c, sip_mono_ms());
 }
 
 #else
@@ -1658,15 +1975,18 @@ static inline void sip_cap_close(struct sip_cap *c) { c->active = 0; }
 static inline void sip_cap_on_pkt(struct sip_cap *c) { (void)c; }
 static inline void sip_cap_on_xfrm(struct sip_cap *c) { (void)c; }
 static inline void sip_cap_ready(struct sip_cap *c, short pkt, short xfrm) { (void)c; (void)pkt; (void)xfrm; }
+static inline int sip_cap_poll_ms(const struct sip_cap *c) { (void)c; return -1; }
 
 #endif
 
 /* Formats diagnostic counters as a JSON fragment (without leading comma). */
 static inline size_t sip_cap_put_json(const struct sip_cap *c, char *out, size_t cap) {
     return (size_t)snprintf(out, cap,
-        "\"sip_cap\":{\"on\":%s,\"xfrm\":%s,\"sa\":%d,\"pkts\":%ld,\"esp\":%ld,\"dec\":%ld,\"null\":%ld,\"miss\":%ld,\"sip\":%ld,\"err\":%d}",
+        "\"sip_cap\":{\"on\":%s,\"xfrm\":%s,\"sa\":%d,\"pkts\":%ld,\"esp\":%ld,\"dec\":%ld,\"null\":%ld,\"miss\":%ld,\"ring\":%s,"
+        "\"bad\":%ld,\"bad_as\":[%d,%d,%d,%d,%d],\"sip\":%ld,\"down\":%ld,\"guess\":%ld,\"links\":%d,\"err\":%d}",
         c->active ? "true" : "false", c->xfrm_fd >= 0 ? "true" : "false", sip_sa_count(c),
-        c->pkts, c->esp_pkts, c->esp_dec, c->esp_null, c->esp_miss, c->sip_out, c->err_no);
+        c->pkts, c->esp_pkts, c->esp_dec, c->esp_null, c->esp_miss, c->ring ? "true" : "false",
+        c->esp_bad, c->bad[0], c->bad[1], c->bad[2], c->bad[3], c->bad[4], c->sip_out, c->sip_down, c->sip_guess, c->links_n, c->err_no);
 }
 
 #endif

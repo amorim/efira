@@ -98,6 +98,33 @@ class NvChannelLockTest {
         assertArrayEquals(bytes(0xFF, 0xFF, 0, 0), writes[1].value)
     }
 
+    /** One PCI for both SIMs, written only where it changes; a firmware without the item locks channels alone. */
+    @Test
+    fun aCellsPciHasAnItemOfItsOwn() {
+        val none = bytes(0xFF, 0xFF)
+        val lock = NvChannelLock.pciWrites(none, 237).single()
+        assertEquals("!LTEL3.Fixed PCI", lock.name)
+        assertArrayEquals(bytes(0xED, 0), lock.value)
+        assertEquals(emptyList<NvWrite>(), NvChannelLock.pciWrites(none, null))
+        assertEquals(emptyList<NvWrite>(), NvChannelLock.pciWrites(null, 237))
+        assertArrayEquals(none, NvChannelLock.pciWrites(bytes(0xED, 0), null).single().value)
+        val channel = listOf(bytes(0x09, 0x07, 0, 0)) + List(9) { bytes(0, 0, 0, 0) }
+        assertEquals(CellLock(1801, 237), ShannonForcing.lteLock(NvChannelLock.record(bytes(1), channel, bytes(0xED, 0))))
+        assertEquals(CellLock(1801, -1), ShannonForcing.lteLock(NvChannelLock.record(bytes(1), channel, none)))
+        assertEquals(CellLock(1801, -1), ShannonForcing.lteLock(NvChannelLock.record(bytes(1), channel, null)))
+    }
+
+    /** A modem that started with a lock keeps to it, whatever it is given since. */
+    @Test
+    fun aLockOfTheStartIsKnownFromItsSignature() {
+        assertEquals(false, ShannonForcing.lteLockedIn("1/3/65535/-1|"))
+        assertEquals(false, ShannonForcing.lteLockedIn("0/255/-1/-1|156510 / 424"))
+        assertEquals(false, ShannonForcing.lteLockedIn("-|"))
+        assertEquals(true, ShannonForcing.lteLockedIn("1/3/65535/6300|"))
+        assertEquals(true, ShannonForcing.lteLockedIn("1/3/237/-1|"))
+        assertEquals(true, ShannonForcing.lteLockedIn("1/3/65535/6300||channels 6300,1801"))
+    }
+
     @Test
     fun simTwoHasItsOwnItems() {
         assertEquals(use to list, NvChannelLock.names(0))

@@ -1,7 +1,9 @@
 package com.efira.app.modem.asn1
 
 import com.efira.app.modem.ImsVoice
+import com.efira.app.modem.LteTdd
 import com.efira.app.modem.Rat
+import com.efira.app.modem.TddAckNack
 import com.efira.app.modem.asn1.MessageCarriers.priority
 import com.efira.app.modem.bwpBlocks
 import com.efira.app.modem.singlePanelPorts
@@ -62,7 +64,8 @@ enum class FactKind(val tone: FactTone) {
     REPORT_ASKED_RACH(FactTone.PLAIN), REPORT_ASKED_DROP(FactTone.PLAIN), REPORT_ASKED_CONNECT(FactTone.PLAIN), REPORT_ASKED_LOGGED(FactTone.PLAIN),
     REPORT_ASKED_HISTORY(FactTone.WARN), REPORT_WAITING_DROP(FactTone.PLAIN), REPORT_WAITING_CONNECT(FactTone.PLAIN), REPORT_WAITING_LOGGED(FactTone.PLAIN),
     LTE_LINK(FactTone.PLAIN), NR_LINK(FactTone.PLAIN), SCELL_LINK(FactTone.PLAIN), NR_RANK(FactTone.PLAIN), NR_DSS(FactTone.PLAIN), NR_SRS_SWITCHING(FactTone.PLAIN),
-    NR_BWPS(FactTone.PLAIN), NR_BWPS_FIRST(FactTone.PLAIN), TDD_PATTERN(FactTone.PLAIN), REFERENCE_POWER(FactTone.PLAIN), REDCAP(FactTone.PLAIN),
+    NR_BWPS(FactTone.PLAIN), NR_BWPS_FIRST(FactTone.PLAIN), TDD_PATTERN(FactTone.PLAIN), REFERENCE_POWER(FactTone.PLAIN), PDSCH_RATIO(FactTone.PLAIN),
+    CELL_POWER(FactTone.PLAIN), CELL_POWER_PORT(FactTone.PLAIN), REDCAP(FactTone.PLAIN),
     SSB_BEAMS(FactTone.PLAIN), NSA_ONLY(FactTone.WARN), NSA_ONLY_FOR(FactTone.WARN),
     OWN_PRIORITY(FactTone.PLAIN), PRIORITIES_FOR(FactTone.PLAIN),
     CAMP_LEVEL(FactTone.PLAIN), IDLE_SEARCH(FactTone.PLAIN), IDLE_LEAVE(FactTone.PLAIN), CELL_UPLINK_POWER(FactTone.PLAIN), LTE_M(FactTone.PLAIN), HIGH_SPEED(FactTone.PLAIN), CLOSED_CELL(FactTone.WARN),
@@ -230,6 +233,11 @@ class MessageFacts {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int?>>?): Boolean = size > 32
     }
 
+    /** The last LTE cells' downlink resource blocks and CRS ports (null if not told) from their MIB, by the same key. */
+    private val grids = object : LinkedHashMap<String, Pair<Int, Int?>>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int?>>?): Boolean = size > 32
+    }
+
     /** The last cells' own reselection priorities from SIB3, by the same key. */
     private val priorities = object : LinkedHashMap<String, Double>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?): Boolean = size > 32
@@ -292,7 +300,10 @@ class MessageFacts {
         when (message.layer) {
             // Facts implied by the message name alone need no decoding.
             L3Layer.LTE_RRC -> when (message.name) {
-                "RRC Connection Reestablishment" -> out += MessageFact(FactKind.REESTABLISHED)
+                "RRC Connection Reestablishment" -> {
+                    out += MessageFact(FactKind.REESTABLISHED)
+                    decode(message)?.let { lteSetup(it, out) }
+                }
                 "RRC Connection Reestablishment Reject" -> out += MessageFact(FactKind.REESTABLISH_REJECTED)
                 "Security Mode Failure" -> out += MessageFact(FactKind.SECURITY_FAILED)
                 "Counter Check" -> out += MessageFact(FactKind.COUNTER_CHECK)
@@ -379,10 +390,14 @@ class MessageFacts {
             }
             // Carrier bandwidth: from the message, or from Qualcomm's own MIB log.
             "Master Information Block" -> {
-                (tree.find("dl-Bandwidth")?.value?.let { LTE_WIDTHS[it] }?.let { "$it MHz" } ?: tree.find("DL Bandwidth")?.value)?.let { cell(listOf(it), out) }
+                (tree.find("dl-Bandwidth")?.value?.let { LTE_WIDTHS[it] }?.let { "$it MHz" } ?: tree.find("DL Bandwidth")?.value)?.let {
+                    cell(listOf(it), out)
+                    grid(message, it.removeSuffix(" MHz"), tree.find("Num TX Antennas")?.value?.toIntOrNull())
+                }
                 // A SIB1-BR is scheduled (Rel-13): the cell serves LTE-M.
                 if ((tree.find("schedulingInfoSIB1-BR-r13")?.value?.toIntOrNull() ?: 0) > 0) out += MessageFact(FactKind.LTE_M)
             }
+            "RRC Connection Setup" -> lteSetup(tree, out)
             "RRC Connection Request" -> {
                 // New connection: no measurements yet, DRX off, and the phone's identity is kept for later pagings.
                 lteMeasurements[message.sim]?.clear()
@@ -470,9 +485,7 @@ class MessageFacts {
         // Reselection to any other cell needs SIB3, 4 or 5; a cell that schedules none keeps the phone to itself.
         val scheduled = sib1.child("schedulingInfoList")?.children?.flatMap { it.child("sib-MappingInfo")?.children.orEmpty() }?.mapNotNull { it.value }
         if (scheduled != null && scheduled.none { it == "sibType3" || it == "sibType4" || it == "sibType5" }) out += MessageFact(FactKind.NO_NEIGHBOURS)
-        // LTE TDD: the frame's ten subframes per configuration number (36.211 table 4.2-2).
-        sib1.child("tdd-Config")?.child("subframeAssignment")?.value?.removePrefix("sa")?.toIntOrNull()?.let { LTE_TDD.getOrNull(it) }
-            ?.let { out += MessageFact(FactKind.TDD_PATTERN, it) }
+        LteTdd.of(sib1)?.let { tdd -> out += MessageFact(FactKind.TDD_PATTERN, listOfNotNull(tdd.configName, tdd.specialName).joinToString(" / ") + " · " + tdd.subframes) }
         imsEmergency(sib1, "ims-EmergencySupport-r9", "eCallOverIMS-Support-r14", out)
     }
 
@@ -528,6 +541,7 @@ class MessageFacts {
     private fun lteSib2(message: L3Message, sib2: AsnNode, out: MutableList<MessageFact>) {
         // Reference signal power; path loss is this minus RSRP.
         sib2.find("referenceSignalPower")?.value?.let { out += MessageFact(FactKind.REFERENCE_POWER, it) }
+        sib2.find("pdsch-ConfigCommon")?.let { cellPower(message, it, out) }
         // High-speed random access: a cell along a railway or motorway.
         if (sib2.find("highSpeedFlag")?.value == "true") out += MessageFact(FactKind.HIGH_SPEED)
         // The 5G icon (36.331 upperLayerIndication-r15): one entry per PLMN of the cell's SIB1, in order.
@@ -555,6 +569,40 @@ class MessageFacts {
             val network = plmns[message.sim]?.getOrNull(index - 1) ?: "PLMN $index"
             for ((field, kind) in OWN_BARRING) entry.find(field)?.let { out += MessageFact(kind, "$network · ${pass(it, "ac-BarringFactor")}") }
         }
+    }
+
+    /** Keeps a MIB's width and ports. The MIB itself has no port count, only the modem's record of it does. */
+    private fun grid(message: L3Message, mhz: String, ports: Int?) {
+        val blocks = LTE_WIDTHS.entries.firstOrNull { it.value == mhz }?.key?.drop(1)?.toInt() ?: return
+        val key = cellKey(message)
+        val known = grids[key]?.second?.takeIf { message.arfcn != null && message.pci != null }
+        grids[key] = blocks to (ports ?: known)
+    }
+
+    /**
+     * An LTE cell's power at full load, from its reference signal's power per subcarrier and P_B (36.213 5.2). A symbol
+     * without CRS sends 12 subcarriers per block at ρA of that power. The power is taken as equal in symbols with CRS,
+     * where P_B sets the data's level (table 5.2-1): then ρA is 1 / (1 + P_B), for 1, 2 and 4 ports alike. A phone's own
+     * p-a often differs, so the fact names the one assumed.
+     */
+    private fun cellPower(message: L3Message, shared: AsnNode, out: MutableList<MessageFact>) {
+        val ratio = shared.number("p-b") ?: return
+        val reference = shared.number("referenceSignalPower")
+        val grid = grids[cellKey(message)]
+        val offset = MATCHED_P_A.getOrNull(ratio)
+        if (reference == null || grid == null || offset == null) {
+            out += MessageFact(FactKind.PDSCH_RATIO, "$ratio")
+            return
+        }
+        val (blocks, ports) = grid
+        val port = watts(12 * blocks * Math.pow(10.0, reference / 10.0) / (1 + ratio))
+        out += if (ports != null) MessageFact(FactKind.CELL_POWER, "$ports×$port", "$ratio", offset) else MessageFact(FactKind.CELL_POWER_PORT, port, "$ratio", offset)
+    }
+
+    private fun watts(milliwatts: Double): String = when {
+        milliwatts >= 9_950 -> "${Math.round(milliwatts / 1000)} W"
+        milliwatts >= 995 -> "${MessageCarriers.number(Math.round(milliwatts / 100) / 10.0)} W"
+        else -> "${Math.round(milliwatts)} mW"
     }
 
     /** Other carriers listed in the broadcast for reselection, highest priority first. */
@@ -638,6 +686,10 @@ class MessageFacts {
         }
         tree.find("extendedWaitTime-r10")?.value?.let { out += MessageFact(FactKind.WAIT, it) }
     }
+
+    /** The cell's settings as a connection starts or is reestablished; a reconfiguration mostly leaves p-a as set here. */
+    private fun lteSetup(tree: AsnNode, out: MutableList<MessageFact>) =
+        link(FactKind.LTE_LINK, lteSettings(tree.find("radioResourceConfigDedicated")?.child("physicalConfigDedicated"), null, primary = true), out)
 
     private fun lteReconfiguration(message: L3Message, tree: AsnNode, out: MutableList<MessageFact>) {
         val own = tree.find("rrcConnectionReconfiguration-r8")
@@ -2884,13 +2936,16 @@ class MessageFacts {
     }
 
     /**
-     * An LTE cell's settings (36.331 PhysicalConfigDedicated): the transmission mode of a primary cell (36.213 7.1), the
-     * DL 256QAM (Rel-12) or 1024QAM (Rel-15) CQI table, four layers ([antenna], the Rel-10 field for them beside the
-     * configuration), UL 256QAM set up or released (Rel-14).
+     * An LTE cell's settings (36.331 PhysicalConfigDedicated): the transmission mode of a primary cell (36.213 7.1) and
+     * its p-a (the phone's PDSCH against the reference signal in symbols without CRS, 36.213 5.2) and TDD ACK/NACK mode,
+     * the DL 256QAM (Rel-12) or 1024QAM (Rel-15) CQI table, four layers ([antenna], the Rel-10 field for them beside the configuration), UL
+     * 256QAM set up or released (Rel-14).
      */
     private fun lteSettings(dedicated: AsnNode?, antenna: AsnNode?, primary: Boolean): List<String> {
         val parts = ArrayList<String>(4)
         if (primary) (dedicated?.find("transmissionMode-r10") ?: dedicated?.find("transmissionMode"))?.value?.let { parts += "TM" + it.removePrefix("tm").substringBefore('-') }
+        if (primary) dedicated?.find("pdsch-ConfigDedicated")?.child("p-a")?.value?.let { parts += "p-a ${it.removePrefix("dB").replace("dot", ".").replace('-', '−')} dB" }
+        if (primary) TddAckNack.of(dedicated)?.let { parts += "ACK/NACK ${it.title.lowercase()}" }
         if (dedicated?.find("altCQI-Table-1024QAM-r15") != null) parts += "↓1024QAM" else if (dedicated?.find("altCQI-Table-r12") != null) parts += "↓256QAM"
         if (antenna?.child("maxLayersMIMO-r10")?.value == "fourLayers") parts += "↓4×4"
         dedicated?.find("enable256QAM-r14")?.children?.firstOrNull()?.let { parts += if (it.name == "setup") "↑256QAM" else "↑256QAM off" }
@@ -3088,7 +3143,7 @@ class MessageFacts {
     companion object {
         private val LTE_RRC = setOf(
             "System Information Block Type 1", "System Information", "RRC Connection Request", "RRC Connection Resume Request", "RRC Connection Reject",
-            "RRC Connection Reestablishment Request", "Security Mode Command", "RRC Connection Release", "RRC Connection Reconfiguration",
+            "RRC Connection Setup", "RRC Connection Reestablishment Request", "Security Mode Command", "RRC Connection Release", "RRC Connection Reconfiguration",
             "Mobility From EUTRA Command", "SCG Failure Information NR", "Measurement Report", "UL Information Transfer MRDC", "Master Information Block",
             "UE Assistance Information", "Failure Information",
             "UE Information Response", "Paging", "UE Capability Enquiry", "UE Capability Information", "UE Information Request",
@@ -3187,9 +3242,10 @@ class MessageFacts {
         private val CATEGORY_UP = listOf(
             "ue-CategoryUL-r12", "ue-CategoryUL-v1310", "ue-CategoryUL-v1340", "ue-CategoryUL-v1350", "ue-CategoryUL-v1430", "ue-CategoryUL-v1430b", "ue-CategoryUL-v1530",
         )
-        /** LTE TDD UL/DL configurations 0…6: one letter per subframe, "S" for special. */
-        private val LTE_TDD = listOf("DSUUUDSUUU", "DSUUDDSUUD", "DSUDDDSUDD", "DSUUUDDDDD", "DSUUDDDDDD", "DSUDDDDDDD", "DSUUUDSUUD")
         private val LTE_WIDTHS = mapOf("n6" to "1.4", "n15" to "3", "n25" to "5", "n50" to "10", "n75" to "15", "n100" to "20")
+
+        /** The p-a, dB, that keeps the power equal in all symbols, by P_B: 1, 1/2, 1/3 and 1/4 (36.331 p-a). */
+        private val MATCHED_P_A = listOf("0", "−3", "−4.77", "−6")
 
         /** PDU session type names (24.501 §9.11.4.11). */
         private val SESSION_TYPES = mapOf(1 to "IPv4", 2 to "IPv6", 3 to "IPv4v6", 4 to "Unstructured", 5 to "Ethernet")

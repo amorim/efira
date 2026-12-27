@@ -10,9 +10,12 @@ import com.efira.app.modem.qc.L3Message
  * Capability Information, per technology (LTE or NR).
  *
  * Requested: empty when the network asked without naming bands (no filter); null when no enquiry was seen. Reported:
- * null when no capability was seen. [nrMaxPower]: the phone's maximum output power by reported NR band, dBm, from its
- * power class (TS 38.101-1 table 6.2.1-1): 23 for class 3, the default without ue-PowerClass; 26 for pc2; 29 for
- * pc1dot5. Other classes are left out.
+ * null when no capability was seen. Combined: the bands named in the phone's combination lists, which are fewer than the
+ * reported ones where the network filtered them or a band is switched off in the modem: [comboLte] in LTE CA, [comboNr]
+ * in NR CA, [comboEndcLte] and [comboEndcNr] in EN-DC. The lists hold single carriers too. Null when that RAT's
+ * capability was not seen, empty when it lists no combination. [nrMaxPower]: the phone's maximum output power by
+ * reported NR band, dBm, from its power class (TS 38.101-1 table 6.2.1-1): 23 for class 3, the default without
+ * ue-PowerClass; 26 for pc2; 29 for pc1dot5. Other classes are left out.
  */
 data class CapabilityBands(
     val requestedLte: List<Int>? = null,
@@ -20,6 +23,10 @@ data class CapabilityBands(
     val reportedLte: List<Int>? = null,
     val reportedNr: List<Int>? = null,
     val nrMaxPower: Map<Int, Double>? = null,
+    val comboLte: List<Int>? = null,
+    val comboNr: List<Int>? = null,
+    val comboEndcLte: List<Int>? = null,
+    val comboEndcNr: List<Int>? = null,
 )
 
 /**
@@ -94,8 +101,19 @@ class CapabilityBandsTracker(private val decode: (L3Message) -> AsnNode?) {
                     .groupBy({ it.first }, { it.second }).mapNotNull { (band, powers) -> powers.filterNotNull().maxOrNull()?.let { band to it } }.toMap()
             }
         }
-        return before.copy(reportedLte = lte, reportedNr = nr, nrMaxPower = power)
+        return combined(before.copy(reportedLte = lte, reportedNr = nr, nrMaxPower = power), tree)
     }
+
+    /** [bands] with the combinations of [tree]'s containers; a RAT it lacks keeps its earlier answer. */
+    private fun combined(bands: CapabilityBands, tree: AsnNode): CapabilityBands =
+        CapabilityCombos.containers(tree).fold(bands) { known, (rat, container) ->
+            val (lte, nr) = CapabilityCombos.combinedBands(rat, container) ?: return@fold known
+            when (rat) {
+                "eutra" -> known.copy(comboLte = lte)
+                "nr" -> known.copy(comboNr = nr)
+                else -> known.copy(comboEndcLte = lte, comboEndcNr = nr)
+            }
+        }
 
     /** A BandNR's maximum output power by its power class, dBm; null for a class other than 1.5, 2 and 3. */
     private fun maxPower(band: AsnNode): Double? = when {

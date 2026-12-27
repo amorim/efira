@@ -3,6 +3,7 @@ package com.efira.app.modem
 import com.efira.app.core.Operator
 import com.efira.app.core.TaStep
 import com.efira.app.modem.qc.lteBandForEarfcn
+import com.efira.app.modem.qc.satelliteBandForEarfcn
 import com.efira.app.modem.qc.soleNrBand
 
 /**
@@ -52,9 +53,10 @@ data class RadioCell(
     val csiRsrq: Double? = null,
     val csiSinr: Double? = null,
     /**
-     * NR: timing advance as Android reports it (no root), in microseconds one way
-     * (CellSignalStrengthNr.getTimingAdvanceMicros, 300 m per µs). Not [timingAdvance], which comes from the modem's
-     * diagnostics in steps whose size depends on the subcarrier spacing.
+     * NR: timing advance as Android reports it (no root). By Android's definition microseconds one way
+     * (CellSignalStrengthNr.getTimingAdvanceMicros), but phones fill it otherwise: Dimensity modems pass on the
+     * network's steps (95 beside the modem's own 95), so on MediaTek it is shown as steps, and an Exynos 5400 gave 31 on
+     * a cell where its modem had 7 steps. No distance is taken from it. Not [timingAdvance], the modem's own, in steps ([nrTaMetres]).
      */
     val timingAdvanceUs: Int? = null,
     /**
@@ -63,6 +65,11 @@ data class RadioCell(
      * 4–8).
      */
     val sinrReported: Boolean = false,
+    /**
+     * The networks an LTE or NR cell shared by several lists, "262-01,262-02", the base station's own first
+     * ([CellNetworks]); null for a cell of one network and one whose list was not read. [mcc] and [mnc] are the SIM's.
+     */
+    val networks: String? = null,
 ) {
     /** LTE eNB ID (the ECI without its last 8 bits). */
     val enb: Int? get() = if (rat == Rat.LTE) cellId?.let { (it shr 8).toInt() } else null
@@ -88,9 +95,16 @@ data class RadioCell(
         }
     }
 
+    /**
+     * Whether [other] is on the same carrier with the same PCI. An NB-IoT cell known by its identity alone may tell its
+     * channel later: that is the same cell.
+     */
+    fun sameRadio(other: RadioCell): Boolean = rat == other.rat && pci == other.pci &&
+        (arfcn == other.arfcn || rat == Rat.LTE && pci == null && (arfcn == null || other.arfcn == null) && cellId != null && cellId == other.cellId)
+
     private val channelBand: Int? get() = arfcn?.let {
         when (rat) {
-            Rat.LTE -> lteBandForEarfcn(it)
+            Rat.LTE -> lteBandForEarfcn(it) ?: satelliteBandForEarfcn(it)
             Rat.NR -> soleNrBand(it.toLong())
             else -> null
         }
@@ -108,7 +122,7 @@ enum class NetworkMode(val label: String) {
 }
 
 /** One SIM's radio state. */
-data class SimRadio(
+data class SimRadio @JvmOverloads constructor(
     val subscriptionId: Int,
     /** SIM slot (0-based); -1 if unknown. */
     val slot: Int,
@@ -155,8 +169,9 @@ enum class SourceKind {
     SHIZUKU,
 
     /**
-     * UNISOC / Spreadtrum with root: Android's cells plus the modem's engineering measurements (`AT+SPENGMD`), and its
-     * SMP log stream while raw recording runs; Forcing through Android's radio interface and the vendor's radio tools.
+     * UNISOC / Spreadtrum with root: the modem's log and what telephony tells the shell user, as [SHIZUKU] has them; without a
+     * log Android's cells plus the modem's engineering measurements (`AT+SPENGMD`). LTE and NR bands are locked by the
+     * modem's own command, the rest goes through Android's radio interface.
      */
     UNISOC,
 
@@ -173,8 +188,23 @@ enum class SourceKind {
     val forcible: Boolean get() = rooted && this != RECORDED
 }
 
+/**
+ * The source whose pages this one's readings are shown on: root reads a UNISOC modem the shell user's way, so they hold what
+ * has come, as without root.
+ */
+val SourceKind?.shownAs: SourceKind? get() = if (this == SourceKind.UNISOC) SourceKind.SHIZUKU else this
+
 /** Metres per LTE timing advance unit in this source's readings: [chosen] without root, else the modem's 16 Ts. */
 fun SourceKind?.taStepM(chosen: TaStep): Double = if (this?.rooted == true) RadioCell.LTE_TA_STEP_M else chosen.metres
+
+/**
+ * Metres one way for [ta] steps of an NR timing advance: a step is 16·64·Tc / 2^µ (TS 38.213 4.2), LTE's at 15 kHz and
+ * half as long with each doubling of the subcarrier spacing. Null for an unknown spacing.
+ */
+fun nrTaMetres(ta: Int, scsKhz: Int?): Double? {
+    val shorter = when (scsKhz) { 15 -> 1; 30 -> 2; 60 -> 4; 120 -> 8; else -> return null }
+    return ta * RadioCell.LTE_TA_STEP_M / shorter
+}
 
 /** One reading of all SIMs. */
 data class RadioSnapshot(
@@ -201,11 +231,18 @@ sealed interface Reading {
      * [raw] / [sdm]: the modem's undecoded answers where available (root), kept in the log. [stats]: MediaTek
      * statistics per slot as DiagStats JSON, also logged beside the cells.
      */
-    data class Cells(
+    data class Cells @JvmOverloads constructor(
         val snapshot: RadioSnapshot,
         val raw: com.efira.app.modem.qc.QcRaw? = null,
         val sdm: com.efira.app.modem.sec.SdmRaw? = null,
         val stats: Map<Int, String> = emptyMap(),
+        /**
+         * Readings of the moments before this one that the source could make only now, oldest first: a log that comes in
+         * batches. They go into the session, not onto the screen.
+         */
+        val past: List<Cells> = emptyList(),
+        /** The modem's figures in it are of an earlier moment, at which the session has them already: shown, not kept. */
+        val held: Boolean = false,
     ) : Reading
     data class Stopped(val reason: Blocked) : Reading
 }

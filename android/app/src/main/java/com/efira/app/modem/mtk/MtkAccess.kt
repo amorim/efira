@@ -113,8 +113,9 @@ class MtkAccess {
                 // The attempt's end takes what the PHY saw of it; another preamble belongs to another attempt.
                 val seen = nrSeen?.takeIf { o["M1 Msg1 valid"] != 1L } ?: JSONObject().also { nrSeen = it }
                 seen.some("ssb", int("ssb index")?.takeIf { it < 64 })
-                // "Real Power" is 0 with every preamble.
-                if (o["M1 Msg1 valid"] == 1L) seen.some("tx", signed("M1 PRACH TX power")?.takeIf { it in -60..33 }).tick("M1 Preamble SFN", "M1 Preamble Subframe").some("root", int("M1 ZadOff Sequence Number")).some("prach", int("M1 Prach Config"))
+                // "Real Power" is 0 with every preamble; the power is not filled in either where the path loss is 0.
+                val filled = o["M1 Pathloss"] != 0L || signed("M1 PRACH TX power") != 0
+                if (o["M1 Msg1 valid"] == 1L) seen.some("tx", signed("M1 PRACH TX power")?.takeIf { filled && it in -60..33 }).tick("M1 Preamble SFN", "M1 Preamble Subframe").some("root", int("M1 ZadOff Sequence Number")).some("prach", int("M1 Prach Config"))
                 if (o["M2 Msg2 valid"] == 1L) {
                     val frame = int("M2 RAR SFN")?.takeIf { it in 0..1023 }
                     val subframe = int("M2 RAR Subframe")?.takeIf { it in 0..9 }

@@ -61,9 +61,11 @@ import com.efira.app.ui.theme.appColors
  * The combinations as a monospace sheet: a summary (max carriers, layers and MHz of layers per direction, modulations,
  * peak rate via ComboRate), then one line per combination. From four carriers on, the layer superscripts get their sum
  * ("²²²²²²²² (16)"). Sorting uses ComboSort (largest first, again to reverse); the row number stays the list's.
+ *
+ * [alone]: the list is of single bands (CapabilityCombos.Overview.bands), whose DL modulation is raised as the uplink's is.
  */
 @Composable
-internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: LazyListState, look: ComboLook, fold: ComboFold? = null) {
+internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: LazyListState, look: ComboLook, fold: ComboFold? = null, alone: Boolean = false) {
     val colors = appColors
     val up = ModemInk.up
     val mono = AppType.mono.copy(fontSize = 12.sp, lineHeight = 18.sp)
@@ -96,7 +98,7 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
             // Where the "↑" column starts: past the longest downlink value, up to "1024/256-QAM" (UE Capability).
             val dlQam = qam(summary.dlQam)
             val width = maxOf(DOWN_WIDTH, dlQam.length + 1)
-            SheetLine(sheet, stringResource(R.string.modem_caps_sheet_carriers), "${summary.dlCarriers}×CA", "${summary.ulCarriers}×CA", width)
+            if (!alone) SheetLine(sheet, stringResource(R.string.modem_caps_sheet_carriers), "${summary.dlCarriers}×CA", "${summary.ulCarriers}×CA", width)
             // Lists without layers from the modem (0xB0CD version 24) give no basis for layers, capacity or rates.
             fun said(value: Int, text: String) = if (value > 0) text else "—"
             SheetLine(sheet, stringResource(R.string.modem_caps_layers), said(summary.dlLayers, "${summary.dlLayers}"), said(summary.ulLayers, "${summary.ulLayers}"), width)
@@ -148,7 +150,7 @@ internal fun ColumnScope.ComboSheet(rows: List<IndexedValue<CaCombo>>, scroll: L
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("${index + 1}", style = mono, color = colors.mutedForeground.copy(alpha = 0.7f), modifier = Modifier.width(NUMBER))
-                Text(sheetDown(combo, value, nr, tdd, colors.mutedForeground, highlights), style = mono, modifier = Modifier.weight(1f))
+                Text(sheetDown(combo, value, nr, tdd, colors.mutedForeground, highlights, alone), style = mono, modifier = Modifier.weight(1f))
                 Text(ComboShareText.streams(combo), style = mono, color = value, textAlign = TextAlign.End, modifier = Modifier.width(LAYERS))
                 Text(rates[index].orEmpty(), style = mono, color = colors.mutedForeground, textAlign = TextAlign.End, modifier = Modifier.width(RATE))
                 // Wraps between bands like the downlink: a single line drops bands that don't fit whole (an SM8850's
@@ -221,8 +223,11 @@ private fun SheetLine(style: TextStyle, label: String, down: String, upValue: St
     }
 }
 
-/** "1A⁴ 3C⁴⁴ n78A⁴₁₀₀": NR in the NR colour, TDD in the second one, layers raised, an NR band's width lowered. */
-private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: Color, highlights: HighlightInks): AnnotatedString = buildAnnotatedString {
+/**
+ * "1A⁴ 3C⁴⁴ n78A⁴₁₀₀": NR in the NR colour, TDD in the second one, layers raised, a band's width lowered where given; with
+ * [qam] the modulation beside the layers: "1A²·⁶⁴₂₀".
+ */
+private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: Color, highlights: HighlightInks, qam: Boolean): AnnotatedString = buildAnnotatedString {
     combo.downBands.forEachIndexed { index, band ->
         if (index > 0) append(" ")
         val color = when {
@@ -231,7 +236,8 @@ private fun sheetDown(combo: CaCombo, ink: Color, nr: Color, tdd: Color, muted: 
             else -> ink
         }
         withStyle(SpanStyle(color = highlights.tint(color, bandKey(band)))) { append(band.name + band.dlClass) }
-        withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift.Superscript)) { append(ComboShareText.downLayers(band)) }
+        val raised = if (qam) listOf(ComboShareText.downLayers(band), "${ComboRate.dlQam(band, 0)}").filter { it.isNotEmpty() }.joinToString("·") else ComboShareText.downLayers(band)
+        withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift.Superscript)) { append(raised) }
         // Lowered slightly, not a full subscript, which hangs below the line and makes the row taller.
         if (band.dlMhz.isNotEmpty()) withStyle(SpanStyle(color = muted, fontSize = 9.sp, baselineShift = BaselineShift(-0.15f))) { append(band.mhzText) }
     }

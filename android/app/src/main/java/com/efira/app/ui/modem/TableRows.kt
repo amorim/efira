@@ -1,15 +1,26 @@
 package com.efira.app.ui.modem
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.modem.CellRole
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedCell
+import com.efira.app.ui.settings.SelectField
 import com.efira.app.ui.settings.SelectOption
+import com.efira.app.ui.theme.AppType
+import com.efira.app.ui.theme.appColors
 
 /**
  * Row limits of the cell tables, serving cells included (see [fewest]); 0 shows every cell. Defaults are 8, and 6 for
@@ -50,8 +61,20 @@ internal fun fewest(rows: List<ResolvedCell>, most: Int): List<ResolvedCell> {
     return rows.filterIndexed { index, row -> row.cell.role != CellRole.NEIGHBOUR || index in kept }
 }
 
+/** The tables' row limits, a field each under its name. */
 @Composable
-internal fun TableRowsOption(label: String, state: InScope<Int>) {
+internal fun TableRowsOption(tables: List<Pair<String, InScope<Int>>>) {
     val all = stringResource(R.string.modem_rows_all)
-    ScopedSelectRow(label, state, TABLE_ROW_CHOICES.map { SelectOption(it, if (it == 0) all else it.toString()) }, 120.dp)
+    val options = TABLE_ROW_CHOICES.map { SelectOption(it, if (it == 0) all else it.toString()) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ScopedTitle(stringResource(R.string.modem_rows), together(tables.map { it.second }))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for ((name, state) in tables) {
+                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(name, style = AppType.xs, color = appColors.mutedForeground, maxLines = 1)
+                    SelectField(state.value, options, state::set, marked = state.own)
+                }
+            }
+        }
+    }
 }

@@ -243,7 +243,7 @@ class TensorBands(
 
     private companion object {
         val FAMILIES = listOf(BandFamily.GSM, BandFamily.WCDMA, BandFamily.LTE)
-        const val READ_BACKS = 6
-        const val READ_BACK_MS = 1_000L
+        const val READ_BACKS = 24
+        const val READ_BACK_MS = 250L
     }
 }

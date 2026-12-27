@@ -605,6 +605,9 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.NR_BWPS_FIRST -> R.string.fact_nr_bwps_first
     FactKind.TDD_PATTERN -> R.string.fact_tdd_pattern
     FactKind.REFERENCE_POWER -> R.string.fact_reference_power
+    FactKind.PDSCH_RATIO -> R.string.fact_pdsch_ratio
+    FactKind.CELL_POWER -> R.string.fact_cell_power
+    FactKind.CELL_POWER_PORT -> R.string.fact_cell_power_port
     FactKind.REDCAP -> R.string.fact_redcap
     FactKind.SSB_BEAMS -> R.string.fact_ssb_beams
     FactKind.NSA_ONLY -> R.string.fact_nsa_only

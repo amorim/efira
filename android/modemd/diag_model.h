@@ -13,6 +13,7 @@
 #define LTE_RX_CHAINS 4               /* receivers B193 reports per LTE carrier */
 #define RX_CHAINS 6                   /* receivers NR logs report per carrier (up to 6Rx) */
 #define DL_MODS 5                     /* QPSK … 1024QAM */
+#define UL_SENT 32                    /* subframes of the uplink kept; divides the 10240 of the frame numbers */
 #define UL_MODS 6                     /* BPSK … 1024QAM */
 
 /* ── How long things hold ──────────────────────────────────────────────────────────────────────────────────── */
@@ -22,8 +23,8 @@
 #define SILENT_MS 10000
 /* How long a carrier counts as the cell its last measurement named, when matching other logs to it. */
 #define LIVE_MS 3000
-/* Where the modem reports configured SCells about five times a second (B179), one unmeasured this long is gone; 3 s
- * would keep a released SCell too long. */
+/* Where the modem reports configured SCells about five times a second (B179), one unmeasured this long while the PCell
+ * is measured on is gone; 3 s would keep a released SCell too long. */
 #define SCELL_GONE_MS 1500
 /* An idle modem measures once per paging cycle, so many one-second windows have no sample: a row stays this long
  * after its last measurement, and a value keeps its last mean as long, for the same cell only. */
@@ -189,6 +190,10 @@ struct lte_win {
     long pusch, pusch_repeats;
     struct mean ul_mcs, pucch_power;
     struct mean pusch_power;          /* B16E, dBm */
+    /* Raw logs only. B16E: blocks sent (a PUSCH with nothing but a channel report is none), retransmissions without a
+     * grant among them; B16C: grants of retransmissions, the MCS and modulation of the others; B16F: PUCCH power, dBm */
+    long sent_blocks, sent_bytes, sent_repeats, granted_repeats, granted_mod[UL_MODS];
+    struct mean sent_rbs, granted_mcs, pucch_sent_power;
     /* B126: records, their rank and transmission scheme codes, the antennas of the last */
     long demaps, rank[4], scheme[16];
     int tx, rx;
@@ -222,6 +227,8 @@ struct lte_carrier {
     struct stamped hop, ul_antennas;
     struct seen timed;
     uint32_t timing[2];
+    /* The blocks last sent, by subframe (B16E in raw logs): what a retransmission is told by. */
+    struct { int subframe, bytes; long at; } sent[UL_SENT];
     /* The last channel state report, kept a few seconds through windows without one. */
     struct csf csf;
     long csf_at;
@@ -258,6 +265,10 @@ static struct {
     struct { double granted; long at; } last;   /* the latest record, and when it came */
     double sent, since;               /* B139's bytes, both SIMs': up to the latest record, and after it */
     struct stamped sender;            /* the SIM of the latest B139 block */
+    /* Bytes granted by B067 and sent by B16E, both SIMs': each window's added to half of what was before, since a B16E
+     * comes up to a second after its first block. */
+    double asked, logged;
+    int reported;                     /* a B16D was read: its figures stand where B139 is whole */
 } modem_up;
 
 /* A neighbour as measured: B193's best receiver, or the combined levels of B192 and B195 (no SNR there). */
@@ -382,8 +393,9 @@ struct sim_state {
     struct lte_nb lte_nb[LTE_NB_MAX];
     struct cp_cell cp[CP_CELLS];
     struct ul_cp ul_cp;
-    /* What the window's uplink was by B067, where B139 has less than half of it ([known]; lte_up_settle). */
-    struct { int known; struct lte_grants bytes; } lte_up;
+    /* What the window's uplink was by B067, where B139 has less than half of it ([known]; lte_up_settle), and whether B16E
+     * has its blocks ([blocks]). */
+    struct { int known, blocks; struct lte_grants bytes; } lte_up;
     struct lte_width lte_widths[LTE_WIDTHS_MAX];  /* the cells' widths where B184 gives none; the oldest is replaced */
     int lte_widths_next;
 
@@ -393,6 +405,7 @@ struct sim_state {
     long nr_cfg_at;                   /* when the last B825 came; 0: none yet */
     int nr_rrc;                       /* the NR RRC state the last B825 named (NR_RRC_WORDS); 0: none known */
     int nr_mode;                      /* its connectivity mode: 1 NSA, 2 SA; 0: none known */
+    long nr_heard_at;                 /* when the last log of a serving NR carrier came (nr_serving_log); 0: none yet */
     int nr_prach_tenths;              /* the last NR preamble's power, tenths of a dBm (B884's or B8D2's PRACH block) */
     long nr_prach_at;                 /* when it came; 0: none yet */
     /* B823's PCell (its channel is the carrier's), its band and DL width (0: unknown), when it came. */

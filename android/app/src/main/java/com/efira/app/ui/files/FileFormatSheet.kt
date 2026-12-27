@@ -51,6 +51,8 @@ private val COLUMNS = listOf(
     FormatColumn("name", false, R.string.files_format_col_name),
     FormatColumn("gnb_bits", false, R.string.files_format_col_gnb_bits),
     FormatColumn("accuracy", false, R.string.files_format_col_accuracy),
+    FormatColumn("bandwidth", false, R.string.files_format_col_bandwidth),
+    FormatColumn("ports", false, R.string.files_format_col_ports),
 )
 
 /** The template's rows without comments. */

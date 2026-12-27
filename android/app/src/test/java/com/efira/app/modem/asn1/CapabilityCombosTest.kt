@@ -126,6 +126,51 @@ class CapabilityCombosTest {
     }
 
     @Test
+    fun aPhoneWithoutCaHasItsBandsAlone() {
+        fun leaf(name: String, value: String) = AsnNode(name, value, emptyList())
+        fun node(name: String, vararg children: AsnNode) = AsnNode(name, null, children.toList())
+        // Category 4: B3 with 256-QAM down and 64-QAM up, B8 without either, B32 downlink only, B66 numbered beside.
+        fun capability(category: String) = node(
+            "ue-CapabilityRAT-Container",
+            leaf("ue-Category", category),
+            node("rf-Parameters", node("supportedBandListEUTRA", *listOf("3", "8", "32", "64").map { node("[0]", leaf("bandEUTRA", it)) }.toTypedArray())),
+            node("supportedBandListEUTRA-v9e0", node("[0]"), node("[1]"), node("[2]"), node("[3]", leaf("bandEUTRA-v9e0", "66"))),
+            node("supportedBandListEUTRA-v1250", node("[0]", leaf("dl-256QAM-r12", "supported"), leaf("ul-64QAM-r12", "supported")), node("[1]"), node("[2]"), node("[3]")),
+        )
+        fun overview(category: String) = CapabilityCombos.of(node("UL-DCCH-Message", node("ue-CapabilityRAT-ContainerList", node("[0]", leaf("rat-Type", "eutra"), capability(category)))))!!
+        val overview = overview("4")
+        assertFalse(overview.combined)
+        assertFalse(overview.empty)
+        val bands = overview.bands.map { it.bands.single() }
+        assertEquals(listOf(3, 8, 32, 66), bands.map { it.band })
+        assertEquals(listOf(listOf(256), listOf(64), listOf(64), listOf(64)), bands.map { it.dlQam })
+        assertEquals(listOf(listOf(64), listOf(16), emptyList(), listOf(16)), bands.map { it.ulQam })
+        assertEquals(listOf(listOf(20), listOf(10), listOf(20), listOf(20)), bands.map { it.dlMhz })
+        assertTrue(bands.all { it.dlLayers == listOf(2) })
+        assertNull(bands[2].ulClass)
+        // Category 4 at 20 MHz: 150 Mbit/s down with 64-QAM, 50 up with 16-QAM (TS 36.306 tables 4.1-1, 4.1-2).
+        assertEquals(150.0, com.efira.app.modem.qc.ComboRate.dlMbps(overview.bands[3]), 10.0)
+        assertEquals(50.0, com.efira.app.modem.qc.ComboRate.ulMbps(overview.bands[3]), 2.0)
+        // Category 1 has one layer, category 5 four and UL 64-QAM everywhere.
+        assertTrue(overview("1").bands.all { it.bands.single().dlLayers == listOf(1) })
+        assertEquals(listOf(4), overview("5").bands[1].bands.single().dlLayers)
+        assertEquals(listOf(64), overview("5").bands[1].bands.single().ulQam)
+    }
+
+    @Test
+    fun bandsAloneAsTheListsHaveThem() {
+        val overview = CapabilityCombos.of(decoder.decode(message("pixel9_nr_ue_capability"))!!)!!
+        assertTrue(overview.combined)
+        val bands = overview.bands.map { it.bands.single() }
+        assertEquals(bands.size, bands.map { it.name }.distinct().size)
+        // The band list may name more than the network asked about; those asked have the layers of their own entries.
+        assertEquals(listOf(4), bands.first { !it.nr && it.band == 1 }.dlLayers)
+        assertEquals(listOf(2), bands.first { !it.nr && it.band == 20 }.dlLayers)
+        assertEquals(listOf(4), bands.first { it.nr && it.band == 78 }.dlLayers)
+        assertTrue(bands.none { it.nr && it.dlMhz.isNotEmpty() })
+    }
+
+    @Test
     fun anEnDcCapabilityPast16KOctetsIsReadFromItsFragments() {
         // LTE UE Capability Information from an SM8850 on Telekom.de, for eutra-nr and nr: 23 214
         // octets, 21 059 of them the EN-DC container. Over 16K, it comes as a 16 384 fragment plus the remainder with
@@ -246,6 +291,8 @@ class CapabilityCombosTest {
                 node("featureSetsDL-r15", node("[0]", node("featureSetPerCC-ListDL-r15", leaf("[0]", "0")))),
                 node("featureSetsDL-PerCC-r15", node("[0]", leaf("fourLayerTM3-TM4-r15", "supported"))),
                 node("featureSetsDL-v1550", node("[0]", leaf("dl-1024QAM-r15", "supported"))),
+                node("featureSetsUL-r15", node("[0]", node("featureSetPerCC-ListUL-r15", leaf("[0]", "0")))),
+                node("featureSetsUL-PerCC-r15", node("[0]", leaf("ul-256QAM-r15", "supported"))),
             ),
         )
         val nr = node(
@@ -281,7 +328,7 @@ class CapabilityCombosTest {
                 "featureSetCombinations",
                 node(
                     "[0]",
-                    node("[0]", node("[0]", node("eutra", leaf("downlinkSetEUTRA", "1"), leaf("uplinkSetEUTRA", "0")))),
+                    node("[0]", node("[0]", node("eutra", leaf("downlinkSetEUTRA", "1"), leaf("uplinkSetEUTRA", "1")))),
                     node("[1]", node("[0]", node("nr", leaf("downlinkSetNR", "1"), leaf("uplinkSetNR", "0")))),
                 ),
             ),
@@ -298,11 +345,118 @@ class CapabilityCombosTest {
         val overview = CapabilityCombos.of(tree)!!
         val combo = overview.endc!!.single()
         assertEquals(listOf(1024), combo.bands[0].dlQam)
+        assertEquals(listOf(256), combo.bands[0].ulQam)
         assertEquals(listOf(4), combo.bands[0].dlLayers)
         assertEquals(com.efira.app.modem.qc.Qam1024Limit(1.2, 10), combo.qam1024Limit)
         assertEquals(listOf(1024), combo.bands[1].dlQam)
         assertEquals(0.8, combo.bands[1].qam1024Scale!!, 1e-9)
         assertEquals(listOf(3), overview.qam1024Lte)
+    }
+
+    @Test
+    fun lteCaTakesUplinkModulationFromThePhone() {
+        // Two 20 MHz LTE carriers, one UL layer each, 64-QAM on both bands (as a category 13 phone states).
+        fun leaf(name: String, value: String) = AsnNode(name, value, emptyList())
+        fun node(name: String, vararg children: AsnNode) = AsnNode(name, null, children.toList())
+        fun band(index: Int, number: Int) = node(
+            "[$index]",
+            leaf("bandEUTRA-r10", "$number"),
+            node("bandParametersDL-r10", node("parameters", leaf("ca-BandwidthClassDL-r10", "a"), leaf("supportedMIMO-CapabilityDL-r10", "oneLayer"))),
+            node("bandParametersUL-r10", node("parameters", leaf("ca-BandwidthClassUL-r10", "a"), leaf("supportedMIMO-CapabilityUL-r10", "oneLayer"))),
+        )
+        val capability = node(
+            "ueCapabilityRAT-Container",
+            leaf("ue-Category", "13"),
+            leaf("ue-CategoryDL-r12", "13"),
+            leaf("ue-CategoryUL-r12", "13"),
+            node(
+                "rf-Parameters",
+                node("supportedBandListEUTRA", node("[0]", leaf("bandEUTRA", "1")), node("[1]", leaf("bandEUTRA", "3"))),
+                node("supportedBandCombination-r10", node("[0]", band(0, 1), band(1, 3))),
+            ),
+            node(
+                "supportedBandListEUTRA-v1250",
+                node("[0]", leaf("ul-64QAM-r12", "supported")),
+                node("[1]", leaf("ul-64QAM-r12", "supported")),
+            ),
+            node(
+                "supportedBandCombination-v1430",
+                node(
+                    "[0]",
+                    node("bandParameterList-v1430", node("[0]", leaf("ul-256QAM-r14", "supported")), node("[1]")),
+                ),
+            ),
+        )
+        val tree = node("UL-DCCH-Message", node("ueCapabilityRAT-ContainerList", node("[0]", leaf("rat-Type", "eutra"), capability)))
+        val combo = CapabilityCombos.of(tree)!!.lte!!.single()
+        assertEquals(listOf(listOf(256), listOf(64)), combo.bands.map { it.ulQam })
+        // The same band without the -v1430 256-QAM statement stays at the phone's 64-QAM.
+        assertEquals(256, combo.bands[0].ulQam.single())
+        assertEquals(64, combo.bands[1].ulQam.single())
+
+        val no256 = node(
+            "ueCapabilityRAT-Container",
+            leaf("ue-Category", "13"),
+            node(
+                "rf-Parameters",
+                node("supportedBandListEUTRA", node("[0]", leaf("bandEUTRA", "1")), node("[1]", leaf("bandEUTRA", "3"))),
+                node("supportedBandCombination-r10", node("[0]", band(0, 1), band(1, 3))),
+            ),
+            node("supportedBandListEUTRA-v1250", node("[0]", leaf("ul-64QAM-r12", "supported")), node("[1]", leaf("ul-64QAM-r12", "supported"))),
+        )
+        val lteTree = node("UL-DCCH-Message", node("ueCapabilityRAT-ContainerList", node("[0]", leaf("rat-Type", "eutra"), no256)))
+        val lte = CapabilityCombos.of(lteTree)!!.lte!!.single()
+        assertEquals(listOf(64, 64), lte.bands.map { it.ulQam.single() })
+        // Two 20 MHz carriers at 64-QAM: about 147 Mbit/s, not 196 at 256-QAM.
+        assertEquals(147.0, com.efira.app.modem.qc.ComboRate.ulMbps(lte), 1.0)
+    }
+
+    @Test
+    fun nrCombinationsReadPusch256QamPerBand() {
+        fun leaf(name: String, value: String) = AsnNode(name, value, emptyList())
+        fun node(name: String, vararg children: AsnNode) = AsnNode(name, null, children.toList())
+        val capability = node(
+            "ue-CapabilityRAT-Container",
+            leaf("accessStratumRelease", "rel17"),
+            node(
+                "rf-Parameters",
+                node(
+                    "supportedBandListNR",
+                    node("[0]", leaf("bandNR", "3")),
+                    node("[1]", leaf("bandNR", "78"), leaf("pusch-256QAM", "supported")),
+                ),
+                node(
+                    "supportedBandCombinationList",
+                    node(
+                        "[0]",
+                        node(
+                            "bandList",
+                            node("[0]", node("nr", leaf("bandNR", "3"), leaf("ca-BandwidthClassDL-NR", "a"), leaf("ca-BandwidthClassUL-NR", "a"))),
+                            node("[1]", node("nr", leaf("bandNR", "78"), leaf("ca-BandwidthClassDL-NR", "a"), leaf("ca-BandwidthClassUL-NR", "a"))),
+                        ),
+                        leaf("featureSetCombination", "0"),
+                    ),
+                ),
+            ),
+            node(
+                "featureSets",
+                node("featureSetsDownlink", node("[0]", node("featureSetListPerDownlinkCC", leaf("[0]", "1")))),
+                node("featureSetsDownlinkPerCC", node("[0]", leaf("maxNumberMIMO-LayersPDSCH", "oneLayer"))),
+                node("featureSetsUplink", node("[0]", node("featureSetListPerUplinkCC", leaf("[0]", "1")))),
+                node("featureSetsUplinkPerCC", node("[0]")),
+            ),
+            node(
+                "featureSetCombinations",
+                node("[0]",
+                    node("[0]", node("[0]", node("nr", leaf("downlinkSetNR", "1"), leaf("uplinkSetNR", "1")))),
+                    node("[1]", node("[0]", node("nr", leaf("downlinkSetNR", "1"), leaf("uplinkSetNR", "1"))))
+                ),
+            ),
+        )
+        val tree = node("UL-DCCH-Message", node("ueCapabilityRAT-ContainerList", node("[0]", leaf("rat-Type", "nr"), capability)))
+        val combo = CapabilityCombos.of(tree)!!.nrca!!.single()
+        assertEquals(3 to listOf(64), combo.bands.first { it.band == 3 }.let { it.band to it.ulQam })
+        assertEquals(78 to listOf(256), combo.bands.first { it.band == 78 }.let { it.band to it.ulQam })
     }
 
     @Test

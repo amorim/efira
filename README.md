@@ -38,17 +38,21 @@ A mobile network monitor for Android that reads straight from the modem.
 
 ## What it reads
 
-| With | Efira reads |
-|---|---|
-| **Root** | The modem's own diagnostics on Qualcomm, Samsung Exynos, Google Tensor and MediaTek |
-| **Shizuku** | More modem data and band locking, without root |
-| **Neither** | What Android reports, through [NetMonster Core](https://github.com/mroczis/netmonster-core) |
+| With | On | Efira reads |
+|---|---|---|
+| **Root** | Qualcomm, Samsung Exynos, Google Tensor, MediaTek; UNISOC(?) | The modem's own diagnostics |
+| **Shizuku**, no root | Samsung with Exynos or Snapdragon, UNISOC, MediaTek phones with a built-in modem logger (Xiaomi, vivo, Samsung) | The modem's own log, live: carriers, speeds, signalling and calls |
+| | Other phones | The carriers in use and radio events |
+| **Neither** | Any phone | What Android reports, through [NetMonster Core](https://github.com/mroczis/netmonster-core) |
+
+Shizuku also gives network type, band and channel locks without root. Reading the log without root keeps the phone's own
+logger running, so it uses more battery and storage.
 
 ## Features
 
 - Serving and neighbour cells for 2G, 3G, LTE and 5G NSA and SA, with every aggregated carrier on its own row.
-- With root, each carrier's configuration: bandwidth, bandwidth parts, TDD pattern, SSB, MIMO layers, modulation, MCS,
-  BLER and throughput.
+- With root or the modem's log, each carrier's configuration: bandwidth, bandwidth parts, TDD pattern, SSB, MIMO
+  layers, modulation, MCS, BLER and throughput.
 - LTE, NR and WCDMA RRC and NAS messages decoded field by field; handovers, radio link failures and RACH as events.
 - Charts, session recording and playback.
 - A map of the drive coloured by level or cell, with your own cell files ([CSV or CLF](android/docs/cell-file.md)) and
@@ -78,7 +82,7 @@ cell IDs masked, locations removed and dates shifted.
 
 ## Build it
 
-You need JDK 21, the Android SDK with platform 37, and the NDK, which builds the root helpers.
+You need JDK 21, the Android SDK with platform 37, and the NDK, which builds the modem helpers.
 
 ```bash
 git clone https://github.com/reyzzxx/efira.git
@@ -95,7 +99,7 @@ satellite imagery is only in official builds; the other base maps work in any bu
 | Path | Contents |
 |---|---|
 | [`android/app`](android/app) | The app: Kotlin, Jetpack Compose, MapLibre |
-| [`android/modemd`](android/modemd) | Root helpers in C that read each modem family's diagnostics |
+| [`android/modemd`](android/modemd) | Helpers in C that read each modem family's diagnostics, as root or through Shizuku |
 | [`android/docs`](android/docs) | File formats: cell files, TDD frames in peak rates |
 | [`android/tools/asn1`](android/tools/asn1) | The 3GPP RRC schemas used by the signalling decoder |
 | [`viewer`](viewer) | The web log viewer: a small Java service and its page |

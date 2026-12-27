@@ -13,7 +13,7 @@ JDK 21, the Android SDK with platform 37 and the NDK. The SDK comes from `ANDROI
 ./gradlew assembleRelease      # unsigned without a key
 ```
 
-The root helpers in [`modemd/`](modemd) are built with the NDK as part of every build (the `buildModemd` task) and go
+The modem helpers in [`modemd/`](modemd) are built with the NDK as part of every build (the `buildModemd` task) and go
 into the APK's assets.
 
 - **Debug builds** are their own app, `com.efira.app.debug`, so they install beside an official build.

@@ -61,7 +61,11 @@ internal class AndroidExtras(private val context: Context) {
     private val ratesShown = HashMap<Int, AndroidRates>()
     private val linksShown = HashMap<Int, List<DataLink>>()
     private val events = AndroidEvents()
-    private var traffic: LongArray? = null
+
+    /** Everything is to be logged again: a new log began. */
+    @Volatile
+    private var again = false
+    private val traffic = TrafficMeter.forAndroid(Build.VERSION.SDK_INT)
 
     class Sim(val subscriptionId: Int, val slot: Int, val primary: RadioCell?)
 
@@ -83,6 +87,12 @@ internal class AndroidExtras(private val context: Context) {
         val links = runCatching { links() }.getOrDefault(emptyMap())
         val rates = rates(links)
         val logs = ArrayList<QcLogRaw>()
+        if (again) {
+            again = false
+            networkShown.clear()
+            ratesShown.clear()
+            linksShown.clear()
+        }
         val out = HashMap<Int, AndroidNetwork>()
         for (sim in sims) {
             val own = manager.createForSubscriptionId(sim.subscriptionId)
@@ -103,6 +113,11 @@ internal class AndroidExtras(private val context: Context) {
         return out
     }
 
+    /** A new log began: the next reading logs the state again, changed or not. */
+    fun logBegan() {
+        again = true
+    }
+
     /** Unregisters the listeners and forgets what was logged, so the next reading logs everything again. */
     fun stop() {
         val manager = telephony
@@ -116,7 +131,7 @@ internal class AndroidExtras(private val context: Context) {
         ratesShown.clear()
         linksShown.clear()
         events.forget()
-        traffic = null
+        traffic.clear()
     }
 
     // ── The network ─────────────────────────────────────────────────────
@@ -190,9 +205,11 @@ internal class AndroidExtras(private val context: Context) {
         val facts = bundle?.let { b ->
             val nr = b.getIntArray("carrier_nr_availabilities_int_array")
             fun flag(key: String) = if (b.containsKey(key)) b.getBoolean(key) else null
+            // A Galaxy's own IMS service doesn't go by these: calls run over VoLTE where the config has "false" (Exynos 2400).
+            fun ims(key: String) = flag(key)?.takeIf { it || !Build.MANUFACTURER.equals("samsung", ignoreCase = true) }
             CarrierFacts(
                 nsa = nr?.let { 1 in it }, sa = nr?.let { 2 in it },
-                volte = flag("carrier_volte_available_bool"), vonr = flag("vonr_enabled_bool"), vowifi = flag("carrier_wfc_ims_available_bool"),
+                volte = ims("carrier_volte_available_bool"), vonr = ims("vonr_enabled_bool"), vowifi = ims("carrier_wfc_ims_available_bool"),
             )
         // MIUI returns an empty config to apps; report nothing then.
         }?.takeIf { it != CarrierFacts() }
@@ -282,22 +299,13 @@ internal class AndroidExtras(private val context: Context) {
     }
 
     /**
-     * Mobile data throughput since the last reading, attributed to the data SIM (the other SIM's IMS traffic is small),
-     * plus Android's link estimate for that SIM.
+     * Mobile data throughput of the last seconds ([TrafficMeter]), attributed to the data SIM (the other SIM's IMS traffic
+     * is small), plus Android's link estimate for that SIM.
      */
     private fun rates(links: Map<Int, List<DataLink>>): Map<Int, AndroidRates> {
         val data = dataSubscription() ?: return emptyMap()
-        val now = SystemClock.elapsedRealtime()
-        val rx = TrafficStats.getMobileRxBytes()
-        val tx = TrafficStats.getMobileTxBytes()
-        val before = traffic
-        traffic = if (rx >= 0 && tx >= 0) longArrayOf(now, rx, tx) else null
-        val (down, up) = if (before != null && rx >= before[1] && tx >= before[2] && now > before[0]) {
-            val seconds = (now - before[0]) / 1000.0
-            ((rx - before[1]) * 8 / 1000.0 / seconds).toInt() to ((tx - before[2]) * 8 / 1000.0 / seconds).toInt()
-        } else {
-            null to null
-        }
+        val rate = traffic.rate(SystemClock.elapsedRealtime(), TrafficStats.getMobileRxBytes(), TrafficStats.getMobileTxBytes())
+        val (down, up) = rate?.first to rate?.second
         // A per-technology table value is not a link estimate (X52: "30 / 15 Mbit/s" on any LTE cell).
         val estimate = connectivity?.let { manager -> estimateOf(manager, data) }?.takeUnless { (down, up) -> isTableEstimate(down, up, table(data)) }
         if (links[data].isNullOrEmpty() && down == null) return emptyMap()

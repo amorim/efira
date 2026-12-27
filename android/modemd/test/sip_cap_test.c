@@ -1,7 +1,8 @@
 /*
  * sip_cap_test.c: host unit tests for sip_cap.h — AES-128/192/256-CBC, RFC 3686 AES-CTR, RFC 4106 AES-GCM,
  * DES/3DES-CBC, NETLINK_XFRM SA parsing, classic BPF filter, IPv4/IPv6 fragmentation, ESP transport & nested
- * NAT-T tunnel decryption, NULL-ESP heuristic fallback, TCP stream reassembly, and deduplication.
+ * NAT-T tunnel decryption, NULL-ESP heuristic fallback, TCP stream reassembly, deduplication,
+ * and the SIM of a message by the phone's address.
  *
  * Runs on the computer:
  *   cc -Wall -Wextra -o /tmp/sip_cap_test android/modemd/test/sip_cap_test.c && /tmp/sip_cap_test
@@ -123,15 +124,17 @@ static int failures = 0;
 /* ── Captured SIP callback recorder ───────────────────────────────────────────────────────────────────────── */
 
 #define CAP_MAX 32
-struct cap_msg { int uplink; int len; uint8_t data[4096]; };
+struct cap_msg { int sim; int ago_ms; int uplink; int len; uint8_t data[4096]; };
 static struct cap_msg cap_msgs[CAP_MAX];
 static int cap_n = 0;
 
 static void cap_reset(void) { cap_n = 0; }
 
-static void on_sip_record(int uplink, const uint8_t *msg, int len) {
+static void on_sip_record(int sim, int uplink, const uint8_t *msg, int len, int ago_ms) {
     if (cap_n >= CAP_MAX) return;
     struct cap_msg *m = &cap_msgs[cap_n++];
+    m->sim = sim;
+    m->ago_ms = ago_ms;
     m->uplink = uplink;
     m->len = len > (int)sizeof m->data ? (int)sizeof m->data : len;
     memcpy(m->data, msg, (size_t)m->len);
@@ -786,10 +789,88 @@ static void test_packet_pipeline(void) {
     CHECK(cap_n == 0, "malformed packets ignored");
 
     /* JSON diagnostic summary */
-    char json[256];
+    char json[512];
     size_t jn = sip_cap_put_json(&c, json, sizeof json);
     CHECK(jn > 0 && strstr(json, "\"sip_cap\":{\"on\":false,") && strstr(json, "\"dec\":") && strstr(json, "\"sip\":"),
           "diagnostic JSON formatted: %s", json);
+}
+
+/* ── The SIM of a message, and a packet its SA does not open ──────────────────────────────────────────────── */
+
+/* The registry's lines as Android 17 prints them, shortened; the history at the end names no phone this way. */
+static const char REGISTRY[] =
+    "  Phone Id=0\n"
+    "    mPreciseDataConnectionStates={}\n"
+    "  Phone Id=1\n"
+    "    mPreciseDataConnectionStates={Pair{1 [ApnSetting] Web, 7490}=PreciseDataConnectionState: state: 2, link properties: "
+    "{InterfaceName: rmnet_data7 LinkAddresses: [ 100.64.0.10/30,2001:db8:1:2:aa:bb:cc:dd/64 ] DnsAddresses: [ /192.0.2.53 ] MTU: 1500}, "
+    "Pair{1 [ApnSetting] IMS, 7491}=PreciseDataConnectionState: state: 2, link properties: "
+    "{InterfaceName: rmnet_data9 LinkAddresses: [ 2001:db8:7:8:1:2:3:4/64 ] DnsAddresses: [ ] MTU: 1280}}\n"
+    "2026-01-01T00:00:00 - notifyDataConnection: link properties: {LinkAddresses: [ 2001:db8:9:9::1/64 ]}\n";
+
+static void test_sims(void) {
+    struct sip_link links[SIP_LINKS];
+    int n = sip_links_parse(links, SIP_LINKS, REGISTRY);
+    CHECK(n == 3 && links[0].sim == 2 && links[0].family == AF_INET && links[0].addr[3] == 10 &&
+          links[1].family == AF_INET6 && links[2].sim == 2, "the second slot's three addresses, none from the history (%d)", n);
+    n = sip_links_parse(links, SIP_LINKS,
+        "Phone Id=0\n  mPreciseDataConnectionState={ LinkAddresses: [192.0.2.1/30,] }\nPhone Id=1\n"
+        "  mPreciseDataConnectionState={ LinkAddresses: [] LinkAddresses: [2001:db8::5/64,192.0.2.9/30] }");
+    CHECK(n == 3 && links[0].sim == 1 && links[1].sim == 2 && links[2].sim == 2, "an older form, both slots (%d)", n);
+    CHECK(sip_links_parse(links, 1, REGISTRY) == 1 && sip_links_parse(links, SIP_LINKS, "") == 0, "no room, no text");
+
+    static struct sip_cap c;
+    sip_cap_init(&c, on_sip_record);
+    const char req[] = "OPTIONS sip:a@b SIP/2.0\r\nContent-Length: 0\r\n\r\n";
+    const char res[] = "SIP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n";
+    /* The same /64 as the registry's, another host part. */
+    uint8_t ue[16] = { 0x20,0x01,0x0d,0xb8,0,7,0,8, 9,9,9,9,9,9,9,9 }, net[16] = { 0x20,0x01,0x0d,0xb8,0xff,0xff };
+    uint8_t other[16] = { 0x20,0x01,0x0d,0xb8,0,0x55 };
+    uint8_t udp[512], pkt[1024], esp[1024], tcp[1024];
+
+    /* Messages that wait for the registry come in their order, with their SIM and how long they waited. */
+    cap_reset();
+    sip_hold(&c, AF_INET6, ue, 1, (const uint8_t *)req, (int)strlen(req), 1000);
+    sip_hold(&c, AF_INET6, ue, 0, (const uint8_t *)res, (int)strlen(res), 1100);
+    c.links_text = malloc(sizeof REGISTRY + 1);
+    memcpy(c.links_text, REGISTRY, sizeof REGISTRY - 1);
+    c.links_len = sizeof REGISTRY - 1;
+    sip_links_done(&c, 1250);
+    CHECK(cap_n == 2 && c.held_n == 0 && c.links_n == 3 && cap_msgs[0].sim == 2 && cap_msgs[0].ago_ms == 250 &&
+          cap_msgs[0].uplink == 1 && cap_msgs[1].sim == 2 && cap_msgs[1].ago_ms == 150 && cap_msgs[1].uplink == 0,
+          "held messages: %d, SIM %d, %d ms", cap_n, cap_msgs[0].sim, cap_msgs[0].ago_ms);
+
+    /* The phone's address is the source of what it sends and the destination of what it gets. */
+    cap_reset();
+    int ulen = build_udp(udp, 5060, 5060, (const uint8_t *)req, (int)strlen(req));
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, ue, net, IPPROTO_UDP, udp, ulen), 1, 5000);
+    ulen = build_udp(udp, 5060, 5060, (const uint8_t *)res, (int)strlen(res));
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, net, ue, IPPROTO_UDP, udp, ulen), 0, 5100);
+    CHECK(cap_n == 2 && cap_msgs[0].sim == 2 && cap_msgs[1].sim == 2 && c.sip_guess == 0 && c.sip_down == 1,
+          "both directions of SIM 2");
+    /* An address the registry has not: the only SIM with a connection, the first where both have one. */
+    cap_reset();
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, net, other, IPPROTO_UDP, udp, ulen), 0, 6000);
+    c.links[0].sim = 1;
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, net, other, IPPROTO_UDP, udp, ulen), 0, 7000);
+    CHECK(cap_n == 2 && cap_msgs[0].sim == 2 && cap_msgs[1].sim == 1 && c.sip_guess == 2, "a guess (%ld)", c.sip_guess);
+
+    /* Downlink TCP in AES-CBC. */
+    cap_reset();
+    static const uint8_t key[16] = { 9,8,7,6,5,4,3,2,1 }, wrong[16] = { 1 }, iv[16] = { 3 };
+    sip_sa_put(&c, 0x51, AF_INET6, ue, SIP_ALG_AES_CBC, key, 16, 12);
+    int tl = build_tcp(tcp, 6000, 6200, 100, 0x18, (const uint8_t *)res, (int)strlen(res));
+    int el = build_esp(esp, 0x51, 1, SIP_ALG_AES_CBC, key, 16, iv, 12, IPPROTO_TCP, tcp, tl);
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, net, ue, IPPROTO_ESP, esp, el), 0, 8000);
+    CHECK(cap_n == 1 && cap_msgs[0].sim == 2 && cap_msgs[0].len == (int)strlen(res) &&
+          memcmp(cap_msgs[0].data, res, strlen(res)) == 0 && c.esp_dec == 1 && c.esp_bad == 0,
+          "downlink TCP: %d messages, bad %ld", cap_n, c.esp_bad);
+    /* The wrong key gives nothing, and says so. */
+    cap_reset();
+    sip_sa_put(&c, 0x51, AF_INET6, ue, SIP_ALG_AES_CBC, wrong, 16, 12);
+    sip_cap_feed(&c, pkt, build_ipv6(pkt, net, ue, IPPROTO_ESP, esp, el), 0, 9000);
+    CHECK(cap_n == 0 && c.esp_dec == 1 && c.esp_bad == 1 && c.bad[0] == SIP_ALG_AES_CBC && c.bad[1] == 12 && c.bad[2] == el,
+          "a wrong key: %d messages, bad %ld", cap_n, c.esp_bad);
 }
 
 /* ── 4. Classic BPF VM to verify sip_build_bpf() ──────────────────────────────────────────────────────────── */
@@ -912,6 +993,7 @@ int main(void) {
     test_crypto_vectors();
     test_xfrm_parser();
     test_packet_pipeline();
+    test_sims();
     test_bpf_filter();
     printf("%s\n", failures ? "FAILED" : "ok");
     return failures != 0;

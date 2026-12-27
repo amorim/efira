@@ -66,10 +66,10 @@ import org.json.JSONObject;
  */
 public final class Iphone {
     static final byte[] MAGIC = "EFIRADG1".getBytes(StandardCharsets.US_ASCII);
-    /** The meta: a track's fixes make it long, a fix a second for hours. */
+    /** The meta: a track's fixes make it long, up to two a second for hours. */
     static final int MAX_META = 16 << 20;
-    /** A fix a second for 48 hours: more is not a track of the archives' time. */
-    static final int MAX_PLACES = 172_800;
+    /** Two fixes a second (the page keeps them 500 ms apart) for 48 hours: more is not a track of the archives' time. */
+    static final int MAX_PLACES = 345_600;
     /** The trace unpacked: the plain logs of a sysdiagnose's four minutes are some 170 MB. */
     static final int MAX_TRACE = 512 << 20;
     /** Under nginx's 120 s for the request, so the page is told why (EFIRA_MLOG_TRACE_SECONDS where there is no nginx). */

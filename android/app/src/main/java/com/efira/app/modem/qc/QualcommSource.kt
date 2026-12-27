@@ -10,14 +10,20 @@ import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
 import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
+import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SimSlots
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.json.JSONObject
 import java.io.IOException
+
+/** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
+internal const val DIAG_HELPER_VERSION = "efira-147"
 
 /**
  * Reads a Qualcomm modem with root. Each second, one round of QMI requests per SIM goes through the QMI helper
@@ -33,9 +39,9 @@ class QualcommSource(
     private val context: Context,
     /**
      * Whether the DIAG helper also reads the phone's own modem in memory-device mode (off by default). An external
-     * modem is always read that way, since its DCI logs don't name the SIM. The SoC's modem names it over DCI too
-     * (Snapdragon 750G: same logs for both SIMs either way), so off lets other diagnostic apps read alongside. A helper
-     * running with the other choice is restarted.
+     * modem is always read that way, and without DCI: its DCI logs don't name the SIM. The SoC's modem names it over
+     * DCI too (Snapdragon 750G: same logs for both SIMs either way), so off lets other diagnostic apps read alongside.
+     * A helper running with the other choice is restarted.
      */
     private val memoryDevice: () -> Boolean = { false },
     /**
@@ -47,7 +53,7 @@ class QualcommSource(
     private val qmi = RootHelper(context, asset = "modem/efira-qmid", process = "efira-qmid", socketName = "efira_qmi", version = QMI_HELPER_VERSION)
     private val pipe = QmiPipe { line -> qmi.request(line) }
     private val nrLists = NrListsMemory(context)
-    private val modem = QmiControl(pipe, journal = { sim, text -> com.efira.app.modem.ModemJournal.add(text, sim - 1) }, known = nrLists.get(), keep = nrLists::put)
+    private val modem = QmiControl(pipe, journal = { sim, text -> com.efira.app.modem.ModemJournal.add(text, sim - 1) }, known = nrLists.get(), keep = nrLists::put, lteLocks = LteLockMemory(context))
 
     private fun simClient(sim: Int, sure: Boolean = false) = QmiControl.simClient(sim, sure)
 
@@ -77,6 +83,17 @@ class QualcommSource(
     /** The helper found the modem missing from the kernel's DIAG driver (modemd/efira-diagd.c modem_probe). */
     private var diagAbsent = false
     private val diagWatch = DiagWatch()
+    private val carrierWatch = CarrierWatch()
+    private val stallWatch = StallWatch()
+    private val traffic = com.efira.app.modem.TrafficMeter.forAndroid(Build.VERSION.SDK_INT)
+    /** Mobile data received as of this round, kbit/s, and whether a SIM was on LTE or NR in the last one. */
+    private var receivedKbps: Int? = null
+    private var onCell = false
+    private var diagDci = true
+
+    /** SIMs whose carriers are not coming though the helper answers, by slot; [diagProblem] is null then. */
+    val carrierGaps: StateFlow<Map<Int, CarrierGap>> get() = gaps
+    private val gaps = MutableStateFlow<Map<Int, CarrierGap>>(emptyMap())
     private val logsRetry = LogsRetry()
 
     /**
@@ -86,16 +103,12 @@ class QualcommSource(
     @Volatile
     var onLogs: ((List<QcLogRaw>) -> Unit)? = null
     private var signallingSince = 0L
-    private var combosSince = 0L
+    private val combos = ComboDrain { since -> diag.request(JSONObject().put("cmd", "combos").put("since", since)) }
 
     /** Raw DIAG, every log and event as the modem sent it, while [rawDiag] asks for it. */
     @Volatile
     var onDiag: ((com.efira.app.modem.log.DiagRecord) -> Unit)? = null
     private val rawStream = RawStream(com.efira.app.modem.log.DiagRecord.QUALCOMM)
-
-    /** Logs the kernel dropped before the helper at the last check (-1 unknown), and when combo logs last came. */
-    private var droppedLogs = -1
-    private var combosAt = 0L
 
     /** The helper's last status for memory-device mode, for the journal. */
     private var diagMd = "off"
@@ -313,10 +326,10 @@ class QualcommSource(
     /** What the modem reports for a path; null if nothing is there. */
     fun efsStat(path: String): EfsStat? {
         diag.ensure()
-        val reply = diag.request(JSONObject().put("cmd", "efs_stat").put("path", path))
+        val reply = filesRequest(JSONObject().put("cmd", "efs_stat").put("path", path))
         if (!reply.optBoolean("ok")) {
             if (reply.optInt("errno") == 2) return null
-            throw EfsFailure(reply.optString("error", "refused"), reply.optInt("errno"))
+            throw EfsFailure.of(reply)
         }
         return EfsStat(reply.optInt("mode"), reply.optInt("size", -1), reply.optLong("mtime"), reply.optString("link").ifEmpty { null })
     }
@@ -365,11 +378,28 @@ class QualcommSource(
         return EfsSpace(block * reply.optLong("blocks"), block * reply.optLong("avail"))
     }
 
+    private val files = FilesWatch(android.os.SystemClock::elapsedRealtime)
+
+    /** The modem doesn't answer requests for its files ([FilesWatch]): the locks kept there are not read for now. */
+    val filesAway: Boolean get() = files.away
+
+    /** A file system request to the helper, its outcome noted for [filesAway]. */
+    private fun filesRequest(body: JSONObject): JSONObject {
+        val reply = diag.request(body)
+        if (reply.optBoolean("silent")) files.unanswered() else files.answered()
+        return reply
+    }
+
+    /** Fails at once while [filesAway], for what is read along with a SIM's state. */
+    private fun requireFiles() {
+        if (filesAway) throw EfsFailure("open", 0, silent = true)
+    }
+
     /** A file system request that answers "ok" or throws with the modem's errno. */
     private fun efsAsk(body: JSONObject): JSONObject {
         diag.ensure()
-        val reply = diag.request(body)
-        if (!reply.optBoolean("ok")) throw EfsFailure(reply.optString("error", "refused"), reply.optInt("errno"))
+        val reply = filesRequest(body)
+        if (!reply.optBoolean("ok")) throw EfsFailure.of(reply)
         return reply
     }
 
@@ -601,6 +631,7 @@ class QualcommSource(
         while (System.currentTimeMillis() < until) {
             val back = runCatching { qmiRead(listOf("02:002D")).firstOrNull()?.ok == true }.getOrDefault(false)
             if (back) {
+                files.reset()
                 onStage(RestartStage.REATTACHING)
                 // It may also have forgotten the DIAG helper's log subscriptions (seen on an SM8550); the helper
                 // also resubscribes by itself after a few seconds of silence.
@@ -694,6 +725,7 @@ class QualcommSource(
      * only by [lteChannelItem].
      */
     fun lteChannels(slot: Int = 0): List<Int> {
+        requireFiles()
         val item = efsRead(channelItem(slot), 64)?.takeIf { it.size >= 36 } ?: return emptyList()
         return listOf(u32(item, 28), u32(item, 32)).filter { it != NO_CHANNEL && it in 0..262_143 }.distinct()
     }
@@ -732,7 +764,10 @@ class QualcommSource(
     private val lteBlacklist = LteBlacklist(items)
 
     /** The LTE channels the SIM in [slot] must not camp on; null where the firmware has no such list, or it isn't known. */
-    fun lteBlocked(slot: Int): List<Int>? = runCatching { lteBlacklist.held(slot) }.getOrNull()
+    fun lteBlocked(slot: Int): List<Int>? = runCatching {
+        requireFiles()
+        lteBlacklist.held(slot)
+    }.getOrNull()
 
     /** Writes [lteBlocked], read at the modem's start: the caller restarts it. */
     fun lteBlockItem(slot: Int, channels: List<Int>): String? = synchronized(controlLock) {
@@ -744,7 +779,10 @@ class QualcommSource(
     }
 
     /** The GSM and 3G locks of the SIM in [slot]; throws when the modem's files can't be read. */
-    internal fun olderHeld(slot: Int): OlderLocks.Held = olderLocks.held(slot)
+    internal fun olderHeld(slot: Int): OlderLocks.Held {
+        requireFiles()
+        return olderLocks.held(slot)
+    }
 
     /** Outcome of [gsmLock]: [read] false where the modem takes what was written only at its next start. */
     class GsmLockResult(val read: Boolean, val error: String?)
@@ -970,10 +1008,10 @@ class QualcommSource(
             val body = JSONObject().put("cmd", "efs_read").put("path", path).put("max", minOf(max - out.size(), READ_PIECE))
             if (out.size() > 0) body.put("at", out.size())
             if (listed != null && listed >= 0) body.put("size", listed)
-            val reply = diag.request(body)
+            val reply = filesRequest(body)
             if (!reply.optBoolean("ok")) {
                 if (reply.optInt("errno") == 2 && out.size() == 0) return null
-                throw EfsFailure(reply.optString("error", "refused"), reply.optInt("errno"))
+                throw EfsFailure.of(reply)
             }
             val piece = hexToBytes(reply.optString("hex"))
             out.write(piece)
@@ -1025,8 +1063,8 @@ class QualcommSource(
     /**
      * Restores a PLMN lock the app set when the modem forgets it: a radio restart (airplane mode) keeps manual
      * selection but drops the network, and the SIM returns home. Checked every [PLMN_LOOK_MS] per SIM with an app
-     * lock, restored at most every [PLMN_AGAIN_MS], dropped when something else changed the selection. Never fails
-     * the reading.
+     * lock, restored at most every [PLMN_AGAIN_MS], dropped when something else changed the selection
+     * ([PlmnKeeper.gone]). Never fails the reading.
      */
     private fun keepPlmnLocks() {
         for (slot in 0..1) {
@@ -1036,13 +1074,15 @@ class QualcommSource(
             plmnLookedAt[slot] = now
             runCatching {
                 val answer = pipe.ask(QmiService.NAS, QmiSelection.REQUEST, simClient(slot + 1), waitMs = ROUND_WAIT_MS).reply ?: return@runCatching
-                when (PlmnKeeper.held(lock, answer)) {
+                val held = PlmnKeeper.held(lock, answer)
+                when (held) {
                     PlmnKeeper.Held.FORGOTTEN -> if (now - (plmnPutBackAt[slot] ?: 0L) >= PLMN_AGAIN_MS) {
                         plmnPutBackAt[slot] = now
-                        val failure = control(slot) { held -> QmiForcing.requests(com.efira.app.modem.ForcingCommand.LockPlmn(lock.mcc, lock.mnc, lock.mncDigits), held) }.second
+                        val failure = control(slot) { state -> QmiForcing.requests(com.efira.app.modem.ForcingCommand.LockPlmn(lock.mcc, lock.mnc, lock.mncDigits), state) }.second
                         com.efira.app.modem.ModemJournal.add("PLMN lock $lock put back: the modem had forgotten the network (a radio restart)" + (failure?.let { " — $it" } ?: ""), slot)
                     }
-                    PlmnKeeper.Held.CHANGED -> {
+                    // Not the lock of a change made while the modem was asked.
+                    PlmnKeeper.Held.CHANGED -> if (PlmnKeeper.gone(held, plmnLocks.age(slot)) && plmnLocks.get(slot) == lock) {
                         plmnLocks.set(slot, null)
                         com.efira.app.modem.ModemJournal.add("PLMN lock $lock no longer kept: the selection was changed elsewhere", slot)
                     }
@@ -1078,44 +1118,13 @@ class QualcommSource(
             for (log in fresh) remember(log)
             if (fresh.isNotEmpty()) listener(fresh)
             if (!diagNoLogs) {
-                combos(listener)
+                combos.drain(System.currentTimeMillis()).takeIf { it.isNotEmpty() }?.let(listener)
                 val level = rawDiag()
                 rawStream.pull(diag, level > 0, all = level >= 2, sink = onDiag)
             }
         } catch (_: Exception) {
             // The statistics request reports helper problems; this one just waits for the next round.
         }
-    }
-
-    /**
-     * Band combination logs the helper has kept since the last one seen here. They have their own ring (a flagship
-     * modem writes several hundred packets at once, which overran the signalling ring), read one reply at a time until
-     * empty and passed on as one batch, since the lists are rebuilt from each.
-     */
-    private fun combos(listener: (List<QcLogRaw>) -> Unit) {
-        val fresh = ArrayList<QcLogRaw>()
-        var dropped = -1
-        for (turn in 0 until COMBO_REPLIES) {
-            val reply = diag.request(JSONObject().put("cmd", "combos").put("since", combosSince))
-            val raw = reply.optJSONArray("msgs") ?: break
-            for (index in 0 until raw.length()) {
-                val item = raw.optJSONObject(index) ?: continue
-                val payload = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: continue
-                // This ring has its own sequence numbers, separate from the signalling ring's.
-                fresh += QcLogRaw(COMBO_NUMBERS + item.optLong("n"), item.optLong("t"), item.optInt("sim", 1), item.optInt("code"), payload)
-            }
-            combosSince = reply.optLong("last", combosSince)
-            dropped = reply.optInt("dropped", -1)
-            if (!reply.optBoolean("more")) break
-        }
-        val now = System.currentTimeMillis()
-        if (fresh.isNotEmpty()) combosAt = now
-        // Logs the kernel dropped before the helper read them, while lists were arriving: why a list comes out short.
-        if (dropped > droppedLogs && droppedLogs >= 0 && now - combosAt < DROPS_NEAR_MS) {
-            com.efira.app.modem.ModemJournal.add("Combination lists: the kernel dropped ${dropped - droppedLogs} logs on the way (DCI, $dropped since the helper began)")
-        }
-        if (dropped >= 0) droppedLogs = dropped
-        if (fresh.isNotEmpty()) listener(fresh)
     }
 
     /** The DIAG helper's reply for a SIM (1 or 2) as is; null if unreadable, without failing the round. */
@@ -1146,6 +1155,7 @@ class QualcommSource(
             val md = reply.optString("md", "off")
             if (md != diagMd && md != "starting") com.efira.app.modem.ModemJournal.add("DIAG memory device: $md")
             if (md != "starting") diagMd = md
+            diagDci = reply.optString("route", "dci") == "dci"
             reply.optJSONObject("nr_modem")?.let { beside ->
                 val state = beside.optString("md")
                 if (state != diagNrModem && state != "starting") {
@@ -1174,7 +1184,8 @@ class QualcommSource(
                 diagProblem?.let { com.efira.app.modem.ModemJournal.add("DIAG back (it was: $it)") }
                 diagProblem = null
             }
-            line
+            // Marked in the line itself, so a log and its viewers know it too.
+            if (stalled()) reply.put("stalled", 1).toString() else line
         } catch (failure: Exception) {
             // No vendor libdiag, a layout the helper doesn't know, or the helper gone: retried later.
             val problem = failure.message ?: failure.javaClass.simpleName
@@ -1188,6 +1199,17 @@ class QualcommSource(
             diagAbsent = false
             null
         }
+    }
+
+    /** Whether the DIAG stream stands still under a transfer ([StallWatch]); its beginning and end go to the journal. */
+    private fun stalled(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val before = stallWatch.stalled
+        val lasted = stallWatch.lasted(now)
+        val stalled = stallWatch.round(now, diagQuiet, receivedKbps, onCell)
+        if (stalled && !before) com.efira.app.modem.ModemJournal.add("DIAG stalled: no log for ${diagQuiet} ms while $receivedKbps kbit/s came in ($diagLogs logs before)")
+        if (!stalled && before) com.efira.app.modem.ModemJournal.add("DIAG goes on after $lasted ms without a log")
+        return stalled
     }
 
     /**
@@ -1236,8 +1258,26 @@ class QualcommSource(
         diagQuiet = null
     }
 
+    /** Updates [carrierGaps] from a round's SIMs; a change goes to the journal. */
+    private fun watchCarriers(sims: List<SimRadio>) {
+        val states = sims.map { sim ->
+            val rat = sim.primary?.rat
+            val diag = sim.diag?.takeIf { diagProblem == null }
+            // NB-IoT is LTE here and has figures of its own instead of carriers.
+            CarrierWatch.Sim(sim.slot, rat, diag?.let { if (rat == Rat.NR) it.nr.isNotEmpty() else it.carriers.isNotEmpty() || it.nbiot != null })
+        }
+        val found = carrierWatch.round(android.os.SystemClock.elapsedRealtime(), states, memoryDevice(), diagMd, diagDci)
+        val before = gaps.value
+        if (found == before) return
+        for ((slot, gap) in found) if (before[slot] != gap) {
+            com.efira.app.modem.ModemJournal.add("DIAG: no ${sims.firstOrNull { it.slot == slot }?.primary?.rat} carriers for SIM ${slot + 1}, $gap ($diagLogs logs so far, ${if (memoryDevice()) "memory device asked for" else "DCI"}, memory device: $diagMd)")
+        }
+        gaps.value = found
+    }
+
     /** One round for every SIM: raw (as a log stores it), then decoded the same way as a replayed log. */
     private fun read(): Reading {
+        receivedKbps = traffic.rate(android.os.SystemClock.elapsedRealtime(), android.net.TrafficStats.getMobileRxBytes(), android.net.TrafficStats.getMobileTxBytes())?.first
         val sims = ArrayList<QcSimRaw>()
         for (card in cards()) {
             val frames = try {
@@ -1265,7 +1305,10 @@ class QualcommSource(
             }.toMap()
             lastServing.putAll(serving)
         }
-        watchDiag(reading is Reading.Cells && reading.snapshot.sims.any { sim -> sim.primary?.rat.let { it == Rat.LTE || it == Rat.NR } })
+        val snapshot = (reading as? Reading.Cells)?.snapshot
+        onCell = snapshot != null && snapshot.sims.any { sim -> sim.primary?.rat.let { it == Rat.LTE || it == Rat.NR } }
+        watchDiag(onCell)
+        watchCarriers(snapshot?.sims.orEmpty())
         return reading
     }
 
@@ -1280,9 +1323,6 @@ class QualcommSource(
     private class Card(val subscriptionId: Int, val slot: Int, val carrier: String, val known: Boolean)
 
     private companion object {
-        /** modemd/efira-diagd.c HELPER_VERSION, bumped on every change; a running helper with another is replaced. */
-        const val DIAG_HELPER_VERSION = "efira-135"
-
         /** [diagProblem] while the modem is missing from the kernel's DIAG driver. */
         const val MODEM_OFF_DIAG = "the modem is not connected to the phone's DIAG driver, so no app can read its logs on this system; levels come from QMI"
 
@@ -1293,11 +1333,8 @@ class QualcommSource(
         const val WRITE_PIECE = 16_384
         const val HEX = "0123456789abcdef"
 
-        /** Drops counted within this long after combo logs arrived are attributed to them. */
-        const val DROPS_NEAR_MS = 30_000L
-
         /** modemd/efira-qmid.c VERSION, bumped the same way. */
-        const val QMI_HELPER_VERSION = "7"
+        const val QMI_HELPER_VERSION = "8"
 
         val ROUND = QmiReads.ROUND.map { QmiRequest(it.toInt(16)) }
 
@@ -1321,11 +1358,6 @@ class QualcommSource(
         val SIM_SWITCHES = setOf(0x00E7, 0x010B, 0x0118)
         val LOW_POWER_SWITCHES = setOf(0x00B0, 0x0158, 0x014B)
 
-        /** Combo log replies read per round (about 192 KB each): a flagship's whole burst in one or two. */
-        private const val COMBO_REPLIES = 48
-
-        /** Combo log sequence numbers start here, clear of the signalling ring's. */
-        private const val COMBO_NUMBERS = 1L shl 40
         const val DIAG_RETRY_MS = 30_000L
 
         /** Ping interval for a commands-only helper: sooner than its idle exit (watchdog, 15 s). */
@@ -1412,9 +1444,9 @@ class ModemDetails(
 /** The modem's license status: 0 present, above 0 absent, below 0 (an error) unknown. */
 internal fun licenseHeld(status: Int): Boolean? = if (status < 0) null else status == 0
 
-/** The modem failed to list or read a file system path: what failed, and its errno. */
-class EfsFailure(val what: String, val errno: Int) : IOException(
-    "$what failed: " + when (errno) {
+/** The modem failed to list or read a file system path: what failed, and its errno; [silent]: it sent no reply at all. */
+class EfsFailure(val what: String, val errno: Int, val silent: Boolean = false) : IOException(
+    if (silent) "the modem did not answer ($what)" else "$what failed: " + when (errno) {
         2 -> "nothing is there"
         13 -> "the modem does not allow it"
         17 -> "it is there already"
@@ -1424,7 +1456,12 @@ class EfsFailure(val what: String, val errno: Int) : IOException(
         39 -> "the folder is not empty"
         else -> "errno $errno"
     },
-)
+) {
+    internal companion object {
+        /** From the helper's answer. */
+        fun of(reply: JSONObject) = EfsFailure(reply.optString("error", "refused"), reply.optInt("errno"), reply.optBoolean("silent"))
+    }
+}
 
 /**
  * The modem's reply on the flash sync a commit started: [done] if nothing was left to sync, else a [token] to poll it

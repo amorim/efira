@@ -20,17 +20,29 @@ import com.efira.app.ui.theme.appColors
  * [RawDiag.ALL] on Qualcomm records hundreds of log kinds no page reads: up to 8 MB/s from the modem on a connection,
  * about 2 MB/s (7 GB an hour) even packed (X52). Hence the confirmation ([RawDiagAllDialog]) and the warning
  * while it is on ([RawDiagNote]). MediaTek's logger port gives about 6 MB/s, 90 % of it L1 (Dimensity 8400), about
- * 2 MB/s packed.
+ * 2 MB/s packed. UNISOC's log is 0.5 MB/s idle and 5–10 on a connection, 93 % of it the physical layer's trace points: packed up to
+ * 2.6 GB an hour, 16–200 MB without them (UMS9632).
  */
 
+/** Whose words the setting has. */
+internal enum class RawDiagMaker { QUALCOMM, MEDIATEK, UNISOC }
+
 @Composable
-internal fun RawDiagNote(level: RawDiag, mediatek: Boolean = false) {
+internal fun RawDiagNote(level: RawDiag, maker: RawDiagMaker, overShizuku: Boolean = false) {
     val colors = appColors
     val all = level == RawDiag.ALL
     val text = when (level) {
         RawDiag.OFF -> R.string.set_raw_diag_off_note
-        RawDiag.STANDARD -> if (mediatek) R.string.set_raw_diag_standard_note_mtk else R.string.set_raw_diag_standard_note
-        RawDiag.ALL -> if (mediatek) R.string.set_raw_diag_all_note_mtk else R.string.set_raw_diag_all_note
+        RawDiag.STANDARD -> when (maker) {
+            RawDiagMaker.QUALCOMM -> if (overShizuku) R.string.set_raw_diag_standard_note_log else R.string.set_raw_diag_standard_note
+            RawDiagMaker.MEDIATEK -> R.string.set_raw_diag_standard_note_mtk
+            RawDiagMaker.UNISOC -> R.string.set_raw_diag_standard_note_unisoc
+        }
+        RawDiag.ALL -> when (maker) {
+            RawDiagMaker.QUALCOMM -> if (overShizuku) R.string.set_raw_diag_all_note_log else R.string.set_raw_diag_all_note
+            RawDiagMaker.MEDIATEK -> R.string.set_raw_diag_all_note_mtk
+            RawDiagMaker.UNISOC -> R.string.set_raw_diag_all_note_unisoc
+        }
     }
     val tint = if (all) colors.amber else colors.mutedForeground
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
@@ -41,11 +53,17 @@ internal fun RawDiagNote(level: RawDiag, mediatek: Boolean = false) {
 
 /** Confirms [RawDiag.ALL]; [onRecord] turns it on. */
 @Composable
-internal fun RawDiagAllDialog(onRecord: () -> Unit, onDismiss: () -> Unit, mediatek: Boolean = false) {
+internal fun RawDiagAllDialog(onRecord: () -> Unit, onDismiss: () -> Unit, maker: RawDiagMaker, overShizuku: Boolean = false) {
     val colors = appColors
     SetDialog(
         stringResource(R.string.set_raw_diag_all_title),
-        description = stringResource(if (mediatek) R.string.set_raw_diag_all_description_mtk else R.string.set_raw_diag_all_description),
+        description = stringResource(
+            when (maker) {
+                RawDiagMaker.QUALCOMM -> R.string.set_raw_diag_all_description
+                RawDiagMaker.MEDIATEK -> R.string.set_raw_diag_all_description_mtk
+                RawDiagMaker.UNISOC -> R.string.set_raw_diag_all_description_unisoc
+            },
+        ),
         onDismiss = onDismiss,
         footer = {
             SetButton(stringResource(R.string.set_raw_diag_all_record), onRecord, Modifier.fillMaxWidth(), kind = BtnKind.PRIMARY)
@@ -53,11 +71,11 @@ internal fun RawDiagAllDialog(onRecord: () -> Unit, onDismiss: () -> Unit, media
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val lines = if (mediatek) {
-                listOf(R.string.set_raw_diag_all_size_mtk, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short)
-            } else {
+            val lines = when (maker) {
+                RawDiagMaker.MEDIATEK -> listOf(R.string.set_raw_diag_all_size_mtk, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short)
+                RawDiagMaker.UNISOC -> listOf(R.string.set_raw_diag_all_size_unisoc, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short)
                 // Over DCI, Qualcomm's everything can restart a modem (modemd/diag_raw.h); memory-device mode avoids it.
-                listOf(
+                RawDiagMaker.QUALCOMM -> if (overShizuku) listOf(R.string.set_raw_diag_all_restart, R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short) else listOf(
                     R.string.set_raw_diag_all_size, R.string.set_raw_diag_all_drops, R.string.set_raw_diag_all_dci,
                     R.string.set_raw_diag_all_phone, R.string.set_raw_diag_all_short,
                 )

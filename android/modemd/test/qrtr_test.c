@@ -422,6 +422,7 @@ int main(void) {
     items_by_number();
     prefixed = 0;
     alternate_subsystem();
+    no_reply();
     long_line();
     printf("scenes: %ld packets, %ld without an answer\n", qrtr.sent - sent_before, qrtr.sent - qrtr.answered - (sent_before - answered_before));
     assert(qrtr.sent - sent_before > 1000 && qrtr.sent - qrtr.answered - (sent_before - answered_before) < 20);

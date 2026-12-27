@@ -309,7 +309,8 @@ class NasLocation private constructor(
                 val serving = identity(u16())
                 val neighbours = list(u8()) { gsmIdentity()(u16()) }
                 end()
-                Gsm(serving, neighbours)
+                // Leaving GSM, a modem names an empty cell for a second: no identity, no network and channel 0.
+                if (serving.cellId == null && serving.network == null && serving.arfcn == 0) null else Gsm(serving, neighbours)
             }
             val cdma = reply.read(0x12) {
                 val sid = u16()
@@ -416,6 +417,10 @@ class NasAggregation private constructor(val primary: Carrier?, val secondary: L
         private const val TAKEN_AWAY = 0
         private const val ACTIVE = 2
 
+        /** In the 16-bit field: none, or a channel past it. */
+        private const val NO_EARFCN = 0xFFFF
+        private const val MAX_PCI = 503
+
         /** LTE's six bandwidths in the service's numbering, kHz. */
         private val WIDTHS_KHZ = listOf(1_400, 3_000, 5_000, 10_000, 15_000, 20_000)
 
@@ -424,7 +429,8 @@ class NasAggregation private constructor(val primary: Carrier?, val secondary: L
                 val pci = u16()
                 val earfcn = u16()
                 val width = WIDTHS_KHZ.getOrNull(i32())
-                Carrier(pci, reply.read(0x16) { u32().toInt() } ?: earfcn, nasLteBand(u16()), width)
+                // Without a PCell (LTE being lost, a change of cell) the fields are unfilled: −1 / 0, 0 / 0 or 0 / 65535.
+                Carrier(pci, reply.read(0x16) { u32().toInt() } ?: earfcn, nasLteBand(u16()), width).takeUnless { it.earfcn <= 0 || it.earfcn == NO_EARFCN || it.pci > MAX_PCI }
             }
             val secondary = reply.read(0x19) {
                 list(u8()) {

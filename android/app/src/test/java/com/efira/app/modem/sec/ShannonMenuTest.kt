@@ -225,4 +225,27 @@ class ShannonMenuTest {
         val partial = EngScreen(listOf(EngLine(1, "[SIM1] Network Setting")), 1, false)
         assertEquals(false, ShannonForcing.noBandPage(partial))
     }
+
+    /** A band list as an Exynos 5400 draws it in manual mode: every band it can take has a line, ticked or not. */
+    @Test
+    fun aBandListOffersMoreThanItTicks() {
+        fun page(vararg texts: String) = EngScreen(texts.mapIndexed { index, text -> EngLine(index + 1, text) }, 3, false)
+        val lte = page(
+            "Notice! Manual Mode is SET", "[SIM2] LTE", "LTE Band Selection", "-----------------------------", "1)set ALL", "-----------------------------",
+            "2)LTE_1", "3)LTE_2", "4)LTE_3[*]", "7)LTE_7[*]", "17)LTE_23", "34)LTE_255",
+        )
+        assertTrue(ShannonForcing.onList(lte, "LTE"))
+        assertEquals(setOf(1, 2, 3, 7, 23, 255), ShannonForcing.offeredBands(BandFamily.LTE, lte))
+        val nsa = page("[SIM2] NR NSA", "NSA Band Selection", "1)set ALL", "sub6-------------------------", "2)NSA_1", "35)NSA_78[*]", "FR2--------------------------", "39)NSA_257")
+        assertTrue(ShannonForcing.onList(nsa, "NR NSA"))
+        assertEquals(setOf(1, 78, 257), ShannonForcing.offeredBands(BandFamily.NR_NSA, nsa))
+        val sa = page("[SIM2] NR SA", "NR SA Band Selection", "1)set All", "2)NR_1[*]", "3)NR_2")
+        assertTrue(ShannonForcing.onList(sa, "NR SA"))
+        // Another technology's list, or the page the list is opened from, is not taken for it.
+        assertFalse(ShannonForcing.onList(sa, "LTE"))
+        assertFalse(ShannonForcing.onList(nsa, "NR SA"))
+        assertFalse(ShannonForcing.onList(page("[SIM2] Multi Band Selection", "1)Reset", "4)LTE [*]"), "LTE"))
+        val wcdma = page("[SIM2] WCDMA", "WCDMA Band Selection", "1)set ALL", "2)WCDMA_I_2100", "3)WCDMA_VIII_900[*]")
+        assertEquals(setOf(1, 8), ShannonForcing.offeredBands(BandFamily.WCDMA, wcdma))
+    }
 }

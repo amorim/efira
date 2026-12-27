@@ -54,6 +54,30 @@ class MtkNvramWriteTest {
     }
 
     @Test
+    fun theRecordReadBackDecidesOverTheReply() {
+        val before = byteArrayOf(0x00, 0x10)
+        val after = byteArrayOf(0x02, 0x10)
+        val confirmed = MtkNvram.Reply(null)
+        val silent = MtkNvram.Reply("no answer from the modem in 15 s")
+        val refused = MtkNvram.Reply("the modem refused: 12", refused = true)
+        fun check(reply: MtkNvram.Reply, back: ByteArray?, failure: String?, unsure: Boolean, changed: Boolean) {
+            val outcome = MtkNvram.outcome(reply, back) { it.contentEquals(after) }
+            assertEquals(failure, outcome.failure)
+            assertEquals(unsure, outcome.unsure)
+            assertEquals(changed, MtkNvram.mayHaveChanged(reply, outcome, before))
+        }
+        check(confirmed, after, null, unsure = false, changed = true)
+        // The confirm was lost, the write was not.
+        check(silent, after, null, unsure = false, changed = true)
+        check(silent, before, silent.failure, unsure = false, changed = false)
+        check(silent, null, silent.failure, unsure = true, changed = true)
+        check(confirmed, null, "the record could not be read back", unsure = true, changed = true)
+        check(confirmed, byteArrayOf(0x04, 0x10), "the modem kept something else", unsure = false, changed = true)
+        check(refused, before, refused.failure, unsure = false, changed = false)
+        check(refused, null, refused.failure, unsure = false, changed = false)
+    }
+
+    @Test
     fun guardKeepsPowerLimitsLocksAndIdentity() {
         for (name in listOf(
             "SBP_HPUE", "SBP_CA_HPUE", "SBP_NR_FULL_TX_PWR", "SBP_NA_ENDC_PWR_24DBM", "SBP_NR_PLMN_BASED_BAND_41_AMPR", "SBP_TDD_MPE_PMPR_RPT",

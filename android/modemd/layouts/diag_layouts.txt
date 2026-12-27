@@ -67,10 +67,18 @@
 #   B891   the CSI report of the X50, which writes no B8A7: records of one size, columns as there
 #   B139   carrier: the uplink carrier's index (0 the PCell, 1 the first SCell with an uplink); dl_carrier, from 122:
 #          the same carrier as the other logs number it (B16D, B16E, B184). They differ when the SCell with an
-#          uplink is not the modem's first: on an X85 (Telekom.de B3 PCell, B32 and B3 SCells, the uplink on the B3)
+#          uplink is not the modem's first: on an X85 (B3 PCell, B32 and B3 SCells, the uplink on the B3)
 #          a PUSCH was carrier 1 here and 2 in B16D and B16E, subframe by subframe
 #   B067   granted, used: bytes the uplink grants of the record's time gave, and those filled with data. Bits count
 #          from the subpacket's body
+#   B16E   rbs, bytes: of the block sent, 0 bytes for a PUSCH with nothing but a channel report; tpc: the grant's power
+#          command, 7 where no grant came for the subframe. 48: rbs and bytes are those of the B139 of the same
+#          subframe; the grant itself is in the B16C four subframes before
+#   B16F   power: as sent (at most 23 dBm); the byte before it is the power asked for, up to 30
+#   B16C   a record: its head (ups, downs: how many grants of each way follow), the uplink ones of up_size bytes, the
+#          downlink ones of down_size. index: the serving cell's, as RRC numbers it; tbs: I_TBS (TS 36.213, 7.1.7.2);
+#          mod: as B139 has it. 49: the RBs at 50:7 are those of the B139 four subframes later, each MCS has the
+#          one or two I_TBS of TS 36.213 tables 8.6.1-1 and 8.6.1-3
 #   B16D   ca, ca_size: the flag of a longer record, and by how much (everything after the flag moves as far);
 #          pucch_carrier "-": the first carrier. 53 (X105) is laid out as 52: every log
 #          ends on its last 48-byte record (60 longer), and its PUSCH records give the same RBs, repeat and block
@@ -600,8 +608,8 @@ log B97F  NR5G ML1 Searcher Measurement Database Update Ext
   1.2   32:8  8   8   8   56  0:32  -     32:8  -      40:8  -     -,-           0:16  32:8  -      -      0:16  256:32,288:32  160:32  192:32  -       -       -     0  -       -     -  40:8  224:32  384:32,416:32
 
 log B16E  LTE PUSCH Power Control
-  cols records first= size= carrier power
-  fits size: carrier power
+  cols records first= size= carrier power sfn? subframe? rbs? bytes? tpc?
+  fits size: carrier power sfn subframe rbs bytes tpc
   fits 4: records
   1   24:8  4  8   -    16:7
   2   24:8  4  8   -    14:8
@@ -612,10 +620,23 @@ log B16E  LTE PUSCH Power Control
   25 = 24
   26 = 24
   40 = 24
-  48  24:8  4  12  0:3  79:8
+  48  24:8  4  12  0:3  79:8  3:10  13:4  23:7  32:14  66:4
   49  24:8  4  16  0:3  79:8
   50  24:8  4  12  0:3  79:8
   51  24:8  4  16  0:3  79:8
+
+log B16F  LTE PUCCH Power Control
+  cols records first= size= power
+  fits size: power
+  fits 4: records
+  49  24:8  4  12  88:8
+
+log B16C  LTE DCI Information Report
+  cols records first= head= ups downs up_size= down_size= index mcs tbs mod
+  fits head: ups downs
+  fits up_size: index mcs tbs mod
+  fits 4: records
+  49  14:10  4  4  14:3  17:3  16  8  0:3  21:5  26:6  32:3
 
 log B16D  LTE GM TX Report
   cols records first= size= ca ca_size= pusch carrier pucch_carrier pucch_power retx mcs antennas

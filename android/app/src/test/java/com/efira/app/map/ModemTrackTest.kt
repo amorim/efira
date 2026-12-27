@@ -68,6 +68,18 @@ class ModemTrackTest {
     }
 
     @Test
+    fun gsmHasItsRxLevForALevel() {
+        fun reading(rat: Rat) = Sample(
+            at = 0, cellId = 1, rsrp = null, rsrq = null, sinr = null, rssi = -71.0, s1Rsrp = null, s1Sinr = null, s1Rssi = null,
+            pusch = null, down = null, up = null, rbs = null, mods = null, ulMods = null, ranks = null, rat = rat,
+        )
+        assertEquals(-71.0 to Rat.GSM, ModemTrack.valueOf(reading(Rat.GSM), TrackMetric.RSRP))
+        // Elsewhere an RSSI does not stand in for a missing RSRP.
+        assertEquals(null, ModemTrack.valueOf(reading(Rat.LTE), TrackMetric.RSRP))
+        assertEquals(null, ModemTrack.valueOf(reading(Rat.WCDMA), TrackMetric.RSRP))
+    }
+
+    @Test
     fun aGapInTimeIsNotWalked() {
         val places = walk(4) + walk(4, from = 120_000, lat = 50.4405)
         val samples = (places.map { sample(it.at, 1L, -80.0) })

@@ -62,6 +62,33 @@ class ShellSamsungTest {
     }
 
     @Test
+    fun nrNeighboursLeftOverOnLteAreNotShown() {
+        var now = sec * 1_000L
+        var at = sec
+        val reader = ShellSamsung(clock = { now })
+        fun near(page: List<String>, row: String, after: Long = 2): List<Double> {
+            at += after
+            for (line in ServiceModeScreens.log(page.map { if (it.startsWith("372750/814/")) row else it }, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            return reader.fresh(now)!!.nrNeighbours.map { it.rsrp }
+        }
+        val sa = ServiceModeScreens.E_NR_SA_N3_N78
+        val nsa = ServiceModeScreens.E_LTE_NSA_NR_CA
+        val lte = ServiceModeScreens.E_LTE_CA.filterNot { it.startsWith("RRC:") } + listOf("RRC: CONNECTED", "Neighbor Cell Info", "ARFCN/PCI/RSRP/RSRQ", "372750/814/-103/-16")
+        assertEquals(listOf(-104.0), near(sa, "372750/814/-104/-18"))
+        // Off the NR cell the rows stay as they were, or as the last moment on it left them.
+        assertEquals(emptyList<Double>(), near(lte, "372750/814/-103/-16"))
+        assertEquals(emptyList<Double>(), near(lte, "372750/814/-103/-16", after = 8))
+        // Moving, they are measured; still for a minute, no longer.
+        assertEquals(listOf(-105.0), near(lte, "372750/814/-105/-16"))
+        assertEquals(listOf(-105.0), near(lte, "372750/814/-105/-16", after = 50))
+        assertEquals(emptyList<Double>(), near(lte, "372750/814/-105/-16", after = 20))
+        // Beside a leg they are its neighbours.
+        assertEquals(listOf(-105.0), near(nsa, "372750/814/-105/-16"))
+        assertEquals(emptyList<Double>(), near(lte, "372750/814/-105/-16"))
+    }
+
+    @Test
     fun aScreenWhoseRowsComeLateIsNotCutShort() {
         // The phone is busy: the rows, logged within milliseconds, reach the reader a second later and one by one.
         var now = sec * 1_000L + 1_000
@@ -112,6 +139,180 @@ class ShellSamsungTest {
         assertTrue(reader.active)
         now += ShellSamsung.FRESH_MS
         assertFalse(reader.active)
+    }
+
+    @Test
+    fun aScreenIsAnnouncedOnceItsRowsStop() {
+        var now = sec * 1_000L
+        var rows = 0
+        var screens = 0
+        val reader = ShellSamsung(clock = { now }, onRow = { rows++ }, onScreen = { screens++ })
+        val log = ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA, sec)
+        for (line in log) reader.onLine(line)
+        assertEquals(log.size, rows)
+        reader.settle()
+        assertEquals(0, screens)
+        now += ServiceModeLog.QUIET_MS
+        reader.settle()
+        reader.settle()
+        assertEquals(1, screens)
+        // A menu is no screen with figures.
+        for (line in ServiceModeScreens.log(ServiceModeScreens.S26_MENU, sec + 1)) reader.onLine(line)
+        now = (sec + 1) * 1_000L + ServiceModeLog.QUIET_MS
+        reader.settle()
+        assertEquals(1, screens)
+    }
+
+    @Test
+    fun closedIsSaidOnlyWhenTheMenuStaysAway() {
+        var now = sec * 1_000L
+        val reader = ShellSamsung(clock = { now })
+        val before = ModemJournal.recent().size
+        fun said() = ModemJournal.recent().drop(before).count { it.text == "Samsung ServiceMode closed" }
+        fun page(at: Long) {
+            for (line in ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            assertTrue(reader.active)
+        }
+        // Closed and opened for the other SIM.
+        page(sec)
+        reader.onLine(ServiceModeScreens.destroyed(sec + 1))
+        page(sec + 3)
+        now += ShellSamsung.CLOSED_MS
+        reader.settle()
+        assertEquals(0, said())
+        page(sec + 20)
+        reader.onLine(ServiceModeScreens.destroyed(sec + 21))
+        now += ShellSamsung.CLOSED_MS
+        reader.settle()
+        reader.settle()
+        assertEquals(1, said())
+    }
+
+    @Test
+    fun captureKeepsTheLastScreenWithCarrierAggregationAndInACall() {
+        var now = sec * 1_000L
+        val reader = ShellSamsung(clock = { now })
+        fun page(rows: List<String>, at: Long) {
+            for (line in ServiceModeScreens.log(rows, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            assertNotNull(reader.fresh(now))
+        }
+        page(ServiceModeScreens.E_LTE_CA, sec)
+        // The last screen itself is not written twice.
+        assertFalse(ServiceModeTrace.text()!!.contains("last screen with"))
+        val plain = ServiceModeScreens.E_LTE_CA.filterNot { it.startsWith("(S") || it.startsWith("CA:") }
+        page(plain + listOf("RAT:MO VoLTE, CODEC:EVS_SWB(32K)", "VC:DL : 24.400k, UL : 24.400k"), sec + 1)
+        page(plain, sec + 2)
+        val text = ServiceModeTrace.text()!!
+        assertEquals(1, text.split("== last screen with carrier aggregation ==").size - 1)
+        assertEquals(1, text.split("== last screen in a call ==").size - 1)
+        assertTrue(text.contains("| RAT:MO VoLTE, CODEC:EVS_SWB(32K)"))
+        assertTrue(text.contains("| CA:ADDED, SC_NUM:3"))
+    }
+
+    @Test
+    fun captureKeepsAnActivatedAndAMixedScreenApart() {
+        var now = sec * 1_000L
+        val reader = ShellSamsung(clock = { now })
+        fun page(rows: List<String>, at: Long) {
+            for (line in ServiceModeScreens.log(rows, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            assertNotNull(reader.fresh(now))
+        }
+        val configured = ServiceModeScreens.E_LTE_CA_CONFIGURED
+        val activated = configured.filterNot { it.startsWith("(S") && "ADD," in it }.map { if (it.startsWith("CA:")) "CA:ACTIVATED, SC_NUM:2" else it }
+        val mixed = configured.filterNot { it.startsWith("(S1)ADD") }.map { if (it.startsWith("CA:")) "CA:ACTIVATED, SC_NUM:1" else it }
+        page(mixed, sec)
+        page(activated, sec + 1)
+        page(configured, sec + 2)
+        val text = ServiceModeTrace.text()!!
+        val ofActive = text.substringAfter("== last screen with an activated SCell ==").substringBefore("\n==")
+        assertTrue(ofActive.contains("| CA:ACTIVATED, SC_NUM:2"))
+        val ofMixed = text.substringAfter("== last screen with activated and configured SCells ==").substringBefore("\n==")
+        assertTrue(ofMixed.contains("| CA:ACTIVATED, SC_NUM:1") && ofMixed.contains("| (S2)ADD,WB_CQI:--,RI:--"))
+        // The last screen has carrier aggregation itself, configured only.
+        assertFalse(text.contains("== last screen with carrier aggregation"))
+    }
+
+    @Test
+    fun aCallIsOnlyOnTheSimThatHasIt() {
+        var now = sec * 1_000L
+        var calling = emptySet<Int>()
+        val reader = ShellSamsung(clock = { now }, calling = { calling })
+        val quiet = ServiceModeScreens.E_LTE_CA_CONFIGURED
+        val talking = quiet + listOf("RAT:MO VoLTE, CODEC:EVS_SWB(32K", "VC:DL : 24.400k, UL : 24.400k")
+        fun sim(slot: Int, here: Boolean) = SimRadio(
+            slot + 1, slot, "Test", NetworkMode.LTE,
+            listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, mcc = "520", mnc = "47", pci = if (here) 251 else 7, arfcn = if (here) 39_248 else 300)),
+        )
+        var at = sec
+        /** The codec the reading shows; the menu is on the page of the SIM in [slot], those in [calls] have a call. */
+        fun codec(rows: List<String>, slot: Int, vararg calls: Int): String? {
+            calling = calls.toSet()
+            for (line in ServiceModeScreens.log(rows, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            at++
+            val read = reader.apply(reading(now, sim(0, slot == 0), sim(1, slot == 1)))
+            val diag = read.snapshot.sims[slot].diag!!
+            assertEquals(diag.speech == null, diag.callLink == null)
+            return diag.speech?.down
+        }
+        assertEquals("EVS-SWB 24.4", codec(talking, 0, 0))
+        assertNull(codec(talking, 1, 0))
+        // Hung up: the rows stay for a screen, still the first SIM's.
+        assertNull(codec(talking, 1))
+        assertNull(codec(quiet, 1))
+        // The second SIM's own call, then a phone that doesn't tell the SIMs apart.
+        assertEquals("EVS-SWB 24.4", codec(talking, 1, 1))
+        assertNull(codec(talking, 0, 1))
+        assertNull(codec(quiet, 0))
+        assertEquals("EVS-SWB 24.4", codec(talking, 1))
+    }
+
+    @Test
+    fun scellsKeepTheirLevelsOverAScreenWithoutThem() {
+        var now = sec * 1_000L
+        val reader = ShellSamsung(clock = { now })
+        val activated = ServiceModeScreens.E_LTE_CA_CONFIGURED.filterNot { it.startsWith("(S") && "ADD," in it }.map { if (it.startsWith("CA:")) "CA:ACTIVATED, SC_NUM:2" else it }
+        val blank = activated.map { row -> if (row.startsWith("(S") && "RSRP:" in row) row.replace(Regex("RSRP:.*"), "RSRP:0,RSRQ:0,SINR: 9") else row }
+        val sim = SimRadio(1, 0, "Test", NetworkMode.LTE, listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, mcc = "520", mnc = "47", pci = 251, arfcn = 39_248)))
+        fun scells(rows: List<String>, at: Long): List<Pair<Double?, Double?>> {
+            for (line in ServiceModeScreens.log(rows, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            val read = reader.apply(reading(now, sim)).snapshot.sims.single()
+            val cells = read.secondary.map { it.rsrp to it.rsrq }
+            // The matrix has what the table has.
+            assertEquals(cells, read.diag!!.carriers.filter { it.slot > 0 }.map { it.rsrp to it.rsrq })
+            return cells
+        }
+        val measured = listOf<Pair<Double?, Double?>>(-95.0 to -10.0, -95.0 to -9.0)
+        assertEquals(measured, scells(activated, sec))
+        assertEquals(measured, scells(blank, sec + 2))
+        assertEquals(listOf<Pair<Double?, Double?>>(null to null, null to null), scells(blank, sec + 5))
+        // Levels Android's reading brought (kept there from before) are not taken for the menu's own.
+        val listed = sim.copy(cells = sim.cells + RadioCell(Rat.LTE, CellRole.SECONDARY, pci = 251, arfcn = 39_050, rsrp = -99.0, rsrq = -11.0))
+        fun first(android: SimRadio, rows: List<String>, at: Long): Double? {
+            for (line in ServiceModeScreens.log(rows, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            return reader.apply(reading(now, android)).snapshot.sims.single().secondary.first().rsrp
+        }
+        assertEquals(-95.0, first(listed, activated, sec + 7)!!, 0.0)
+        assertEquals(-99.0, first(listed, blank, sec + 9)!!, 0.0)
+        assertEquals(-95.0, first(sim, blank, sec + 10)!!, 0.0)
+        assertNull(first(sim, blank, sec + 12))
+        // Configured only and not in Android's list: the same.
+        fun configured(rows: List<String>, at: Long): List<Pair<Double?, Double?>> {
+            for (line in ServiceModeScreens.log(rows.map { if (it.startsWith("CA:")) "CA:ADDED, SC_NUM:2" else it }, at)) reader.onLine(line)
+            now = at * 1_000L + ServiceModeLog.QUIET_MS
+            val read = reader.apply(reading(now, sim)).snapshot.sims.single()
+            val cells = read.secondary.map { it.rsrp to it.rsrq }
+            assertEquals(cells, read.diag!!.carriers.filter { it.slot > 0 }.map { it.rsrp to it.rsrq })
+            return cells
+        }
+        assertEquals(measured, configured(activated, sec + 13))
+        assertEquals(measured, configured(blank, sec + 14))
+        assertEquals(listOf<Pair<Double?, Double?>>(null to null, null to null), configured(blank, sec + 18))
     }
 
     @Test

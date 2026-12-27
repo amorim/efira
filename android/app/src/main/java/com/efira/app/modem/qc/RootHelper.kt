@@ -13,10 +13,9 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.util.concurrent.TimeUnit
 
-/** Why the modem can't be read with root; [message] is user-facing. */
-class RootFailure(val reason: Reason, message: String) : IOException(message) {
+/** Why the modem can't be read with root; [message] is user-facing. [holder]: the app that reads it ([Reason.BUSY]), if known. */
+class RootFailure(val reason: Reason, message: String, val holder: String? = null) : IOException(message) {
     enum class Reason {
         /** No `su`, or root access was refused (prompt or root manager). */
         NO_ROOT,
@@ -32,6 +31,12 @@ class RootFailure(val reason: Reason, message: String) : IOException(message) {
 
         /** The helper disappeared after the modem had been read (killed, or a failed restart); retried later. */
         LOST,
+
+        /** The helper runs, but the modem sends it nothing though a SIM is on the air; retried later. */
+        SILENT;
+
+        /** Root works here and the reading is tried again; the others stand for the app's run. */
+        val passing: Boolean get() = this == BUSY || this == LOST || this == SILENT
     }
 }
 
@@ -80,8 +85,12 @@ internal fun helperSaid(stderr: String): String {
 /** Whether the app may run as root, as last asked: not yet, no `su` at all, refused, granted. */
 enum class RootAccess { UNKNOWN, NO_SU, DENIED, GRANTED }
 
-/** Runs a command as root through `su` (provided by Magisk, KernelSU or APatch). */
+/** Runs commands through `su` (provided by Magisk, KernelSU or APatch), in shells kept open between them ([LentShells]). */
 internal object RootShell {
+    private val shells = LentShells { user -> ProcessBuilder(listOfNotNull("su", user, "-c", "exec sh")).redirectErrorStream(true).start() }
+
+    private val streams = RootStreams({ ProcessBuilder("su", "-c", "exec sh 2>/dev/null").start() }, { pid -> run("kill $pid") })
+
     /** The result of [ask]; UNKNOWN until asked (or while asking again). */
     val access = kotlinx.coroutines.flow.MutableStateFlow(RootAccess.UNKNOWN)
 
@@ -101,39 +110,45 @@ internal object RootShell {
         return answer
     }
 
+    /** Drops the answer and the open shells, so the root manager is asked anew. */
     @Synchronized
     fun forget() {
         access.value = RootAccess.UNKNOWN
+        shells.close()
+        streams.close()
     }
 
     class Result(val code: Int, val out: String)
 
-    /** Null when there is no `su` at all. */
-    fun run(command: String, timeoutMs: Long = 20_000): Result? {
-        val process = try {
-            ProcessBuilder("su", "-c", command).redirectErrorStream(true).start()
-        } catch (_: IOException) {
-            return null
-        }
-        return try {
-            process.outputStream.close()
-            val out = StringBuilder()
-            // Read on another thread: a helper started in the background may hold the pipe open after the shell exits.
-            val reader = Thread { runCatching { process.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } } }
-            reader.isDaemon = true
-            reader.start()
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                process.destroy()
-                return Result(-1, out.toString())
-            }
-            reader.join(500)
-            Result(process.exitValue(), out.toString())
-        } catch (_: InterruptedException) {
-            process.destroy()
-            Thread.currentThread().interrupt()
-            Result(-1, "")
-        }
+    /** Runs [command] as root; null when there is no `su` at all. What it leaves in the background must not hold its output. */
+    fun run(command: String, timeoutMs: Long = 20_000): Result? = try {
+        shells.run(null, command, timeoutMs).let { Result(it.code, it.out) }
+    } catch (_: IOException) {
+        null
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        Result(-1, "")
     }
+
+    /** Starts a command (by its words) that runs as root until stopped. Throws an [IOException] when there is no `su`. */
+    fun stream(command: Array<String>): com.efira.app.modem.shizuku.Running = streams.start(command)
+
+    /** Runs [command] as [user] (null: root) and returns its output, errors mixed in; throws on timeout. */
+    fun runAs(user: String?, command: String, timeoutMs: Long): String {
+        val answer = try {
+            shells.run(user, command, timeoutMs)
+        } catch (failure: IOException) {
+            throw IOException("no su on this phone", failure)
+        }
+        if (answer.late) throw IOException("no answer within ${timeoutMs / 1000} s")
+        return answer.out
+    }
+
+    /** [runAs] Android's shell user: its permissions and package. */
+    fun runAsShellUser(command: String, timeoutMs: Long): String = runAs(SHELL_USER, command, timeoutMs)
+
+    /** Android's shell user ID, as passed to `su`. */
+    const val SHELL_USER = "2000"
 
     private fun isRoot(): Boolean? = run("id -u")?.let { it.code == 0 && it.out.trim() == "0" }
 }
@@ -165,7 +180,9 @@ internal class RootHelper(
     private val startupMs: Long = 3_000,
     /** Extra arguments besides uid and socket name, evaluated at each start (a setting may change them). */
     private val arguments: () -> String = { "" },
-) {
+    /** The helper exits at once, with a word on why, where it finds nothing to read: a start is then not waited out. */
+    private val leaves: Boolean = false,
+) : HelperLink {
     private val dir get() = File(context.filesDir, "modem")
     private val binary get() = File(dir, process)
     private val errors get() = File(context.cacheDir, "$process.err")
@@ -190,7 +207,7 @@ internal class RootHelper(
 
     /** Connects to a running helper, or starts one. */
     @Synchronized
-    fun ensure() {
+    override fun ensure() {
         if (socket != null) return
         // Another app's helper in use isn't contacted at all: it serves one client at a time, so a request would wait
         // out the whole timeout. Checked only once root is known (it needs a root shell).
@@ -207,12 +224,22 @@ internal class RootHelper(
         install()
         start()
         if (await(FIRST_WAIT_MS)) return journalStart(null)
+        if (leaves && left()) return refused()
         // Running but unreachable: let apps connect to the root manager's processes, then retry for as long as a
         // helper may take to start ([startupMs]).
         val ruled = allowSocket()
         if ((ruled || startupMs > FIRST_WAIT_MS) && await(maxOf(startupMs - FIRST_WAIT_MS, FIRST_WAIT_MS))) {
             return journalStart(if (ruled) "reachable after an SELinux rule (or a longer start)" else "reachable after a longer start")
         }
+        refused()
+    }
+
+    /** The helper just started runs no more and has said why. */
+    private fun left(): Boolean =
+        runCatching { errors.length() }.getOrDefault(0) > 0 && RootShell.run(kill.replaceFirst("pkill", "pgrep"))?.let { it.code == 1 && it.out.isBlank() } == true
+
+    /** The start is given up: throws why, from the helper's own words. */
+    private fun refused(): Nothing {
         val stderr = runCatching { errors.readText() }.getOrDefault("")
         val said = helperSaid(stderr)
         stop()
@@ -265,7 +292,7 @@ internal class RootHelper(
             val owner = Regex("""/data/(?:user/\d+|data)/([A-Za-z0-9_.]+)/""").find(line)?.groupValues?.get(1)
             // An app that can't be identified counts as running, so a helper with a client is left alone.
             val running = owner == null || RootShell.run("pidof $owner")?.out?.isNotBlank() == true
-            if (running && clients > 0) throw RootFailure(RootFailure.Reason.BUSY, "${owner ?: "Another app"} reads the modem ($process): close it to read here")
+            if (running && clients > 0) throw RootFailure(RootFailure.Reason.BUSY, "${owner ?: "Another app"} reads the modem ($process): close it to read here", owner)
             ModemJournal.add("$process of ${owner ?: "uid $uid"} stopped (${if (running) "it had no client" else "its app no longer runs"})")
             RootShell.run("kill $pid")
         }
@@ -289,7 +316,7 @@ internal class RootHelper(
      * IOException, since a raw JSONException crashed the app.
      */
     @Synchronized
-    fun request(body: JSONObject): JSONObject {
+    override fun request(body: JSONObject): JSONObject {
         val line = requestLine(body)
         return try {
             helperReply(process, line)
@@ -304,7 +331,7 @@ internal class RootHelper(
      * Returns the line and the bytes (none if the reply has no "bytes").
      */
     @Synchronized
-    fun requestBytes(body: JSONObject): Pair<JSONObject, ByteArray> {
+    override fun requestBytes(body: JSONObject): Pair<JSONObject, ByteArray> {
         val out = writer ?: throw IOException("$process not connected")
         val input = reader ?: throw IOException("$process not connected")
         try {
@@ -336,7 +363,7 @@ internal class RootHelper(
     }
 
     @Synchronized
-    fun close() {
+    override fun close() {
         runCatching { socket?.close() }
         socket = null
         reader = null
@@ -345,7 +372,7 @@ internal class RootHelper(
 
     /** Asks the helper to exit (it would by itself after a while) and makes sure it has. */
     @Synchronized
-    fun stop() {
+    override fun stop() {
         close()
         RootShell.run(kill)
     }
@@ -377,10 +404,12 @@ internal class RootHelper(
     }
 
     private fun await(ms: Long): Boolean {
-        val until = android.os.SystemClock.elapsedRealtime() + ms
+        val began = android.os.SystemClock.elapsedRealtime()
+        val until = began + ms
         do {
             if (connect()) return true
             Thread.sleep(250)
+            if (leaves && android.os.SystemClock.elapsedRealtime() - began > LEAVES_MS && left()) return false
         } while (android.os.SystemClock.elapsedRealtime() < until)
         return false
     }
@@ -445,6 +474,9 @@ internal class RootHelper(
 
         /** How long a helper usually takes to answer once started. */
         const val FIRST_WAIT_MS = 3_000L
+
+        /** A helper that [leaves] is asked after from this long after its start. */
+        const val LEAVES_MS = 700L
 
         /** Prefix of every helper's process name. */
         const val PREFIX = "efira-"

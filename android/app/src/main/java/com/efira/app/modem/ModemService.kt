@@ -45,6 +45,8 @@ class ModemService : Service() {
     /** The notification names a cell (not yet at the start). */
     private var shownCell = false
     private var awake: PowerManager.WakeLock? = null
+    /** It is in the foreground; without that it ends itself. */
+    private var fronted = false
     /** The foreground service type the service runs with now; see [type]. */
     private var applied = 0
 
@@ -58,8 +60,15 @@ class ModemService : Service() {
     override fun onCreate() {
         super.onCreate()
         channel()
-        applied = type()
-        ServiceCompat.startForeground(this, NOTIFICATION, notification(getString(R.string.modem_service_reading), null), applied)
+        // Refused if the app went behind before this ran ([start]): the next opening of the page starts it again.
+        fronted = runCatching {
+            applied = type()
+            ServiceCompat.startForeground(this, NOTIFICATION, notification(getString(R.string.modem_service_reading), null), applied)
+        }.isSuccess
+        if (!fronted) {
+            stopSelf()
+            return
+        }
         // A partial wake lock while reading: with the screen off the CPU would sleep between readings and leave gaps in
         // the log. A foreground service's wake lock holds in Doze too.
         awake = getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "efira:modem")
@@ -77,6 +86,7 @@ class ModemService : Service() {
             runCatching { getSystemService(ActivityManager::class.java)?.appTasks?.forEach { it.finishAndRemoveTask() } }
             return START_NOT_STICKY
         }
+        if (!fronted) return START_NOT_STICKY
         retype()
         // Runs the widget's speed test here, with the modem read meanwhile, so the result carries the cell.
         if (intent?.action == ACTION_SPEED_TEST) (application as EfiraApp).services.speedTests.startOnce()
@@ -298,9 +308,14 @@ class ModemService : Service() {
         /**
          * Starts background reading once the modem page opens; repeat calls only take in a location permission granted
          * since.
+         *
+         * With the app in front a plain start is allowed, and the service goes to the foreground by itself. Asked for as a
+         * foreground one, it has 5–10 s for that before Android ends the app, and a slow phone's main thread may take
+         * longer over the first screen after an update.
          */
         fun start(context: Context) {
-            runCatching { ContextCompat.startForegroundService(context, Intent(context, ModemService::class.java)) }
+            val intent = Intent(context, ModemService::class.java)
+            runCatching { context.startService(intent) }.recoverCatching { ContextCompat.startForegroundService(context, intent) }
         }
     }
 }

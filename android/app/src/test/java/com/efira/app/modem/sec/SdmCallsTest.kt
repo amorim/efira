@@ -304,6 +304,28 @@ class SdmCallsTest {
         assertTrue(!tracker.on(sip(6, true, "REGISTER sip:ims SIP/2.0\r\nCall-ID: r1@x\r\nCSeq: 1 REGISTER\r\n\r\n")))
     }
 
+    /** 0x19: an SCell that is not activated has SINR 0 while nothing measures it; another value, or 0 on an active one, is real. */
+    @Test
+    fun anIdleScellsZeroSinrIsNone() {
+        fun carriers(vararg scells: Pair<Boolean, Int>) = SdmDecode.caInfo(SdmDecode.Bytes(java.nio.ByteBuffer.allocate(43 + 36 * scells.size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            put(1, scells.size.toByte())
+            fun carrier(at: Int, earfcn: Int, sinr: Int) {
+                putShort(at, 1); putInt(at + 2, earfcn)
+                putShort(at + 15, -99); putShort(at + 17, -9); putShort(at + 19, -70); putShort(at + 21, sinr.toShort())
+            }
+            carrier(10, 3025, 0)
+            scells.forEachIndexed { n, (activated, sinr) ->
+                val at = 43 + 36 * n
+                put(at, 1); put(at + 1, if (activated) 1 else 0)
+                carrier(at + 2, 1500 + n, sinr)
+            }
+        }.array()), icd = 903)!!
+        val read = carriers(false to 0, false to 3, false to -4, true to 0)
+        assertEquals(listOf(0, null, 3, -4, 0), read.map { it.sinr })
+        // Its levels are measured all the same.
+        assertEquals(List(5) { -99 }, read.map { it.rsrp })
+    }
+
     @Test
     fun scellsWithThePcellsPciKeepTheirOwnAntennas() {
         fun le(size: Int, fill: java.nio.ByteBuffer.() -> Unit) = java.nio.ByteBuffer.allocate(size).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply(fill).array()

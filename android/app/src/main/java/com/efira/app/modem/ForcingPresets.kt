@@ -127,8 +127,10 @@ data class ForcingPreset(
         if (!every) strayLock(state, technologies)?.let { return it }
         if (state.lockOnRestart) {
             val lteLock = cellsCommand(state).takeIf { it is ForcingCommand.LockCells && Rat.LTE in technologies }
+            val nrLock = nrCellsCommand(state) is ForcingCommand.LockNrCell
+            val atOnce = state.channelAtOnce && !nrLock && cells.orEmpty().all { it.pci < 0 }
             // The modem takes no network while a cell lock waits for its restart: the network first.
-            if (lteLock != null || nrCellsCommand(state) is ForcingCommand.LockNrCell) plmnCommand(state)?.let { return it }
+            if (nrLock || lteLock != null && !atOnce) plmnCommand(state)?.let { return it }
             // A Shannon LTE lock rewrites the band choice and leaves LTE alone: bands set before it would be set twice.
             if (lteLock != null) return lteLock
         }
@@ -148,7 +150,8 @@ data class ForcingPreset(
             if (wanted.isNotEmpty() && state.allowed(family) != wanted && !lockMade(family, wanted)) bands[family] = wanted
         }
         val mode = if (Rat.NR in technologies && state.nrModeSettable) {
-            val wanted = nrMode ?: NrMode.BOTH
+            // SA alone where the radio can't be given it: SA allowed at least; NR as the only technology makes it alone.
+            val wanted = nrMode?.takeIf { it in state.nrModes } ?: NrMode.BOTH
             // Without a mode in the template, keep the modem's own (a phone may hold a SIM to NSA itself).
             val off = if (nrMode == null) state.modeForced && state.nrMode != NrMode.BOTH else state.nrMode != wanted || state.nrModeText != null
             wanted.takeIf { off }

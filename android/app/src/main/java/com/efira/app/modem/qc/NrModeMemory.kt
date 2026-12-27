@@ -34,9 +34,9 @@ class NrModeMemory(context: Context) {
      */
     fun nrOffByApp(slot: Int): Boolean = prefs.getBoolean(offKey(slot), false)
 
-    /** Records requested [technologies]: a set without NR is remembered, one with NR clears it. */
-    fun askedTechnologies(slot: Int, technologies: Set<Rat>) {
-        prefs.edit().apply { if (Rat.NR in technologies) remove(offKey(slot)) else putBoolean(offKey(slot), true) }.apply()
+    /** Records requested [technologies]: a set without NR is remembered, one with NR or the phone's own ([byPhone]) clears it. */
+    fun askedTechnologies(slot: Int, technologies: Set<Rat>, byPhone: Boolean = false) {
+        prefs.edit().apply { if (Rat.NR in technologies || byPhone) remove(offKey(slot)) else putBoolean(offKey(slot), true) }.apply()
     }
 
     /** Clears the memory once the modem has NR back (turned on outside the app or by the phone). */

@@ -5,11 +5,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,7 +41,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -47,11 +48,15 @@ import com.efira.app.R
 import com.efira.app.core.CellFiles
 import com.efira.app.core.CellTech
 import com.efira.app.core.CollectedCell
+import com.efira.app.core.Stored
 import com.efira.app.core.TooManyRows
 import com.efira.app.modem.FileCellIndex
 import com.efira.app.modem.log.LogSweep
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.filters.TICKS_GAP
+import com.efira.app.ui.filters.TickLabel
+import com.efira.app.ui.filters.TicksRow
 import com.efira.app.ui.filters.ToggleChip
 import com.efira.app.ui.settings.AppSwitch
 import com.efira.app.ui.settings.SettingsGroup
@@ -239,8 +244,9 @@ private const val LOOKS_MS = 180
 /** How long a file read again for another network keeps the old sheet before the progress shows. */
 private const val READ_AGAIN_MS = 200L
 
+/** The files in the map's layers menu, with what is drawn of them there; [lines]: those from the phone to the sites it is on. */
 @Composable
-fun FilesMenuSection(files: CellFiles, actions: FileActions) {
+fun FilesMenuSection(files: CellFiles, actions: FileActions, lines: Stored<Boolean>) {
     val colors = appColors
     val kept by files.layers.collectAsStateWithLifecycle()
     val techs by files.techs.collectAsStateWithLifecycle()
@@ -293,17 +299,18 @@ fun FilesMenuSection(files: CellFiles, actions: FileActions) {
                     }
                 }
             }
-            NetworkLegend(files, kept, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp), choosing = choosing)
+            NetworkLegend(files, kept, choosing, Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 6.dp))
         }
-        AnimatedVisibility(kept.anyAzimuths()) {
+        AnimatedVisibility(kept.any { it.enabled }, enter = TECHS_IN, exit = TECHS_OUT) {
             val azimuths by files.azimuths.collectAsStateWithLifecycle()
-            val toggle = { files.setAzimuths(!azimuths) }
-            Row(
-                Modifier.fillMaxWidth().height(44.dp).pressable(toggle, shape = RoundedCornerShape(6.dp), pressedScale = 0.99f).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(stringResource(R.string.files_azimuths), style = AppType.sm, color = colors.foreground, maxLines = 1, modifier = Modifier.weight(1f))
-                AppSwitch(azimuths, onToggle = toggle)
+            val linesOn by lines.state.collectAsStateWithLifecycle()
+            TicksRow(stringResource(R.string.files_sites)) {
+                Row {
+                    AnimatedVisibility(kept.anyAzimuths(), enter = fadeIn(tween(200)) + expandHorizontally(tween(220)), exit = fadeOut(tween(140)) + shrinkHorizontally(tween(200))) {
+                        Row(Modifier.padding(end = TICKS_GAP)) { TickLabel(azimuths, stringResource(R.string.files_azimuths)) { files.setAzimuths(!azimuths) } }
+                    }
+                    TickLabel(linesOn, stringResource(R.string.files_lines)) { lines.set(!linesOn) }
+                }
             }
         }
         MenuLink(R.drawable.ic_add, stringResource(R.string.files_add), actions.add)
@@ -315,16 +322,14 @@ fun FilesMenuSection(files: CellFiles, actions: FileActions) {
 private fun List<CellFiles.Entry>.anyAzimuths(): Boolean = any { it.enabled && it.data?.table?.hasAzimuths == true }
 
 /**
- * Cell files in settings; [onShow] opens the map with the file in view, [onCollected] with a collected cell's site. [below]:
- * the room for the floating bar.
+ * Cell files in settings; [onShow] opens the map with the file in view, [onCollected] with a collected cell's site. What is
+ * drawn of them is chosen on the map ([FilesMenuSection]).
  */
 @Composable
-fun FilesSettingsGroup(files: CellFiles, sweep: LogSweep, onShow: (CellFiles.Entry) -> Unit, onCollected: (CollectedCell) -> Unit, below: Dp) {
+fun FilesSettingsGroup(files: CellFiles, sweep: LogSweep, onShow: (CellFiles.Entry) -> Unit, onCollected: (CollectedCell) -> Unit) {
     val colors = appColors
     val actions = rememberFileActions(files, sweep, onShow = onShow, onCollected = onCollected, onLeave = {}, onAdded = {})
     val kept by files.files.collectAsStateWithLifecycle()
-    val layers by files.layers.collectAsStateWithLifecycle()
-    val techs by files.techs.collectAsStateWithLifecycle()
     val count = remember { NumberFormat.getIntegerInstance() }
     SettingsGroup(stringResource(R.string.files_menu_title)) {
         for (entry in kept) {
@@ -344,29 +349,14 @@ fun FilesSettingsGroup(files: CellFiles, sweep: LogSweep, onShow: (CellFiles.Ent
                 }
             }
         }
-        // Technology filter: a site with any selected technology is shown. Only while a file is on, as the legend.
-        if (layers.isNotEmpty()) {
-            AnimatedVisibility(layers.any { it.enabled }, enter = TECHS_IN, exit = TECHS_OUT) {
-                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (tech in CellTech.entries) {
-                        val on = techs and tech.bit != 0
-                        ToggleChip(on, tech.generation, { files.setTechs(techs xor tech.bit) }, Modifier.weight(1f).height(28.dp))
-                    }
-                }
-            }
-            NetworkLegend(files, layers, Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), below)
-        }
-        AnimatedVisibility(kept.anyAzimuths()) {
-            val azimuths by files.azimuths.collectAsStateWithLifecycle()
-            SwitchRow(stringResource(R.string.files_azimuths), stringResource(R.string.files_azimuths_hint), azimuths) { files.setAzimuths(it) }
-        }
         val collecting by files.collecting.collectAsStateWithLifecycle()
         val collected by files.collected.collectAsStateWithLifecycle()
         SwitchRow(stringResource(R.string.files_collect), stringResource(R.string.files_collect_hint), collecting) { files.setCollecting(it) }
-        AnimatedVisibility(collecting || collected.isNotEmpty()) {
+        val details by files.details.collectAsStateWithLifecycle()
+        AnimatedVisibility(collecting || collected.isNotEmpty() || details.isNotEmpty()) {
             val index by files.index.collectAsStateWithLifecycle()
             SettingsRow(
-                stringResource(R.string.files_collected), plain(collectedSummary(collected, remember(index) { index.collected.associateBy { it.cell.key } })),
+                stringResource(R.string.files_collected), plain(collectedSummary(collected, remember(index) { index.collected.associateBy { it.cell.key } }, details)),
                 onClick = actions.collected,
             ) { AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 16.dp) }
         }

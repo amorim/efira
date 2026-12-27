@@ -256,6 +256,20 @@ class ShellTextTest {
     }
 
     @Test
+    fun levelsWithoutACellAreTheOnlyNrCarriers() {
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 154, arfcn = 100, band = 1, rsrp = -98.0)
+        val levels = RadioCell(Rat.NR, CellRole.SECONDARY, rsrp = -97.0, sinr = 2.0)
+        val anchor = ShellCarrier(true, Rat.LTE, 154, 100, 1, 20_000)
+        val n3 = ShellCarrier(false, Rat.NR, 242, 373_020, 3, 20_000)
+        fun nr(vararg carriers: ShellCarrier) = sim(serving, levels, mode = NetworkMode.NR_NSA).withCarriers(listOf(anchor) + carriers).secondary.filter { it.rat == Rat.NR }
+        // Its channel is the carrier's middle, off the SSB raster: the cell keeps none. One on the raster may be the SSB's.
+        assertEquals(listOf(levels.copy(pci = 242, band = 3, bandwidthKhz = 20_000)), nr(n3))
+        assertEquals(listOf(levels.copy(pci = 242, arfcn = 372_750, band = 3, bandwidthKhz = 20_000)), nr(n3.copy(arfcn = 372_750)))
+        // Of two, whose levels they are is not known.
+        assertEquals(listOf(null, 242, 183), nr(n3, ShellCarrier(false, Rat.NR, 183, null, null, null)).map { it.pci })
+    }
+
+    @Test
     fun shannonsNrCarrierByItsCentreIsTheCellAndroidHasBySsb() {
         // Pixel 9, Telekom NSA: the registry names n78 by the carrier centre (643666), Android's cell list names the NR
         // leg's primary by its SSB (641760).
@@ -742,5 +756,20 @@ class ShellTextTest {
             parsed[0],
         )
         assertEquals(emptyList<ShellCarrier>(), parsed[1])
+    }
+
+    @Test
+    fun aConnectionMovedToWifiIsListedOnce() {
+        val ims = "[ApnSetting] IMS, 1, 00101, ims, , null, , , , 0, ims, IPV6, IPV6, true, 0, true, 0, 0, 0, 0, 0, SPN, , false, , , 0, 1, -1"
+        val properties = "{InterfaceName: rmnet2 LinkAddresses: [ 2001:db8::1/64 ] DnsAddresses: [ ] MTU: 1280}"
+        fun entry(state: String, transport: String, id: Int, network: String) =
+            "Pair{$transport $ims}= state: $state, transport: $transport, id: $id, netId: 105, network type: $network, APN Setting: $ims, link properties: $properties, " +
+                "default QoS: null, fail cause: NONE(0x0), network validation status: 1"
+        // Both sides of the connection for as long as it is on Wi-Fi.
+        val both = RegistryDump.links("{" + entry("CONNECTED", "WLAN", 3, "IWLAN") + ", " + entry("HANDOVERINPROGRESS", "WWAN", 3, "LTE") + "}")
+        assertEquals(listOf("IWLAN" to "CONNECTED"), both.map { it.network to it.state })
+        // On its way, with neither side connected yet, and another connection's handover: shown.
+        assertEquals(1, RegistryDump.links("{" + entry("HANDOVERINPROGRESS", "WWAN", 3, "LTE") + "}").size)
+        assertEquals(2, RegistryDump.links("{" + entry("CONNECTED", "WLAN", 3, "IWLAN") + ", " + entry("HANDOVERINPROGRESS", "WWAN", 4, "LTE") + "}").size)
     }
 }

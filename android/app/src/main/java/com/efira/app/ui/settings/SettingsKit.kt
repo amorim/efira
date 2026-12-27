@@ -106,6 +106,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -113,6 +116,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import com.efira.app.R
 import com.efira.app.ui.components.AppIcon
@@ -405,10 +409,11 @@ internal class Segment<T>(val value: T, val label: String, @DrawableRes val icon
 
 /**
  * Segmented control at full width: each segment gets its label's
- * width plus an equal share of the rest. The selection pill slides to the picked segment ([SEGMENT_SLIDE]).
+ * width plus an equal share of the rest. The selection pill slides to the picked segment ([SEGMENT_SLIDE]). [onPick]
+ * comes at the press, [onChange] after the slide.
  */
 @Composable
-internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, onPick: (T) -> Unit = {}) {
     val colors = appColors
     val shape = RoundedCornerShape(9.dp)
     // Segment positions (x, width). The pill isn't drawn before the first layout, snaps there, then slides on changes.
@@ -433,6 +438,7 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
     val left = remember { Animatable(0f) }
     val span = remember { Animatable(0f) }
     var standing by remember { mutableStateOf(false) }
+    val lit = animateFloatAsState(if (enabled) 1f else 0.5f, tween(SEGMENT_MS), label = "segments-enabled")
     LaunchedEffect(target) {
         val (x, width) = target ?: return@LaunchedEffect
         if (!standing) {
@@ -459,7 +465,7 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
                     Modifier
                         .fillMaxHeight()
                         .onPlaced { placed[index] = it.positionInParent().x.roundToInt() to it.size.width }
-                        .pressable({ if (!selected) leading = Pick(option.value) }, enabled, shape, pressedScale = 0.97f)
+                        .pressable({ if (!selected) { leading = Pick(option.value); onPick(option.value) } }, enabled, shape, pressedScale = 0.97f)
                         .padding(horizontal = 10.dp),
                     contentAlignment = Alignment.Center,
                 ) {
@@ -480,7 +486,7 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
         modifier = modifier
             .fillMaxWidth()
             .height(36.dp)
-            .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
+            .graphicsLayer { alpha = lit.value }
             .background(colors.muted, RoundedCornerShape(12.dp))
             .padding(3.dp),
     ) { measurables, constraints ->
@@ -523,17 +529,24 @@ private class Pick<T>(val value: T)
 
 internal class SelectOption<T>(val value: T, val label: String, val hint: String? = null, val leading: (@Composable () -> Unit)? = null)
 
-/** Select: a full-width trigger with its list in a popover. */
+/**
+ * Select: a full-width trigger with its list in a popover. The trigger reads [shown], or the picked option's name; [marked]
+ * tints its frame.
+ */
 @Composable
-internal fun <T> SelectField(value: T, options: List<SelectOption<T>>, onChange: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
+internal fun <T> SelectField(
+    value: T, options: List<SelectOption<T>>, onChange: (T) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true,
+    shown: String? = null, marked: Boolean = false,
+) {
     val colors = appColors
     val density = LocalDensity.current
     var open by remember { mutableStateOf(false) }
     // Keeps the popover composed until its exit animation ends.
-    val shown = remember { MutableTransitionState(false) }
-    shown.targetState = open
+    val popup = remember { MutableTransitionState(false) }
+    popup.targetState = open
     var anchorWidth by remember { mutableIntStateOf(0) }
     val current = options.firstOrNull { it.value == value }
+    val frame by animateColorAsState(if (marked) colors.primary.copy(alpha = 0.6f) else colors.input, tween(SELECT_FADE_MS), label = "select-frame")
     val shape = RoundedCornerShape(10.dp)
     Box(modifier.fillMaxWidth()) {
         Row(
@@ -544,25 +557,24 @@ internal fun <T> SelectField(value: T, options: List<SelectOption<T>>, onChange:
                 .graphicsLayer { alpha = if (enabled) 1f else 0.5f }
                 .clip(shape)
                 .background(if (colors.isDark) colors.input.copy(alpha = colors.input.alpha * 0.3f) else Color.Transparent)
-                .border(1.dp, colors.input, shape)
+                .border(1.dp, frame, shape)
                 .pressable({ open = true }, enabled, shape, pressedScale = 0.99f)
                 .padding(start = 10.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             current?.leading?.invoke()
-            Text(current?.label.orEmpty(), style = AppType.sm, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            FadingText(shown ?: current?.label.orEmpty(), AppType.sm, colors.foreground, Modifier.weight(1f))
             AppIcon(R.drawable.ic_unfold_more, tint = colors.mutedForeground, size = 16.dp)
         }
-        if (shown.currentState || shown.targetState) {
+        if (popup.currentState || popup.targetState) {
             Popup(
-                alignment = Alignment.TopStart,
-                offset = IntOffset(0, with(density) { 36.dp.roundToPx() }),
+                popupPositionProvider = remember(density) { with(density) { SelectPlace(36.dp.roundToPx(), 8.dp.roundToPx()) } },
                 onDismissRequest = { open = false },
                 properties = PopupProperties(focusable = true),
             ) {
                 val popover = RoundedCornerShape(10.dp)
-                AnimatedVisibility(shown, enter = popoverIn(density), exit = popoverOut(density)) {
+                AnimatedVisibility(popup, enter = popoverIn(density), exit = popoverOut(density)) {
                     Column(
                         Modifier
                             .widthIn(min = with(density) { anchorWidth.toDp() })
@@ -600,6 +612,32 @@ internal fun <T> SelectField(value: T, options: List<SelectOption<T>>, onChange:
     }
 }
 
+/** [text], fading over to the next one: a crossfade's look without its two layouts, as a page has a dozen fields. */
+@Composable
+private fun FadingText(text: String, style: TextStyle, color: Color, modifier: Modifier = Modifier) {
+    var shown by remember { mutableStateOf(text) }
+    val part = remember { Animatable(1f) }
+    LaunchedEffect(text) {
+        if (text != shown) {
+            part.animateTo(0f, tween(SELECT_FADE_MS / 2))
+            shown = text
+        }
+        if (part.value < 1f) part.animateTo(1f, tween(SELECT_FADE_MS))
+    }
+    Text(shown, style = style, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = modifier.graphicsLayer { alpha = part.value })
+}
+
+/** [below] the trigger's top, from its left edge, moved in where the window's [margin] would be crossed. */
+private class SelectPlace(private val below: Int, private val margin: Int) : PopupPositionProvider {
+    override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize) = IntOffset(
+        anchorBounds.left.coerceAtMost(windowSize.width - margin - popupContentSize.width).coerceAtLeast(margin),
+        (anchorBounds.top + below).coerceAtMost(windowSize.height - margin - popupContentSize.height).coerceAtLeast(margin),
+    )
+}
+
+/** The trigger's text and frame changing, ms. */
+private const val SELECT_FADE_MS = 160
+
 /** Popover enter: fades in, grows from 95 % and slides down 8 dp, from the trigger's middle. */
 private fun popoverIn(density: Density): EnterTransition =
     scaleIn(tween(POPOVER_MS), initialScale = 0.95f, transformOrigin = TransformOrigin(0.5f, 0f)) + fadeIn(tween(POPOVER_MS)) +
@@ -616,12 +654,15 @@ private const val POPOVER_MS = 100
 
 /**
  * Port of the web `Slider`. A tap jumps, a horizontal drag slides (vertical drags still scroll the page); values
- * snap to [step].
+ * snap to [step]. [onHold]: a finger slides it, or has let go (a tap is both at once).
  */
 @Composable
-internal fun SliderField(value: Float, range: ClosedFloatingPointRange<Float>, step: Float, onChange: (Float) -> Unit, modifier: Modifier = Modifier) {
+internal fun SliderField(
+    value: Float, range: ClosedFloatingPointRange<Float>, step: Float, onChange: (Float) -> Unit, modifier: Modifier = Modifier, onHold: (Boolean) -> Unit = {},
+) {
     val colors = appColors
     val change by rememberUpdatedState(onChange)
+    val hold by rememberUpdatedState(onHold)
     var widthPx by remember { mutableIntStateOf(0) }
     val thumbPx = with(LocalDensity.current) { 12.dp.toPx() }
 
@@ -640,10 +681,23 @@ internal fun SliderField(value: Float, range: ClosedFloatingPointRange<Float>, s
             .fillMaxWidth()
             .height(28.dp)
             .onSizeChanged { widthPx = it.width }
-            .pointerInput(range, step) { detectTapGestures { change(valueAt(it.x)) } }
+            .pointerInput(range, step) {
+                detectTapGestures {
+                    hold(true)
+                    change(valueAt(it.x))
+                    hold(false)
+                }
+            }
             // The thumb tracks the finger position, not the drag deltas after touch slop.
             .pointerInput(range, step) {
-                detectHorizontalDragGestures(onDragStart = { change(valueAt(it.x)) }) { event, _ ->
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        hold(true)
+                        change(valueAt(it.x))
+                    },
+                    onDragEnd = { hold(false) },
+                    onDragCancel = { hold(false) },
+                ) { event, _ ->
                     event.consume()
                     change(valueAt(event.position.x))
                 }

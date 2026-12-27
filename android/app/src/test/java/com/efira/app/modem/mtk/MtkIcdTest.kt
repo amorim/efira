@@ -133,8 +133,8 @@ class MtkIcdTest {
         assertEquals(32.0, json.getDouble("l1_raised"), 1e-9)
     }
 
-    /** An "EL1 PDSCH Decoding Results" record of passed [blocks]: (carrier, RBs, codeword, size in bytes). */
-    private fun decoded(age: Long, vararg blocks: List<Int>): MtkNr.Record {
+    /** An "EL1 PDSCH Decoding Results" record of [blocks]: (carrier, RBs, codeword, size in bytes); the first [failed] of them failed. */
+    private fun decoded(age: Long, vararg blocks: List<Int>, failed: Int = 0): MtkNr.Record {
         val layout = MtkIcdLayouts.layout(MtkIcdLayouts.LTE_PDSCH, 6)!!
         val body = body(MtkIcdLayouts.LTE_PDSCH, 6, mapOf("Serving Cell ID" to 245, "TM" to 4))
         fun put(bit: Int, width: Int, value: Long) {
@@ -147,7 +147,7 @@ class MtkIcdTest {
             val at = k * (64 + 96)
             put(layout.partCount!!.bit + at, layout.partCount!!.width, 1)
             field("Carrier Index", at, carrier); field("Number of RBs", at, rbs); field("MCS", at, 22); field("Modulation Scheme", at, 3)
-            field("Codeword Index", at, word); field("CRC Result", at, 1); field("TB Size", at, bytes)
+            field("Codeword Index", at, word); field("CRC Result", at, if (k < failed) 0 else 1); field("TB Size", at, bytes)
         }
         val head = ByteArray(20).also { it[0] = 0x11; it[6] = 0x0D; it[7] = 0x70 }
         return MtkNr.record(age, head + body)!!
@@ -187,6 +187,41 @@ class MtkIcdTest {
         }
         val kept = DiagStats.parse(JSONObject(MtkLte.statistics(more + decoded)!!.toString()))
         assertEquals(listOf(32.0, 40.0), kept.carriers[1].cwMbps!!.map { Math.round(it * 1e6) / 1e6 })
+    }
+
+    @Test
+    fun downlinkTheL1HardlyCountedIsTheMacs() {
+        // Dimensity 9400, one carrier at 36 Mbit/s: the L1 counts 8 blocks a codeword in a second, 0.1 Mbit/s, two of
+        // three failed; the decoding results list them all, one of ten failed.
+        val pcell = lte().filter { it.code != MtkIcdLayouts.LTE_TB0 && it.code != MtkIcdLayouts.LTE_TB1 && MtkLte.serving(it.body)?.carrier != 1 }
+        fun seconds(blocks: Long, bits: Long) = (0 until 5).flatMap { k ->
+            val age = 50L + 1_000L * k
+            listOf(
+                record(MtkIcdLayouts.LTE_TB0, 4, age, mapOf("Serving Cell Index" to 0, "MIMO PDSCH Throughput0" to bits, "DL TB Number0" to blocks, "DL BLER0" to 66)),
+                record(MtkIcdLayouts.LTE_TB1, 4, age, mapOf("Serving Cell Index" to 0, "MIMO PDSCH Throughput1" to bits, "DL TB Number1" to blocks, "DL BLER1" to 66)),
+                record(MtkIcdLayouts.LTE_MAC_DL, 3, age + 500, mapOf("EMAC Throughput DL" to 36_000_000)),
+            )
+        }
+        val words = Array(20) { listOf(0, 75, it % 2, 4_000) }
+        fun results(newest: Long) = (0 until 4).map { k -> decoded(newest + 20 * k, *words, failed = 2) }
+        val json = MtkLte.statistics(pcell + seconds(8, 50_000) + results(60))!!
+        val carrier = DiagStats.parse(JSONObject(json.toString())).carriers.single()
+        // 36 of passed blocks, 40 of scheduled ones, which the pages show.
+        assertEquals(36.0, json.getJSONArray("carriers").getJSONObject(0).getDouble("mbps"), 1e-6)
+        assertEquals(40.0, carrier.mbps, 1e-6)
+        assertEquals(360.0, json.getDouble("l1_raised"), 1e-9)
+        assertEquals(10.0, carrier.bler!!, 0.0)
+        assertEquals(listOf(20.0, 20.0), carrier.cwMbps!!.map { Math.round(it * 1e6) / 1e6 })
+        // Not one block counted: the same rate, with no factor to log.
+        val none = MtkLte.statistics(pcell + seconds(0, 0) + results(60))!!
+        assertEquals(40.0, DiagStats.parse(JSONObject(none.toString())).carriers.single().mbps, 1e-6)
+        assertNull(none.opt("l1_raised"))
+        // The last block decoded over a second ago, or no decoding results at all: the L1's figures stand.
+        for (records in listOf(results(1_100), emptyList())) {
+            val idle = MtkLte.statistics(pcell + seconds(8, 50_000) + records)!!
+            assertEquals(0.1, idle.getJSONArray("carriers").getJSONObject(0).getDouble("mbps"), 1e-9)
+            assertEquals(66.0, DiagStats.parse(JSONObject(idle.toString())).carriers.single().bler!!, 0.0)
+        }
     }
 
     @Test
@@ -517,7 +552,7 @@ class MtkIcdTest {
         assertEquals(-88.0, MtkNr.csiRs(csirsV5.body)!!.rsrp!!, 0.0)
         assertEquals(21.0, MtkNr.csiRs(csirsV5.body)!!.sinr!!, 0.0)
 
-        // 0x9033 NL1 Sync Serving Beam Measurement (v1, v4, v5): RSRP/SINR fallback only.
+        // 0x9033 NL1 Sync Serving Beam Measurement (v1, v4, v5): RSRP fallback only.
         val beamV1 = record(
             MtkIcdLayouts.NR_SYNC_BEAM, 1, 80, mapOf("Carrier index" to 0),
             listOf(
@@ -549,11 +584,11 @@ class MtkIcdTest {
         assertEquals(-104.0, pcell.rsrp!!, 0.0)
         assertEquals(1.0, pcell.sinr!!, 0.0)
 
-        // When 0x9001 is absent and only DCI + 0x9033 exist, 0x9033 supplies fallback RSRP and SINR.
+        // When 0x9001 is absent and only DCI + 0x9033 exist, 0x9033 supplies the RSRP; its SNR is not the SS-SINR.
         val dciOnly = record(MtkNrLayouts.DCI, 10, 50, mapOf("Cell Index" to 0, "Physical Cell ID" to 248, "NARFCN" to 372750))
         val beamFallback = DiagStats.parse(JSONObject(MtkNr.statistics(listOf(dciOnly, beamV5))!!.toString())).nr.single()
         assertEquals(-86.0, beamFallback.rsrp!!, 0.0)
-        assertEquals(23.0, beamFallback.sinr!!, 0.0)
+        assertNull(beamFallback.sinr)
         assertNull(beamFallback.beamSinr)
 
         // When 0x9023 TRS is present for the same PCI, 0x9023 takes precedence over 0x9016.

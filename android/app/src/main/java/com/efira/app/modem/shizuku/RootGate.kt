@@ -5,11 +5,10 @@ import android.os.IInterface
 import android.os.Parcel
 import android.os.RemoteException
 import com.efira.app.modem.SimControl
+import com.efira.app.modem.qc.RootShell
 import java.io.FileDescriptor
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 
 /**
  * Root access without Shizuku: takes the shell user's identity (`su 2000`) and sends each system service call through
@@ -20,12 +19,12 @@ import kotlin.concurrent.thread
  * [su] runs a command through `su` as the named user (null: root), returning output with errors mixed in; throws on
  * timeout.
  */
-internal class RootGate(private val su: (user: String?, command: String, timeoutMs: Long) -> String = ::throughSu) : Gate {
+internal class RootGate(private val su: (user: String?, command: String, timeoutMs: Long) -> String = RootShell::runAs) : Gate {
     /**
      * The shell user where this phone's `su` accepts a user (Magisk and KernelSU do), else root itself, which also
      * passes telephony's checks under its own name ([caller]). Queried once.
      */
-    private val user: String? by lazy { SHELL_USER.takeIf { runCatching { su(it, "id -u", CHECK_MS).trim() == it }.getOrDefault(false) } }
+    private val user: String? by lazy { RootShell.SHELL_USER.takeIf { runCatching { su(it, "id -u", CHECK_MS).trim() == it }.getOrDefault(false) } }
 
     val asShellUser: Boolean get() = user != null
 
@@ -57,31 +56,8 @@ internal class RootGate(private val su: (user: String?, command: String, timeout
     companion object {
         private const val CHECK_MS = 10_000L
 
-        /** Android's shell user ID, as passed to `su`. */
-        private const val SHELL_USER = "2000"
-
         /** Timeout for one call; manual network selection waits for registration, minutes at worst. */
         const val CALL_MS = 150_000L
-
-        /** Runs [command] through root's `su`, as [user] where one is given. */
-        fun throughSu(user: String?, command: String, timeoutMs: Long): String {
-            val process = try {
-                ProcessBuilder(listOfNotNull("su", user, "-c", command)).redirectErrorStream(true).start()
-            } catch (failure: IOException) {
-                throw IOException("no su on this phone", failure)
-            }
-            try {
-                process.outputStream.close()
-                val out = StringBuffer()
-                // Read on another thread so the wait below, not a blocking read, enforces the timeout.
-                val reader = thread(isDaemon = true, name = "efira-root-gate") { runCatching { process.inputStream.bufferedReader().forEachLine { out.append(it).append('\n') } } }
-                if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) throw IOException("no answer within ${timeoutMs / 1000} s")
-                reader.join(500)
-                return out.toString()
-            } finally {
-                process.destroy()
-            }
-        }
     }
 }
 

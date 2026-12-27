@@ -136,4 +136,36 @@ class MediatekAtTest {
         assertEquals("AT+EMMCHLCK=1,7,0,1300: ERROR", runCatching { refusing.apply(ForcingCommand.LockCells(1300, emptyList())) }.exceptionOrNull()?.message)
         assertEquals(listOf("AT+EMMCHLCK=1,7,0,1300,-1,3", "AT+EMMCHLCK=1,7,0,1300"), tried.filter { it.startsWith("AT+EMMCHLCK=1,") })
     }
+
+    /** A modem that takes [answers] in turn for `AT+CGATT=…` (null: OK) and says whether it is [attached]. */
+    private class Packet(var attached: Boolean?, vararg answers: String?) {
+        private val left = ArrayDeque(answers.toList())
+        val sent = ArrayList<String>()
+
+        fun ask(command: String): String {
+            if (command == "AT+CGATT?") return "+CGATT: ${if (attached ?: throw java.io.IOException("no answer")) 1 else 0}"
+            sent += command
+            left.removeFirstOrNull()?.let { throw java.io.IOException(it) }
+            return ""
+        }
+    }
+
+    @Test
+    fun reattachesPacketData() {
+        val fine = Packet(attached = false)
+        assertNull(MediatekAt.reattach(fine::ask))
+        assertEquals(listOf("AT+CGATT=0", "AT+CGATT=1"), fine.sent)
+        // Refused at once: the SIM never left.
+        val refused = Packet(attached = true, "+CME ERROR: 100")
+        assertEquals("the detach: +CME ERROR: 100", MediatekAt.reattach(refused::ask))
+        assertEquals(listOf("AT+CGATT=0"), refused.sent)
+        // No answer to the detach, nor to what it did: attached anyway.
+        val silent = Packet(attached = null, "no final answer")
+        assertNull(MediatekAt.reattach(silent::ask))
+        assertEquals(listOf("AT+CGATT=0", "AT+CGATT=1"), silent.sent)
+        // The network refuses the SIM's data.
+        val barred = Packet(attached = false, null, "+CME ERROR: 107", "+CME ERROR: 107", "+CME ERROR: 107")
+        assertEquals("detached, but the attach after it: +CME ERROR: 107", MediatekAt.reattach(barred::ask))
+        assertEquals(4, barred.sent.size)
+    }
 }

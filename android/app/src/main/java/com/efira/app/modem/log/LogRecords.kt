@@ -1,6 +1,7 @@
 package com.efira.app.modem.log
 
 import com.efira.app.modem.Blocked
+import com.efira.app.modem.CellNetworks
 import com.efira.app.modem.CellRole
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.RadioCell
@@ -516,6 +517,8 @@ internal class RecordCodec {
             // Later still: Android's NR timing advance in µs, and 1 when the SINR comes from the signal report. Older
             // readers skip them.
             cell.timingAdvanceUs, if (cell.sinrReported) 1 else null,
+            // Then the networks of a shared cell, one number each ([networkCode]).
+            *CellNetworks.split(cell.networks).mapNotNull(::networkCode).take(NETWORKS).toTypedArray(),
         )
         var mask = 0L
         fields.forEachIndexed { index, value -> if (value != null) mask = mask or (1L shl index) }
@@ -543,10 +546,22 @@ internal class RecordCodec {
             arfcn = int(5), band = int(6), bandwidthKhz = int(7), rsrp = level(8), rsrq = level(9), rssi = level(10),
             sinr = level(11), cqi = int(12), timingAdvance = int(13), csiRsrp = level(14), csiRsrq = level(15), csiSinr = level(16), beam = int(17),
             timingAdvanceUs = int(18), sinrReported = int(19) == 1,
+            networks = CellNetworks.join((20 until 20 + NETWORKS).mapNotNull { int(it)?.let(::networkOfCode) }),
         )
         // Fields from a later version, all numbers: skipped.
-        for (index in 20 until 64) if (has(index)) input.varint()
+        for (index in 20 + NETWORKS until 64) if (has(index)) input.varint()
         return cell
+    }
+
+    /** "262-01" as 2620012: the country, the network in three digits, how many of them it is written with. */
+    private fun networkCode(network: String): Int? {
+        val mnc = network.substringAfter('-')
+        return CellNetworks.number(network)?.let { it * 10 + mnc.length }
+    }
+
+    private fun networkOfCode(code: Int): String {
+        val digits = (code % 10).coerceIn(2, 3)
+        return "%03d-%0${digits}d".format(code / 10_000, code / 10 % 1000)
     }
 
     private companion object {
@@ -577,6 +592,9 @@ internal class RecordCodec {
         val RATS = listOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR, Rat.CDMA, Rat.EVDO)
         val ROLES = listOf(CellRole.PRIMARY, CellRole.SECONDARY, CellRole.NEIGHBOUR)
         val BLOCKED = listOf(Blocked.PERMISSION, Blocked.LOCATION_OFF, Blocked.NO_SIM)
+
+        /** The most networks an NR cell lists (38.331, maxPLMN); LTE's are six. */
+        const val NETWORKS = 12
 
         /** Buffer for a record's body, built before its length is known. */
         val BODY = ThreadLocal.withInitial { ByteSink(8192) }

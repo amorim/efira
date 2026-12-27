@@ -9,7 +9,8 @@ class Timed<T>(val at: Long, val value: T)
  * number of readers.
  *
  * Items are expected in time order; one that arrives slightly early (modem clock vs. phone clock) is keyed by the
- * latest time before it, so a search never misses an item already in the list.
+ * latest time before it, so a search never misses an item already in the list. [insert] is for lists of several sources,
+ * some of which tell seconds late.
  */
 internal class Track<T>(private val atOf: (T) -> Long) {
     @Volatile
@@ -30,6 +31,26 @@ internal class Track<T>(private val atOf: (T) -> Long) {
         }
         items[count] = item
         keys[count] = if (count == 0) atOf(item) else maxOf(atOf(item), keys[count - 1])
+        size = count + 1
+    }
+
+    /** Adds [item] among the others by its time: one that is told late. Lists given out before stay as they are. */
+    fun insert(item: T) {
+        val at = atOf(item)
+        val place = count(at)
+        val count = size
+        if (place == count) return add(item)
+        val room = if (count == items.size) count * 2 else items.size
+        val placed = arrayOfNulls<Any?>(room)
+        val placedKeys = LongArray(room)
+        items.copyInto(placed, 0, 0, place)
+        keys.copyInto(placedKeys, 0, 0, place)
+        placed[place] = item
+        placedKeys[place] = at
+        items.copyInto(placed, place + 1, place, count)
+        keys.copyInto(placedKeys, place + 1, place, count)
+        items = placed
+        keys = placedKeys
         size = count + 1
     }
 

@@ -123,6 +123,38 @@ class MtkMonitorTest {
         assertEquals("26881287 1498 8 10000", "${named.cellId} ${named.tac} ${named.band} ${named.bandwidthKhz}")
     }
 
+    /**
+     * Android lists two registered LTE cells around a handover, the one left and the new one, in either order and one of
+     * them at times by its identity and level alone: one primary cell is left, the modem's, with its statistics.
+     */
+    @Test
+    fun oneCellInUseAroundAHandover() {
+        val got = mapOf(2 to mapOf(MtkEm.EL1_STATUS to bytes("el1")))
+        fun cell(pci: Int?, arfcn: Int?, id: Long, rsrp: Double) =
+            RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, mcc = "262", mnc = "02", tac = 1, cellId = id, pci = pci, arfcn = arfcn, rsrp = rsrp)
+        fun shown(got: Map<Int, Map<String, ByteArray>>, vararg cells: RadioCell): SimRadio = MediatekSource.merged(reading(*cells), layout, got).snapshot.sims.single()
+        fun primaries(sim: SimRadio) = sim.cells.filter { it.role == CellRole.PRIMARY }.map { "${it.arfcn}/${it.pci} ${it.cellId} ${it.rsrp}" }
+        val new = cell(494, 2850, 2, -97.0)
+        val left = cell(429, 1300, 1, -80.0)
+        val nameless = cell(null, null, 1, -80.0)
+        for (cells in listOf(listOf(new, left), listOf(left, new), listOf(new, nameless), listOf(nameless, new))) {
+            val sim = shown(got, *cells.toTypedArray())
+            assertEquals(listOf("2850/494 2 -95.0"), primaries(sim))
+            assertEquals(494, sim.diag!!.carriers.single().pci)
+        }
+        // Neither of the two is the modem's: its cell alone, by its own identity (none yet).
+        val other = shown(got, left, cell(140, 3749, 3, -90.0))
+        assertEquals(listOf("2850/494 null -95.0"), primaries(other))
+        assertEquals("262-02", "${other.primary!!.mcc}-${other.primary!!.mnc}")
+        // The cells around stay, and so do both of Android's where the modem has named none.
+        val near = RadioCell(rat = Rat.LTE, role = CellRole.NEIGHBOUR, pci = 429, arfcn = 1300, rsrp = -90.0)
+        assertEquals(listOf(429), shown(got, new, near).neighbours.map { it.pci })
+        assertEquals(2, primaries(shown(mapOf(2 to emptyMap()), new, left)).size)
+        // On another technology the last L1 status counts for nothing.
+        val wcdma = RadioCell(rat = Rat.WCDMA, role = CellRole.PRIMARY, pci = 100, arfcn = 10700)
+        assertEquals(listOf(Rat.WCDMA), MediatekSource.merged(reading(wcdma, mode = NetworkMode.WCDMA), layout, got).snapshot.sims.single().cells.map { it.rat })
+    }
+
     @Test
     fun servingCellIdentity() {
         val serving = MtkEm.serving(message(MtkEm.SERVING), bytes("serving"))!!
@@ -279,6 +311,62 @@ class MtkMonitorTest {
         assertEquals(3749, attempt.earfcn)
         assertEquals(140, attempt.pci)
         assertNotNull(attempt.grant)
+        assertNull(attempt.preamble)
+    }
+
+    private fun accesses(vararg records: Pair<Int, String>): List<com.efira.app.modem.RachAccess> {
+        val tracker = RachTracker()
+        records.forEachIndexed { i, (code, json) -> tracker.on(QcDecode.log(QcLogRaw(i + 1L, 1_000L * i, 1, code, json.toByteArray())) as RachLog) }
+        return tracker.of(0)
+    }
+
+    /**
+     * A Helio G85 (MOLY.LR12A.R3) at a handover with preamble 59 assigned, and the connection after it: each trigger names
+     * the access before it, the end its own.
+     */
+    @Test
+    fun anAccessIsOfTheKindItsEndNames() {
+        val cell = """"config":{"target":-100,"ramp":2,"group_a":48,"preambles":52,"max":8,"cr_ms":64,"group_a_bytes":7,"msg3_offset":0,"msg3_max":5,"window":10}"""
+        val (handover, connection) = accesses(
+            MtkRach.CODE_TRIGGER to """{"reason":0,"contention":1,$cell}""",
+            MtkRach.CODE_END to """{"preamble":0,"contention":0,"grant":85088,"earfcn":250,"pci":124,$cell,"result":0}""",
+            MtkRach.CODE_TRIGGER to """{"reason":5,"contention":0,$cell}""",
+            MtkRach.CODE_MSG2 to """{"frame":440,"subframe":5,"ta":19,"rnti":26409}""",
+            MtkRach.CODE_MSG4 to """{"frame":441,"subframe":5,"passed":true}""",
+            MtkRach.CODE_END to """{"preamble":0,"contention":1,"grant":57880,"earfcn":6400,"pci":55,$cell,"result":0}""",
+        )
+        assertEquals(false, handover.contention)
+        assertNull(handover.reason)
+        assertNull(handover.last!!.preamble)
+        assertEquals(124, handover.last!!.pci)
+        assertEquals(true, connection.contention)
+        assertNull(connection.reason)
+        assertNull(connection.last!!.preamble)
+        assertEquals(RachResult.SUCCESS, connection.result)
+        // Where nothing speaks against it, the reason stays.
+        val request = accesses(
+            MtkRach.CODE_TRIGGER to """{"reason":0,"contention":1,$cell}""", MtkRach.CODE_END to """{"preamble":0,"contention":1,"pci":92,$cell,"result":0}""",
+        ).single()
+        assertEquals(com.efira.app.modem.RachReason.CONNECTION_REQUEST, request.reason)
+        assertEquals(true, request.contention)
+        // The trigger's own line of events names no reason: it is the access before's.
+        val trigger = QcDecode.log(QcLogRaw(1, 1_000, 1, MtkRach.CODE_TRIGGER, """{"reason":0,"contention":1,$cell}""".toByteArray())) as com.efira.app.modem.qc.RachTrigger
+        assertTrue(trigger.before)
+        assertNull(trigger.contention)
+        // An end whose trigger was not heard.
+        assertNull(accesses(MtkRach.CODE_END to """{"preamble":0,"contention":0,"pci":124,"result":0}""").single().last!!.preamble)
+    }
+
+    /** A Dimensity's trigger names its own access, and its preamble 0 is one. */
+    @Test
+    fun aDimensitysTriggerAndPreambleStand() {
+        val access = accesses(
+            MtkRach.CODE_TRIGGER to """{"reason":0,"known":true,"contention":1,"config":{"target":-104,"group_a":52,"preambles":52}}""",
+            MtkRach.CODE_END to """{"counter":1,"result":0,"contention":1,"preamble":0,"pci":7,"config":{"target":-104,"group_a":52,"preambles":52}}""",
+        ).single()
+        assertEquals(0, access.last!!.preamble)
+        assertEquals(true, access.contention)
+        assertEquals(com.efira.app.modem.RachReason.CONNECTION_REQUEST, access.reason)
     }
 
     @Test

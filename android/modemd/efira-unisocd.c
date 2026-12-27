@@ -9,8 +9,9 @@
  *     type 0x68 -> 0x9C). Kept open only when it is the AT path.
  *   - AT (/dev/stty_*<ring>): one ring of the prefix that nobody else holds.
  *   - Log node (/dev/slog_*): opened, and the modem's log output switched on with AT+ARMLOG=1 if it was off, only while
- *     the app polls the raw stream; put back as found when the polls stop, on {"diag","on":false} and at exit. SMP
- *     frames (12-byte header 7E 7E 7E 7E + checksum) go to stream_ring.h as they are.
+ *     the app polls the stream; put back as found when the polls stop, on {"diag","on":false} and at exit. SMP
+ *     frames (12-byte header 7E 7E 7E 7E + checksum) go to stream_ring.h as they are, after one with the modem's answer
+ *     to the version query, which the phone's logger puts at the head of its files too.
  *
  * Abstract Unix socket JSON protocol (one line each way, SO_PEERCRED checked against -uid):
  *   {"cmd":"version"}                      -> {"ok":true,"version":"1","mode":"...","at":"...","diag":"...","log":"...","fw":"...","error":"..."}
@@ -46,7 +47,7 @@
 #include "unisoc_proto.h"
 #include "unisoc_start.h"
 
-#define VERSION "3"
+#define VERSION "4"
 #define DEFAULT_SOCK "efira_unisoc"
 #define LOCK_FILE "/dev/efira-unisocd.lock"
 /* Left while the modem's log output is on by the helper's doing; /dev is tmpfs, so a reboot clears it. */
@@ -71,6 +72,11 @@
  * inside the app's 8 s socket timeout.
  */
 #define ARMLOG_MS 2000
+/* AT+SPCAPLOG=1 follows a confirmed AT+ARMLOG=1 only, so it adds to 5.1 s of the above. */
+#define CAPLOG_MS 1000
+/* What the log node holds of an earlier session is read until it is quiet this long, at most DRAIN_MAX_MS. */
+#define DRAIN_QUIET_MS 20
+#define DRAIN_MAX_MS 200
 /*
  * AT+ARMLOG=0. At exit at most twice (the session's stop, then finish's restore), 2 x (0.6 + 1) s, inside the 9 s the
  * app waits before it kills the helper.
@@ -125,6 +131,9 @@ static char at_path[128] = "";
 static char diag_path[128] = "";
 static char log_path[128] = "";
 static char fw_version[256] = "";
+/* The DIAG answer to the version query, whole; empty when the firmware came from AT+CGMR. */
+static uint8_t ver_rsp[1024];
+static size_t ver_len = 0;
 static char last_error[512] = "";
 /* Why the log session could not start; answered to every diag request until {"diag","on":false}. */
 static char log_error[256] = "";
@@ -132,6 +141,8 @@ static char log_error[256] = "";
 static unisoc_log_t log_session = { -1, 0, "" };
 static pthread_t log_tid;
 static int log_running = 0;
+/* The session's version frame is still to be put at the head of the stream. */
+static int ver_due = 0;
 /* Tells the reader to leave its loop; the node is closed only after it has. */
 static atomic_int log_stop = 0;
 
@@ -346,7 +357,10 @@ static int op_diag_version(void *ctx, int fd, char *fw, size_t cap) {
     uint8_t cmd[64], rsp[2048];
     int clen = unisoc_build_ver_cmd(cmd, sizeof cmd);
     int rlen = clen > 0 ? diag_exchange(fd, UNISOC_DIAG_VER_TYPE, cmd, (size_t)clen, rsp, sizeof rsp, DIAG_TIMEOUT_MS) : -1;
-    return rlen >= 9 && unisoc_parse_ver_rsp(rsp, (size_t)rlen, fw, cap) > 0;
+    if (rlen < 9 || unisoc_parse_ver_rsp(rsp, (size_t)rlen, fw, cap) <= 0) return 0;
+    ver_len = (size_t)rlen <= sizeof ver_rsp ? (size_t)rlen : 0;
+    memcpy(ver_rsp, rsp, ver_len);
+    return 1;
 }
 
 static int op_tty_at(void *ctx, int fd) {
@@ -503,17 +517,30 @@ static int log_op_open_read(void *ctx, const char *path) {
     return open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 }
 
-/* Each AT line of the session; AT+ARMLOG=0 gets the shorter timeout. */
+static void log_op_drain(void *ctx, int fd) {
+    (void)ctx;
+    uint8_t old[4096];
+    int64_t end = mono_ms() + DRAIN_MAX_MS;
+    while (!cancelled() && mono_ms() < end) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int r = poll(&pfd, 1, DRAIN_QUIET_MS);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0 || read(fd, old, sizeof old) <= 0) break;
+    }
+}
+
+/* Each AT line of the session, with its own timeout. */
 static int log_op_at(void *ctx, const char *line, char *reply, size_t cap) {
     (void)ctx;
     char fin[64];
     pthread_mutex_lock(&at_mu);
-    int rc = run_at_locked(line, reply, cap, fin, sizeof fin, strcmp(line, "AT+ARMLOG=0") == 0 ? ARMLOG_OFF_MS : ARMLOG_MS);
+    int wait_ms = strcmp(line, "AT+ARMLOG=0") == 0 ? ARMLOG_OFF_MS : strcmp(line, "AT+SPCAPLOG=1") == 0 ? CAPLOG_MS : ARMLOG_MS;
+    int rc = run_at_locked(line, reply, cap, fin, sizeof fin, wait_ms);
     pthread_mutex_unlock(&at_mu);
     return rc == 0 && strcmp(fin, "OK") == 0 ? 0 : -1;
 }
 
-static const unisoc_log_ops_t log_ops = { NULL, log_op_held, log_op_open_read, op_close, log_op_at, op_mark };
+static const unisoc_log_ops_t log_ops = { NULL, log_op_held, log_op_open_read, op_close, log_op_at, op_mark, log_op_drain };
 
 /* Starts the log session and its reader; 1 on success, else [log_error] says why (kept until the app lets go). */
 static int log_begin(void) {
@@ -535,7 +562,16 @@ static int log_begin(void) {
     }
     snprintf(log_path, sizeof log_path, "%s", declared_log);
     log_running = 1;
+    ver_due = ver_len > 0;
     return 1;
+}
+
+/* The version answer as the phone's logger writes it to its files: a frame of channel 1, type 0x9D. Under state_mu. */
+static void keep_version(void) {
+    uint8_t frame[UNISOC_SMP_HEAD_LEN + sizeof ver_rsp];
+    int n = unisoc_smp_build(1, 0x9D, 0x5A5A, ver_rsp, ver_len, frame, sizeof frame);
+    if (n > 0) stream_keep(KIND_UNISOC_SMP, 0, frame, n);
+    ver_due = 0;
 }
 
 /* Stops the reader first, then puts the log output back and closes the node. */
@@ -786,7 +822,9 @@ static void handle_line(int cfd, const char *line) {
         pthread_mutex_lock(&state_mu);
         stream_last_poll = mono_ms();
         stream_level = level;
-        int ok = ring_on(1) && stream_answer(since, level, -1, head, sizeof head, &hn, &bytes, &nbytes) == 0;
+        int on_now = ring_on(1);
+        if (on_now && ver_due) keep_version();
+        int ok = on_now && stream_answer(since, level, -1, head, sizeof head, &hn, &bytes, &nbytes) == 0;
         pthread_mutex_unlock(&state_mu);
         if (!ok) {
             const char *err = "{\"ok\":false,\"error\":\"stream oom\"}\n";

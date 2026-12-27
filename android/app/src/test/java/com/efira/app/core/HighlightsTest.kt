@@ -51,6 +51,16 @@ class HighlightsTest {
     }
 
     @Test
+    fun bandsAsFilesNameThem() {
+        for (text in listOf("B20", "20", " b20 ", "LTE 20", "LTE20")) assertEquals(text, listOf("B20"), Highlights.namedBands(text, nr = false))
+        for (text in listOf("n78", "78", "N78", "NR78")) assertEquals(text, listOf("n78"), Highlights.namedBands(text, nr = true))
+        assertEquals(listOf("n77", "n78"), Highlights.namedBands("n77/78", nr = true))
+        // Frequencies and other words are no bands.
+        for (text in listOf(null, "", "800", "L1800", "1800", "0", "B", "mid", "B3/")) assertEquals(text, emptyList<String>(), Highlights.namedBands(text, nr = false))
+        assertEquals(emptyList<String>(), Highlights.namedBands("700", nr = true))
+    }
+
+    @Test
     fun addingReplacingRemovingAndNextHue() {
         var set = Highlights().with(Highlight("B20", 0)).with(Highlight("L1300", 1)).with(Highlight("n78", 2))
         assertEquals(listOf("B20", "n78"), set.bands.map { it.key })

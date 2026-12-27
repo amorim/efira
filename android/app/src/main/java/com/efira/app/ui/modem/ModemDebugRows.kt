@@ -72,16 +72,17 @@ internal fun AntennasCard(sim: ResolvedSim, debug: ModemDebug) {
 
 /**
  * Each carrier's SNR per receive antenna, measured on the SSB and on the tracking signal ([DiagNrCarrier.sinrRx],
- * [DiagNrCarrier.csiSinrRx]). Six antennas leave no room for the unit.
+ * [DiagNrCarrier.csiSinrRx]), or [received]: on its data ([DiagNrCarrier.pdschSinrRx]), from a source with only that. Six
+ * antennas leave no room for the unit.
  */
 @Composable
-internal fun AntennaSnrCard(list: List<DiagNrCarrier>, leg: Boolean) {
+internal fun AntennaSnrCard(list: List<DiagNrCarrier>, leg: Boolean, received: Boolean = false) {
     val antennas = if (list.any { antennasOf(it) > 4 }) 6 else 4
     Card {
         list.forEachIndexed { index, carrier ->
             if (index > 0) PartLine()
             MatrixTitles((0 until antennas).map { "RX$it" }, label = nrTitle(carrier, index, leg), labelColor = carrierInk(index))
-            for ((name, values) in listOf("SS SINR" to carrier.sinrRx, "CSI SINR" to carrier.csiSinrRx)) {
+            for ((name, values) in if (received) listOf("PDSCH SINR" to carrier.pdschSinrRx) else listOf("SS SINR" to carrier.sinrRx, "CSI SINR" to carrier.csiSinrRx)) {
                 MatrixLine(name, antennas) { k ->
                     val value = values?.getOrNull(k)
                     LevelBar(Level.SINR, value, value?.let { if (antennas > 4) level(Math.round(it).toDouble()) else "${level(it)} dB" }, rat = Rat.NR)
@@ -124,6 +125,12 @@ internal fun DrxCard(drx: DebugDrx) {
     fun slots(value: Int?): String? = value?.let { if (it == 1) "1 slot" else "$it slots" }
     Card {
         Section("DRX")
+        // Samsung's service mode has this timer alone.
+        if (drx == DebugDrx(onDurationMs = drx.onDurationMs)) {
+            Facts("On Duration", drx.onDurationMs?.let { "${trim(it)} ms" }, null, null)
+            Spacer(Modifier.height(4.dp))
+            return@Card
+        }
         Facts("State", drx.active?.let { if (it) "Active" else "Inactive" }, "Active Time", drx.awake?.let { "${it.roundToInt()} %" }, "Long Cycle", ms(drx.longCycleMs))
         Facts(
             "On Duration", drx.onDurationMs?.let { "${trim(it)} ms" }, "Inactivity", ms(drx.inactivityMs),
@@ -140,7 +147,7 @@ internal fun ImsCard(ims: DebugIms) {
     Card {
         Section("IMS")
         Facts("Registration", ims.state, "Time Left", ims.leftSeconds?.let(::leftText))
-        Facts("P-CSCF", ims.proxy, null, null)
+        Facts("P-CSCF", ims.proxy, null, null, copies = CopyFirst)
         Spacer(Modifier.height(4.dp))
     }
     Spacer(Modifier.height(10.dp))

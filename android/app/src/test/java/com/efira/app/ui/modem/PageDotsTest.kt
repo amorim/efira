@@ -43,6 +43,27 @@ class PageDotsTest {
     }
 
     @Test
+    fun aDotOpensAndClosesItsStep() {
+        val idle = listOf(ModemPage.CELLS, ModemPage.SIGNALLING, ModemPage.EVENTS)
+        val places = DotPlaces(idle)
+        assertFalse(places.begin(idle))
+        assertTrue(places.begin(listOf(ModemPage.RACH) + idle))
+        assertEquals(3f, places.count, 0f)
+        places.move(0.5f)
+        assertEquals(3.5f, places.count, 0.001f)
+        // Gone again half way: from where it is, and it leaves the row only once closed.
+        assertTrue(places.begin(idle))
+        assertEquals(3.5f, places.count, 0.001f)
+        assertEquals(listOf(ModemPage.RACH) + idle, places.row.map { it.page })
+        places.move(1f)
+        assertEquals(idle, places.row.map { it.page })
+        assertEquals(3f, places.count, 0f)
+        // Leaving dots keep their places among the rest.
+        places.begin(listOf(ModemPage.EVENTS))
+        assertEquals(idle, places.row.map { it.page })
+    }
+
+    @Test
     fun atTheEndsItWaitsAndSetsOffBackAtOnce() {
         val scrub = scrub(8)
         assertEquals(9, scrub.move(5f, 10))

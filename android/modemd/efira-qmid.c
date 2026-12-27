@@ -89,7 +89,7 @@ int64_t modem_clock(void);
 #include <linux/qrtr.h>
 #endif
 
-#define VERSION "7"
+#define VERSION "8"
 
 /* Longest message either way: the most a QRTR datagram holds. */
 #define MESSAGE_MAX 65536
@@ -152,6 +152,8 @@ static const Message READS[] = {
 static const Message WRITES[] = {
     /* NAS: selection preference (technologies, bands, network), cell locks, network scan, attach. */
     { NAS, 0x0033 }, { NAS, 0x00D8 }, { NAS, 0x010E }, { NAS, 0x0021 }, { NAS, 0x0023 },
+    /* NAS: the LTE cell lock of modems older than 0x00D8. */
+    { NAS, 0x00AF },
     /* NAS: a GSM cell barred for a time. */
     { NAS, 0x00BE },
     /* NAS: NR barred on a network for a while, LTE detach, lifting the bar. */

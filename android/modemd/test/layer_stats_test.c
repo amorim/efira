@@ -170,13 +170,26 @@ int main(void) {
     data[5] = 1; data[77] = 0x02; put32(76 + 120, 9001);
     expect("NR PDCP UL 5.3", 0xB860, 76 + 248, 1, (const struct bearer[]){ { LAYER_NR_PDCP_UL, 8, 9001 } });
 
-    /* A bearer listed twice in one log counts once, with the sum. */
+    /* A bearer listed twice in one log counts once: the old and the new RLC entity, summed. */
     fresh(0xB84D, 0x00004);
     data[4] = 3;
-    data[84] = 2; put32(84 + 94, 5);
+    data[84] = 2; put32(84 + 94, 1000);
     data[184] = 7; put32(184 + 94, 9);
-    data[284] = 2; put32(284 + 94, 1000);
-    expect("the same bearer twice", 0xB84D, 384, 2, (const struct bearer[]){ { LAYER_NR_RLC_DL, 2, 1005 }, { LAYER_NR_RLC_DL, 7, 9 } });
+    data[284] = 2; put32(284 + 94, 5);
+    expect("the same bearer twice, old and new", 0xB84D, 384, 2, (const struct bearer[]){ { LAYER_NR_RLC_DL, 2, 1005 }, { LAYER_NR_RLC_DL, 7, 9 } });
+    /* Readings of one counter: the last one. */
+    put32(284 + 94, 1200);
+    expect("the same bearer twice, a counter growing", 0xB84D, 384, 2, (const struct bearer[]){ { LAYER_NR_RLC_DL, 2, 1200 }, { LAYER_NR_RLC_DL, 7, 9 } });
+    /* Seventeen readings are not a full backlog, eighteen are; eighteen bearers are none. */
+    fresh(0xB84D, 0x00004);
+    for (int i = 0; i < 18; i++) { data[84 + 100 * i] = 4; put32(84 + 100 * i + 94, 1000 * (i + 1)); }
+    data[4] = 17;
+    expect("a counter read 17 times", 0xB84D, 84 + 1700, 1, (const struct bearer[]){ { LAYER_NR_RLC_DL, 4, 17000 } });
+    data[4] = 18;
+    expect("a full backlog", 0xB84D, 84 + 1800, 0, NULL);
+    struct bearer all[18];
+    for (int i = 0; i < 18; i++) { data[84 + 100 * i] = (uint8_t)i; all[i] = (struct bearer){ LAYER_NR_RLC_DL, i, 1000u * (i + 1) }; }
+    expect("eighteen bearers", 0xB84D, 84 + 1800, 18, all);
 
     /* Versions without a usable byte counter give nothing. */
     fresh(0xB087, 48); data[4] = 1;

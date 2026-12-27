@@ -497,6 +497,7 @@ table.cells th { text-align: left; font-size: 10.5px; font-weight: 700; letter-s
 table.cells td { padding: 4px 8px 4px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
 table.cells td.r { color: var(--muted); font-weight: 700; font-size: 11.5px; }
 table.cells tr.nb td { color: var(--muted); }
+table.cells td.w { white-space: normal; }
 table.cells .lvl { min-width: 3.4em; padding: 0 5px; }
 /* Customization → Cell table: dense rows (no lines, little room, lower bars) and the cells in use on a grey band. */
 table.cells.dense td { padding-top: 1px; padding-bottom: 1px; border-bottom: 0; }
@@ -522,6 +523,7 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .plot canvas { display: block; width: 100%; height: 150px; touch-action: pan-y; cursor: pointer; }
 .plot .cross, .plot .mark { position: absolute; top: 0; bottom: 20px; width: 0; border-left: 1px solid var(--muted); pointer-events: none; }
 .plot .mark { border-left: 1.5px solid var(--accent); }
+.plot .sel { position: absolute; top: 0; bottom: 20px; background: color-mix(in srgb, var(--accent) 16%, transparent); border-inline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent); pointer-events: none; }
 .charts-end { height: 18px; }
 
 /* ---------- The map: the track over the base map picked (the app's), the place at the moment ---------- */
@@ -793,6 +795,7 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .fc > span { max-width: 100%; font-size: 11.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc > b, .nl-r > b, .nv-r > b, .mx > b, .bl > b { font-weight: 600; font-size: 14.5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .fc > b { min-height: 22px; display: flex; align-items: center; justify-content: center; }
+.fr-b > .fc > b { align-self: stretch; }
 .pg b.none { color: var(--muted); font-weight: 400; }
 .pg .good { color: var(--good); }
 .pg .bad { color: var(--bad); }
@@ -885,6 +888,8 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
   background: color-mix(in srgb, currentColor 15%, transparent); }
 .chip2.green { color: var(--good); background: color-mix(in srgb, var(--good) 14%, transparent); }
 .chip2.muted { color: var(--muted); background: color-mix(in srgb, var(--muted) 14%, transparent); }
+.chip2.lte { color: var(--ink-lte); background: color-mix(in srgb, var(--ink-lte) 14%, transparent); }
+.chip2.up { color: var(--ink-up); background: color-mix(in srgb, var(--ink-up) 14%, transparent); }
 .pg [data-ink="scc1"] { color: var(--scc1); } .pg [data-ink="scc2"] { color: var(--scc2); } .pg [data-ink="scc3"] { color: var(--scc3); }
 .pg [data-ink="scc4"] { color: var(--scc4); } .pg [data-ink="scc5"] { color: var(--scc5); } .pg [data-ink="scc6"] { color: var(--scc6); }
 .pg [data-ink="scc7"] { color: var(--scc7); } .pg [data-ink="second"] { color: var(--second); } .pg [data-ink="muted"] { color: var(--muted); }
@@ -1065,6 +1070,11 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .cz-sw[aria-checked="true"] i { background: var(--accent); box-shadow: none; }
 .cz-sw[aria-checked="true"] i::after { transform: translateX(14px); background: #FFFFFF; }
 .cz-g.cz-next { margin-top: 16px; }
+/* A row that goes with another's choice: it folds away, out of the keyboard's way too. */
+.cz-fold { display: grid; grid-template-rows: 1fr; transition: grid-template-rows .2s cubic-bezier(.2, 0, 0, 1), opacity .2s, visibility .2s; }
+.cz-fold > div { min-height: 0; overflow: hidden; }
+.cz-fold.off { grid-template-rows: 0fr; opacity: 0; visibility: hidden; }
+@media (prefers-reduced-motion: reduce) { .cz-fold { transition: none; } }
 /* «Levels»: a row a legend (its name, its colours), opened: its bounds and colours one under another. */
 .lv-g { margin: 14px 0 4px; font-size: 12px; font-weight: 700; color: var(--muted); }
 .lv { display: grid; }
@@ -1199,6 +1209,10 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 /* A head's value fills its column (its bar as long as the column, as the app's BarCell); the NR frequency runs over. */
 .cpage > .fr .fc > b { display: block; align-self: stretch; text-align: center; max-width: 100%; white-space: nowrap; overflow: hidden; line-height: 22px; }
 .cpage > .fr .fc > b.over { overflow: visible; }
+.cpage > .fr .fc > b:has(> .far) { overflow: visible; }
+.far { display: inline-block; margin: 0 -8px; }
+.far small { font-size: 1em; font-weight: 500; color: var(--muted); }
+.fc > span > b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
 .cpage > .fr .fc .bar { max-width: none; }
 .hl { display: grid; grid-template-columns: max-content minmax(0, min(44%, 160px)); justify-content: center; gap: 8px 10px; padding: 6px 12px; }
 .hl-r { display: contents; }
@@ -1213,6 +1227,9 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .ct-hd { padding: 3px 12px 5px; }
 .ct-hd > span { min-width: 0; font-size: 11px; color: var(--muted); text-align: center; white-space: nowrap; overflow: hidden; }
 .ct { border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: color-mix(in srgb, var(--paper-2) 45%, transparent); }
+/* Not the carriers' tables' rows, which have these names too (.ct, .ct-r). */
+.cpage > .ct { display: block; padding: 0; }
+.cpage .ct-r { border-top: 0; }
 .ct > .ctr + .ctr { border-top: 1px solid var(--line); }
 .ct.dense > .ctr { padding-top: 2px; padding-bottom: 2px; }
 .ct.dense > .ctr + .ctr { border-top: 0; }
@@ -1220,6 +1237,8 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .ct-r { font-size: 11px; font-weight: 700; text-align: center; }
 .ctr.nb .ct-r { font-weight: 500; color: var(--muted); }
 .ctr > b, .ct-b > b { min-width: 0; text-align: center; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; }
+/* A hopping channel's set: three lines at most, as the app's. */
+.ct > .ctr > b.ct-w { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; white-space: normal; font-size: 12.5px; line-height: 1.3; }
 .ctr.nb > b, .ctr.nb .ct-b > b { font-weight: 400; color: color-mix(in srgb, var(--ink) 60%, transparent); }
 .ctr b.none { color: var(--muted); font-weight: 400; }
 .ct-b { display: flex; flex-direction: column; align-items: center; min-width: 0; }
@@ -1558,5 +1577,5 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 </div>
 <div class="idle" id="idle" hidden><span class="idle-said" id="idle-said" role="status"></span>
 <div class="idle-in" id="idle-in"><span id="idle-text"></span><span class="idle-clock" id="idle-clock" aria-hidden="true"></span><button class="idle-do" id="idle-do" type="button"></button></div><i class="idle-bar" id="idle-bar"></i></div>
-<script src="/mlog/view-66.js"></script>
+<script src="/mlog/view-67.js"></script>
 </body></html>

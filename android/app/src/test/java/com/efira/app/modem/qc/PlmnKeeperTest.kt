@@ -2,6 +2,8 @@ package com.efira.app.modem.qc
 
 import com.efira.app.modem.PlmnLock
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** What the selection preference (GET 0x0034) says of an app-set PLMN lock, as a Snapdragon 750G replies. */
@@ -35,6 +37,18 @@ class PlmnKeeperTest {
         assertEquals(PlmnKeeper.Held.CHANGED, PlmnKeeper.held(lock, answer(tlv(0x16, 0))))
         // Another network locked (262 03).
         assertEquals(PlmnKeeper.Held.CHANGED, PlmnKeeper.held(lock, answer(tlv(0x16, 1), tlv(0x1B, 0x06, 0x01, 0x03, 0x00, 0x00))))
+    }
+
+    @Test
+    fun aLockJustSetIsNotLetGo() {
+        // Read before the modem was asked for the lock: still automatic.
+        val held = PlmnKeeper.held(lock, answer(tlv(0x16, 0)))
+        assertFalse(PlmnKeeper.gone(held, 0L))
+        assertFalse(PlmnKeeper.gone(held, PlmnKeeper.NEW_MS - 1))
+        // Later, or set in an earlier run: changed elsewhere, or never taken.
+        assertTrue(PlmnKeeper.gone(held, PlmnKeeper.NEW_MS))
+        assertTrue(PlmnKeeper.gone(held, null))
+        for (other in PlmnKeeper.Held.entries - PlmnKeeper.Held.CHANGED) assertFalse(PlmnKeeper.gone(other, null))
     }
 
     @Test

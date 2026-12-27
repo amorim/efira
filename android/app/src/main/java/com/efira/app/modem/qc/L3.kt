@@ -599,6 +599,18 @@ object L3 {
         return L3Message(number, at, sim, L3Layer.SIP, p[1].toInt() == 1, null, sip.name, detail, null, null, bytes)
     }
 
+    /** A SIP [text] another source has, as such a log of version 1 without the Call-ID before the text. */
+    fun sipLog(number: Long, at: Long, sim: Int, sent: Boolean, text: ByteArray): QcLogRaw {
+        val head = ByteArray(16)
+        head[0] = 1
+        head[1] = if (sent) 1 else 0
+        for (length in intArrayOf(4, 6)) {
+            head[length] = text.size.toByte()
+            head[length + 1] = (text.size shr 8).toByte()
+        }
+        return QcLogRaw(number, at, sim, IMS_SIP, head + text)
+    }
+
     // ── LTE RRC (0xB0C0) and NR RRC (0xB821): the logs' headers ───────────
 
     /**
@@ -940,6 +952,53 @@ object L3 {
         } ?: (channel ?: "RRC")
         val uplink = channel?.startsWith("UL")
         return L3Message(number, at, sim, L3Layer.LTE_RRC, uplink, channel, name, detail, pci, earfcn, pdu, channel?.let(::lteAsnType))
+    }
+
+    /** What an NB-IoT cell says of itself in SIB1-NB ([nbiotSib1]). */
+    data class NbiotSib1(val mcc: String, val mnc: String, val tac: Int, val cellId: Long, val band: Int)
+
+    /**
+     * The cell a SIB1-NB (a BCCH-DL-SCH-Message-NB) names, by its first network; null for another message, one cut
+     * short or garbled, or a network without an MCC of its own. Read up to the band, which every release sends at the same place.
+     */
+    fun nbiotSib1(pdu: ByteArray): NbiotSib1? {
+        val bits = Bits(pdu)
+        if (bits.flag() || !bits.flag()) return null
+        // Ten optional fields, p-Max the first; the hyperframe number's upper bits.
+        val maxPower = bits.flag()
+        bits.take(9)
+        bits.take(8)
+        val networks = bits.take(3) + 1
+        if (networks > 6) return null
+        var network: Pair<String, String>? = null
+        repeat(networks) { index ->
+            bits.flag()
+            val mcc = if (bits.flag()) List(3) { bits.take(4) } else null
+            val mnc = List(if (bits.flag()) 3 else 2) { bits.take(4) }
+            bits.flag()
+            if ((mcc.orEmpty() + mnc).any { it > 9 }) return null
+            if (index == 0) network = mcc?.let { it.joinToString("") to mnc.joinToString("") }
+        }
+        val tac = bits.take(16)
+        val cellId = bits.take(28).toLong()
+        // Barred, reselection within the frequency, the least RSRP and RSRQ, the greatest power.
+        bits.take(1 + 1 + 6 + 5 + if (maxPower) 6 else 0)
+        val band = bits.take(8) + 1
+        if (bits.short) return null
+        return network?.let { (mcc, mnc) -> NbiotSib1(mcc, mnc, tac, cellId, band) }
+    }
+
+    /** What a MIB-NB says of its cell ([nbiotMib]). */
+    data class NbiotMib(val accessBarring: Boolean?, val operationMode: String?)
+
+    /** A MIB-NB (a BCCH-BCH-Message-NB), the operation mode named as in a Qualcomm log; null for one cut short. */
+    fun nbiotMib(pdu: ByteArray): NbiotMib? {
+        val bits = Bits(pdu)
+        // Frame numbers, SIB1's schedule, the value tag.
+        bits.take(4 + 2 + 4 + 5)
+        val barring = bits.flag()
+        val mode = bits.take(2)
+        return if (bits.short) null else NbiotMib(barring, NBIOT_OP_MODE_NAMES.getOrNull(mode))
     }
 
     /**
@@ -1387,6 +1446,9 @@ object L3 {
     /** The message's bits from the start, as unaligned PER packs them. Reads past the end return zeros. */
     private class Bits(private val bytes: ByteArray) {
         private var at = 0
+
+        /** More was taken than there is: the rest read as zeros. */
+        val short: Boolean get() = at > bytes.size * 8
         fun flag(): Boolean = take(1) == 1
         fun take(count: Int): Int {
             var value = 0

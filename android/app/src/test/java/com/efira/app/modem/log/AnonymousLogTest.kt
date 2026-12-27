@@ -458,12 +458,14 @@ class AnonymousLogTest {
     @Test
     fun everyFieldIsDecidedOn() {
         fun fields(type: Class<*>) = type.declaredFields.filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) }.map { it.name }.sorted().joinToString(" ")
-        assertEquals("arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
+        assertEquals("arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc networks pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
         assertEquals("carrier carriers cells diag egprs limited mode packet slot subscriptionId", fields(SimRadio::class.java))
         assertEquals(
-            "callLink carriers cdma debug drx esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted lteUpPartial nas nbiot nr nrDownByCarrier nrLayers nrModem nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp speech subscriptions totals vocoder wcdma windowMs",
+            "callLink carriers cdma debug drx esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted lteUpPartial nas nbiot nr nrCsiSinr nrDownByCarrier nrLayers nrModem nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp sparse speech stalled subscriptions totals vocoder wcdma windowMs",
             fields(DiagStats::class.java),
         )
+        // A CSI-RS resource's number and time are configuration, as in the RRC the copy keeps.
+        assertEquals("atMs count index resource rxCounts rxSums sum", fields(com.efira.app.modem.CsiRsSinr::class.java))
         // lteRrcState (LTE RRC state text, Shannon 0x02:0x51) identifies nothing: written as is ("lte_rrc").
         // RTP loss, vocoder headers, non-identifying NAS states and the LTE ESM bearer context carry no SSRC/VSID/TMSI/GUTI.
         assertEquals("codec frames lost totalLost totalPkts type", fields(com.efira.app.modem.qc.DiagRtpLoss::class.java))
@@ -481,6 +483,7 @@ class AnonymousLogTest {
         // ratesMeasured (false where a text screen gives no rates: Samsung's service mode) only says whether the
         // source counts rates: written as is. totals (rates and transmit powers of a technology from such a source)
         // identify nothing: written as is.
+        // stalled (no log came in the window though data did) likewise: written as is.
         // nrUnnamed (Shannon: MAC rates of cells no record names) serves only with the SCG's RRC, which the copy zeroes:
         // not written.
         // lteDownCounted, lteDownModsCounted, lteUpCounted, lteUpModsCounted (Shannon: was the LTE scheduler read) are
@@ -498,7 +501,7 @@ class AnonymousLogTest {
         assertEquals("ack dpcchPower dtx etfci happy mbps mbpsPhy modulation nack retx servingGrant spreadingFactor ttiMs", fields(com.efira.app.modem.qc.WcdmaHsupa::class.java))
         // NB-IoT: serving pci and neighbour cells' pci are mapped through code(Rat.LTE, pci); RF/DCI/RACH/data figures identify nothing.
         assertEquals(
-            "accessBarring bandwidthMhz cells dci downlink earfcn operationMode pci rach rank rsrp rsrpRx rsrq rsrqRx rssi rssiRx scsKhz snr snrRx srxlev timingAdvance txAntennas ulEarfcn uplink",
+            "accessBarring bandwidthMhz cells dci downlink earfcn operationMode pci rach rank reads rsrp rsrpRx rsrq rsrqRx rssi rssiRx scsKhz snr snrRx srxlev timingAdvance txAntennas ulEarfcn uplink",
             fields(com.efira.app.modem.qc.DiagNbiot::class.java),
         )
         assertEquals("earfcn pci rank rsrp rsrq rssi", fields(com.efira.app.modem.qc.NbiotCellMeas::class.java))
@@ -506,6 +509,7 @@ class AnonymousLogTest {
         assertEquals("ack bler kbps kbpsPhy mcs nack phr repetitions resourceUnits tones transportBlocks txPower", fields(com.efira.app.modem.qc.NbiotUplink::class.java))
         assertEquals("dciRepN0 dciRepN1 dlGrants dlRepetitions ulGrants ulRepetitions", fields(com.efira.app.modem.qc.NbiotDci::class.java))
         assertEquals("actualTxPower cpLength ecl msg3Delay msg3Mcs msg3Tones passed raRnti repetitions txPower", fields(com.efira.app.modem.qc.NbiotRach::class.java))
+        assertEquals("mib mibFailed sib1 sib1Failed", fields(com.efira.app.modem.qc.NbiotReads::class.java))
         // CDMA2000 1xRTT / 1xEV-DO: pn and pilot PNs are mapped through code(Rat.CDMA/EVDO, pn); RF/DRC/state figures identify nothing.
         assertEquals("band channel ecio fer pilots pn radioConfig rssi rssiRx state txPower", fields(com.efira.app.modem.qc.DiagCdma::class.java))
         assertEquals(
@@ -523,7 +527,7 @@ class AnonymousLogTest {
         // bwp (a BWP id, 0–4) is written; bwps is not: the BWPs are derived again from the RRC, which the copy keeps
         // (RrcMask).
         assertEquals(
-            "arfcn band bandwidthMhz beamSinr bler bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dciFormats dciLevels dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pscell rbs ri " +
+            "activated arfcn band bandwidthMhz beamSinr bler blerTens bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dciFormats dciLevels dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pdschSinrRx pscell rbs ri " +
                 "rsrp rsrpRx rsrq rssi rssiRx rxAntennas scg scsKhz sinr sinrRx ssb transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
                 "ulPhyMbps ulPower ulPowerLimit ulPucch ulRbs ulSrs ulTxMode",
             fields(DiagNrCarrier::class.java),
@@ -557,7 +561,7 @@ class AnonymousLogTest {
         // tsc (the cell's colour code, the last digit of its BSIC) is not written, as GsmMask zeroes it in signalling;
         // the rest of the dedicated channel (hopping with MAIO and HSN, cipher, mode, levels) is written as is.
         assertEquals(
-            "arfcn cipher dtx frequencies hopping hsn maio mode radioLinkCounter radioLinkMax rxLevFull rxLevSub rxQualFull rxQualSub subchannel timeslot timingAdvance tsc txLevel type",
+            "arfcn cipher cipherUnknown dtx frequencies hopping hsn maio mode radioLinkCounter radioLinkMax rxLevFull rxLevSub rxQualFull rxQualSub subchannel timeslot timingAdvance tsc txLevel type",
             fields(GsmDedicatedChannel::class.java),
         )
         // Timeslots, frequencies, reselection values and speech codecs are channels and levels: written as is.

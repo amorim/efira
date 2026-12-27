@@ -195,6 +195,21 @@ class LteBandsTest {
     }
 
     @Test
+    fun aWidthFromRrcGivesTheRssi() {
+        val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[{"slot":0,"earfcn":3575,"pci":247,"state":2,"band":8,"rsrp":-117.0,"rsrq":-13.0}],"nr":[]}"""))
+        fun rssi(cell: RadioCell, frame: NrFrame?) =
+            ResolvedSim(SimRadio(1, 0, "", NetworkMode.LTE, listOf(cell), diag = diag), null, ResolvedCell(cell, null), emptyList(), emptyList()).withLteBands(frame).primary!!.cell.rssi
+        val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 247, arfcn = 3575, rsrp = -117.0, rsrq = -13.0)
+        val frame = NrFrame(lteWidths = mapOf(LteCellId(3575, 247) to 5.0))
+        // 25 blocks: 14 dB over the reference signal's level.
+        assertEquals(-90.0, rssi(pcell, frame)!!, 0.05)
+        assertEquals(-90.0, rssi(pcell.copy(bandwidthKhz = 5_000), null)!!, 0.05)
+        assertNull(rssi(pcell, null))
+        // The source's own stays.
+        assertEquals(-88.0, rssi(pcell.copy(rssi = -88.0), frame)!!, 0.0)
+    }
+
+    @Test
     fun aSimWithNothingMissingIsTheSame() {
         val diag = DiagStats.parse(org.json.JSONObject("""{"ok":true,"ms":1000,"carriers":[{"slot":0,"earfcn":3025,"pci":74,"state":2,"band":7,"bw":15.0},{"slot":1}],"nr":[]}"""))
         val pcell = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 74, arfcn = 3025)

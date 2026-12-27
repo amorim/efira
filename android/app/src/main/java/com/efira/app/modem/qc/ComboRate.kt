@@ -126,8 +126,8 @@ object ComboRate {
             Rat.FR2 -> if (down) 1.8695754 else 1.4689521
         }
         val bits = when (rat) {
-            Rat.LTE -> when (qam) { 64 -> 1.682833; 256 -> 2.243787; 1024 -> 2.804734; else -> 1.0 }
-            else -> when (qam) { 64 -> 2.161094; 256 -> 2.881459; 1024 -> 3.601824; else -> 1.0 }
+            Rat.LTE -> when (qam) { 16 -> 1.121889; 64 -> 1.682833; 256 -> 2.243787; 1024 -> 2.804734; else -> 1.0 }
+            else -> when (qam) { 16 -> 1.440729; 64 -> 2.161094; 256 -> 2.881459; 1024 -> 3.601824; else -> 1.0 }
         }
         val spread = if (rat == Rat.LTE) {
             when (layers) { 1 -> 1.0; 2 -> 1.912679008; 4 -> 3.5925020375; 8 -> 7.185004075; else -> layers.toDouble() }

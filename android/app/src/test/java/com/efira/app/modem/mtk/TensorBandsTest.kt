@@ -68,7 +68,7 @@ class TensorBandsTest {
     private val modem = Modem()
     private val memory = Memory()
     private fun bands(sim: String = "sub1") = TensorBands(modem::at, memory, { sim }, pause = {})
-    private val forcing = MediatekForcing(bands(), modem::at)
+    private val forcing = MediatekForcing(bands(), at = modem::at)
 
     private val lteStart = modem.lte
     private val nrStart = modem.nr
@@ -84,6 +84,18 @@ class TensorBandsTest {
         assertFalse(MediatekSource.mediatekRadio("", "g5400i-250909", "Tensor G5"))
         assertTrue(MediatekSource.mediatekRadio("", "", "Tensor G6"))
         assertFalse(MediatekSource.mediatekRadio("", "", "Tensor G5"))
+    }
+
+    @Test
+    fun aMediatekPhoneByWhatItsLogNames() {
+        assertTrue(MediatekSource.likely("Mediatek MT6899", "MOLY.NR17.R2.MP2.TC8.PR1.SP"))
+        assertTrue("before Android 12, the board", MediatekSource.likely("mt6893", null))
+        assertTrue("a Pixel 11", MediatekSource.likely("Google Tensor G6", "a900a-260101"))
+        assertFalse(MediatekSource.likely("Google Tensor G4", "g5400c-260908"))
+        assertFalse(MediatekSource.likely("QTI SM8850", "MPSS.DE.9.0"))
+        assertFalse(MediatekSource.likely("Samsung s5e9925", "S901BXXU4CWA1"))
+        assertFalse(MediatekSource.likely("qcom", null))
+        assertFalse("an old log without a chip", MediatekSource.likely(null, "MOLY.NR15"))
     }
 
     // ── Reading ──
@@ -185,10 +197,10 @@ class TensorBandsTest {
     @Test
     fun theRestorePointOutlivesTheAppAndIsTheSims() {
         forcing.apply(ForcingCommand.Bands(BandFamily.LTE, setOf(20)))
-        val later = MediatekForcing(bands(), modem::at)
+        val later = MediatekForcing(bands(), at = modem::at)
         assertEquals(setOf(1, 2, 3, 4, 5, 7, 8, 20, 38, 40, 66, 71), later.read().open(BandFamily.LTE))
         // Another SIM was not locked here: its bands are its own, the rest are available.
-        val other = MediatekForcing(bands("sub2"), modem::at).read()
+        val other = MediatekForcing(bands("sub2"), at = modem::at).read()
         assertFalse(other.forced(BandFamily.LTE))
         assertTrue(7 in other.hardware.getValue(BandFamily.LTE))
         later.apply(ForcingCommand.ClearAll(later.read()))
@@ -257,7 +269,7 @@ class TensorBandsTest {
     @Test
     fun aCellLockIsOfferedWhereTheModemNamesIt() {
         modem.locks = "+EMMCHLCK: (0-1),(0,2,7,11),(0,1),(0-3279165),(0-1007),(0-3)"
-        val state = MediatekForcing(bands(), modem::at).read()
+        val state = MediatekForcing(bands(), at = modem::at).read()
         assertEquals(emptyList<Any>(), state.lteCells)
         assertEquals(emptyList<Any>(), state.nrCells)
         assertEquals(setOf(Rat.GSM, Rat.WCDMA, Rat.LTE, Rat.NR), state.technologies)

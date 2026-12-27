@@ -33,8 +33,10 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.RectangleShape
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
+import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.mtk.MtkDatabase
 import com.efira.app.modem.mtk.MtkNvram
 import com.efira.app.modem.mtk.NvramKept
@@ -57,19 +60,22 @@ import com.efira.app.ui.components.easedRow
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
  * The known switches of the modem's own settings (NvramSwitches), read from the picked record of each LID that holds
  * them and written as Records writes: changes wait until written, under the same lock, and the old values go to
- * Changed. [onOpen] shows a switch's field in its record.
+ * Changed. [onOpen] shows a switch's field in its record. [filter]: whose logger's filter the reads wait for ([nvramReady]).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabase, kept: List<NvramKept>, unlocked: Boolean, onOpen: (NvramSwitches.Found, Int) -> Unit) {
+internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabase, kept: List<NvramKept>, unlocked: Boolean, filter: ModemMonitor?, onOpen: (NvramSwitches.Found, Int) -> Unit) {
     val colors = appColors
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val ready by rememberUpdatedState(nvramReady(filter))
     val found = remember(database) { NvramSwitches.found(database) }
     val lids = remember(found) { found.map { it.lid }.distinctBy { it.name } }
     val records = lids.maxOfOrNull { it.records } ?: 1
@@ -82,13 +88,23 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
     var openRow by remember(record) { mutableStateOf<String?>(null) }
     var writing by remember { mutableStateOf(false) }
     var report by remember(record) { mutableStateOf<Pair<Boolean, String>?>(null) }
-    // Read when the view opens or another record is picked.
+    // Read when the view opens or another record is picked; without root again when it came to nothing: the first way fails
+    // for good after two tries, and the other is waited for. Not restarted as [ready] changes: a read starts the logger over.
     LaunchedEffect(record, lids) {
-        reading = true
-        try {
-            for (lid in lids) reads[lid.name] = nvram.read(lid, record.coerceAtMost(lid.records))
-        } finally {
-            reading = false
+        repeat(if (filter == null) 1 else NVRAM_ROUNDS) { round ->
+            if (round > 0) delay(NVRAM_AGAIN_MS)
+            snapshotFlow { ready }.first { it }
+            reading = true
+            try {
+                for (lid in lids) {
+                    if (reads[lid.name]?.bytes != null) continue
+                    if (round > 0) reads.remove(lid.name)
+                    reads[lid.name] = nvram.read(lid, record.coerceAtMost(lid.records))
+                }
+            } finally {
+                reading = false
+            }
+            if (lids.all { reads[it.name]?.bytes != null }) return@LaunchedEffect
         }
     }
     // Locking drops what was not written yet.
@@ -106,7 +122,7 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
         writing = true
         report = null
         scope.launch {
-            var failure: String? = null
+            var failed: MtkNvram.Written? = null
             try {
                 for (lid in lids) {
                     val mine = found.filter { it.lid.name == lid.name && it.switch.field in edits }
@@ -114,7 +130,7 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
                     val number = record.coerceAtMost(lid.records)
                     val before = reads[lid.name]?.bytes
                     if (before == null) {
-                        failure = reads[lid.name]?.failure ?: "${lid.short} was not read"
+                        failed = MtkNvram.Written(null, reads[lid.name]?.failure ?: "${lid.short} was not read")
                         break
                     }
                     var after: ByteArray = before
@@ -122,13 +138,13 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
                     val outcome = nvram.write(lid, number, before, after)
                     outcome.bytes?.let { reads[lid.name] = NvramRead(lid, number, it, null) }
                     if (outcome.failure != null) {
-                        failure = outcome.failure
+                        failed = outcome
                         break
                     }
                 }
             } catch (problem: Exception) {
                 if (problem is kotlinx.coroutines.CancellationException) throw problem
-                failure = problem.message ?: problem.javaClass.simpleName
+                failed = MtkNvram.Written(null, problem.message ?: problem.javaClass.simpleName)
             } finally {
                 writing = false
             }
@@ -138,7 +154,7 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
                 if (reads[place.lid.name]?.bytes?.let(place::value) == wanted) edits.remove(place.switch.field)
             }
             if (edits.isEmpty()) openRow = null
-            report = if (failure == null) true to context.getString(R.string.nvram_written) else false to context.getString(R.string.nvram_not_written, failure)
+            report = writeReport(context, failed ?: MtkNvram.Written(null, null))
         }
     }
 
@@ -175,6 +191,7 @@ internal fun ColumnScope.NvramSwitchesView(nvram: MtkNvram, database: MtkDatabas
                 }
             }
         }
+        item(key = "filter") { NvramFilterCard(filter, easedRow()) }
         item(key = "state") {
             val failure = reads.values.firstNotNullOfOrNull { it.failure }
             AnimatedVisibility(failure != null || (reading && reads.isEmpty()), enter = expandVertically(tween(220)) + fadeIn(tween(220)), exit = shrinkVertically(tween(200)) + fadeOut(tween(150))) {

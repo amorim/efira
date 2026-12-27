@@ -35,6 +35,8 @@ enum class HighlightPlace(val key: String) {
     CONFIG("modemHighlightConfig"),
     /** UE capabilities: the combination lists. */
     CAPS("modemHighlightCaps"),
+    /** The map: the cells of an opened file site. */
+    MAP("modemHighlightMap"),
 }
 
 /**
@@ -90,6 +92,22 @@ data class Highlights(val bands: List<Highlight> = emptyList(), val carriers: Li
         fun nrBand(band: Int?): String? = band?.let { Highlight.NR_BAND + it }
         fun earfcn(channel: Long?): String? = channel?.let { Highlight.EARFCN + it }
         fun nrArfcn(channel: Long?): String? = channel?.let { Highlight.NR_ARFCN + it }
+
+        /**
+         * The bands a cell file names in its own words: "B20", "20", "LTE 20", "N78", "NR78"; two for "n77/78", a channel
+         * both hold. None if there is no such band: files also have frequencies there ("800", "L1800").
+         */
+        fun namedBands(text: String?, nr: Boolean): List<String> {
+            val numbers = text.orEmpty().split('/').map { NAMED.matchEntire(it.trim())?.groupValues?.get(1)?.toInt() ?: return emptyList() }
+            if (numbers.any { it !in 1..(if (nr) LAST_NR_BAND else LAST_LTE_BAND) }) return emptyList()
+            return numbers.map { (if (nr) Highlight.NR_BAND else Highlight.LTE_BAND) + it }
+        }
+
+        private val NAMED = Regex("""(?:B|N|LTE|NR)?[ -]?(\d{1,4})""", RegexOption.IGNORE_CASE)
+
+        /** The last band numbers of TS 36.101 and TS 38.101. */
+        private const val LAST_LTE_BAND = 256
+        private const val LAST_NR_BAND = 512
 
         /**
          * A typed band: "20", "b20" or "B20" for LTE, "n78" for NR; null if it is no band number (TS 36.101 bands go up

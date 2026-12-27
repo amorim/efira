@@ -1,6 +1,5 @@
 package com.efira.app.modem
 
-import com.efira.app.core.CellTech
 import com.efira.app.core.NodeKey
 import java.io.File
 import java.io.IOException
@@ -16,23 +15,31 @@ internal class SiteFinder(private val dir: File) {
         override fun removeEldestEntry(eldest: Map.Entry<NodeKey, List<Sight>>) = size > 12
     }
 
-    /** Adds [more]; the site's place by all there is now, or null where the phone has been at each of them before. */
-    fun add(node: NodeKey, more: List<Sight>): WorkedOutPlace? {
+    /**
+     * Adds [more] to [node]'s; the place of the mast of [nodes] ([place]) by all there is now, or null where the phone has
+     * been at each of them before.
+     */
+    fun add(node: NodeKey, more: List<Sight>, nodes: Set<NodeKey> = setOf(node)): WorkedOutPlace? {
         val before = sights(node)
         val after = more.fold(before, SitePlacer::add)
         recent[node] = after
         // Sights joined to one at the same spot hardly change it.
         if (after.size == before.size && after.indices.all { after[it].cell == before[it].cell && after[it].distanceM.rounded() == before[it].distanceM.rounded() }) return null
         write(node, after)
-        return SitePlacer.place(after)
+        return place(nodes)
     }
 
     /** By what is kept; null if nothing is. */
     fun place(node: NodeKey): WorkedOutPlace? = SitePlacer.place(sights(node))
 
-    fun forget(node: NodeKey) {
-        recent -= node
-        file(node).delete()
+    /**
+     * Of a mast with several [nodes], by what is kept of them all; where that does not agree on one place, the surest of
+     * theirs.
+     */
+    fun place(nodes: Set<NodeKey>): WorkedOutPlace? {
+        if (nodes.size == 1) return place(nodes.first())
+        val all = SitePlacer.place(nodes.flatMap(::sights))
+        return if (all == null || all.usable) all else nodes.mapNotNull(::place).filter { it.usable }.minByOrNull { it.radiusM } ?: all
     }
 
     /** Forgets all but [nodes]. */
@@ -63,7 +70,7 @@ internal class SiteFinder(private val dir: File) {
 
     private fun Double?.rounded(): Long? = this?.let(Math::round)
 
-    private fun file(node: NodeKey) = File(dir, "${node.network}-${if (node.tech == CellTech.NR) "gnb${node.gnbBits}" else "enb"}-${node.node}" + if (node.part > 0) "-${node.part}" else "")
+    private fun file(node: NodeKey) = File(dir, node.text)
 
     private companion object {
         const val NEXT = "next"

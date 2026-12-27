@@ -45,6 +45,7 @@ class MessageStationsTest {
                     LTE;262;02;Munich;48.1400;11.5800;20001;1;429;1801;0;
                     LTE;262;01;Telekom one;52.5001;13.4001;700;1;429;1801;0;
                     NR;262;02;Old mill;52.5000;13.4000;5516;222;748;641760;120;
+                    LTE;262;02;Far end;52.7000;13.4000;13900;1;77;1801;0;
                     """.trimIndent(),
                 ),
             ),
@@ -85,6 +86,21 @@ class MessageStationsTest {
         assertEquals("eNB 13321/1", stationLabel(stations.of(message)!!))
         // A cell that broadcasts another network's code is looked up there.
         assertEquals("Telekom one", stations.of(NamedCell(Rat.LTE, 1801, 429, id = 700L * 256 + 1, network = 262_001), 2_500)?.site?.name)
+    }
+
+    /** 22 km off: a neighbour may stand there, a carrier added to the serving cell does not. */
+    @Test
+    fun anAddedCarrierIsNearTheServingSite() {
+        val cells = listOf(2_000L to serving(13321, 1, 302, 1801))
+        for (places in listOf(listOf(2_000L to mill), emptyList())) {
+            val stations = MessageStations(session(cells, places), 0, files)
+            fun named(kind: FactKind, pci: Int) = stations.of(MessageFact(kind, "", cells = listOf(lte(1801, pci))), 2_500).single()
+            assertEquals("Far end", named(FactKind.MEAS_A3, 77)?.site?.name)
+            for (kind in listOf(FactKind.CA, FactKind.NR_CA, FactKind.NR_CELL)) {
+                assertNull("$kind", named(kind, 77))
+                assertEquals("$kind", "Old mill", named(kind, 429)?.site?.name)
+            }
+        }
     }
 
     @Test

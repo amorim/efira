@@ -19,7 +19,7 @@
  *
  * Out, a line each, as the app asks the helper live (ShannonSource): once every --rate ms (1000) of the log's time
  *   S <ms> <the helper's "state" reply>     the last packet of every item, by radio
- *   L <the helper's "l3" reply>             the signalling since the last one (asked as soon as 192 wait: its ring holds 256)
+ *   L <the helper's "l3" reply>             the signalling since the last one (asked as soon as 192 wait: its ring holds 1024)
  * then
  *   V <the helper's "version" reply>        the firmware and interface version, if the log holds the modem's start answer
  *   O <older> <newer>                       slot records of the older interface (ICD 7.00) and the newer one
@@ -55,6 +55,7 @@ static int trace_clock(int id, struct timespec *t) { (void)id; t->tv_sec = trace
 #define TICKS 32768LL
 #define WRAP 4294967296LL
 #define ROUND_GAP_MS 3600000LL
+#define STALE_HEAD_MS 60000LL
 #define MAX_PARTS 256
 
 typedef struct { int sdm; const char *path; long long size; } Part;
@@ -117,6 +118,9 @@ static int64_t clock_step(Clock *c, uint32_t tick) {
     c->rel = (c->last - c->first) * 1000 / TICKS;
     return c->base + c->rel;
 }
+
+/* Whether a frame's time is the modem's: one from it, and no voice record of a call (group 0x0C has its own clock). */
+static int timed(const uint8_t *f) { return f[8] == 0xa1 && (f[9] & 0x1f) != 0x0c; }
 
 /* ── Reading the parts ─────────────────────────────────────────────────── */
 
@@ -238,7 +242,7 @@ static void seg_room(int seg) {
 
 static void scan_frame(const uint8_t *f, int n, long long wall, long long offset) {
     (void)n; (void)wall;
-    if (f[8] != 0xa1) return;
+    if (!timed(f)) return;
     scan_last = clock_step(&scan_clock, rd32(f + 11));
     while (mark_at + 1 < nmarks && marks[mark_at + 1].offset <= offset) mark_at++;
     seg_room(scan_clock.seg);
@@ -297,9 +301,12 @@ static void run_frame(const uint8_t *f, int n, long long wall, long long offset)
     (void)offset;
     long long ms;
     if (wall >= 0) {
+        /* Samsung's logger begins a file with the modem's start answer kept from its first start since boot, with that
+         * time (Exynos 2200): the log begins with the next record when a minute or more lies between them. */
+        if (trace_ms && !rounds && wall - trace_ms > STALE_HEAD_MS) first_ms = next_round = trace_ms = 0;
         /* A .sdm record's own wall time; one stamped before the last keeps the time where it is. */
         ms = wall > trace_ms || trace_ms == 0 ? wall : trace_ms;
-    } else if (f[8] == 0xa1) {
+    } else if (timed(f)) {
         long long chained = anchor + clock_step(&run_clock, rd32(f + 11));
         /* A segment the .idx anchors starts at its own time; others go on from the one before. */
         if (run_clock.seg < seg_cap && seg_anchor[run_clock.seg] != LLONG_MAX) {

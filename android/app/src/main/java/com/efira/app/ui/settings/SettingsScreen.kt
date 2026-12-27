@@ -60,8 +60,8 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val theme by settings.theme.collectAsStateWithLifecycle()
     val glassOn by settings.glass.collectAsStateWithLifecycle()
     val splashOn by settings.splashAnimation.state.collectAsStateWithLifecycle()
-    val barButtonRight by settings.barButtonRight.state.collectAsStateWithLifecycle()
     val locationAlways by settings.locationAlways.state.collectAsStateWithLifecycle()
+    val barButtonRight by settings.barButtonRight.state.collectAsStateWithLifecycle()
     val keepScreenOn by settings.keepScreenOn.state.collectAsStateWithLifecycle()
     val shotButton by settings.screenshotButton.state.collectAsStateWithLifecycle()
     val shotCaption by settings.screenshotCaption.state.collectAsStateWithLifecycle()
@@ -72,6 +72,9 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val menuOverPort by settings.shannonMenuOverPort.state.collectAsStateWithLifecycle()
     // Phones without the vendor's engineering interface; on a Pixel only in a debug build.
     val menuPortOffered = remember { com.efira.app.modem.sec.ShannonForcing.portOffered }
+    val root by services.modem.rootAccess.collectAsStateWithLifecycle()
+    // Shannon's diagnostic port and a Qualcomm modem's DIAG are root's alone.
+    val rooted = root == com.efira.app.modem.qc.RootAccess.GRANTED
     // Modem family as ModemMonitor reads it; it changes once if UNISOC is ruled out.
     val family by services.modem.family.collectAsStateWithLifecycle()
     val shannon = family == com.efira.app.modem.SourceKind.SHANNON
@@ -82,8 +85,12 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val mediatek = remember(mediatekModem) { mediatekModem && !com.efira.app.modem.mtk.MediatekSource.onTensor() }
     val modemState by services.modem.state.collectAsStateWithLifecycle()
     val samsungWindowOffered = remember { services.modem.samsungWindow.available() } && modemState.source?.rooted != true
-    val lines by settings.modemOnMap.state.collectAsStateWithLifecycle()
-    val keptFiles by services.cellFiles.layers.collectAsStateWithLifecycle()
+    // A Samsung phone's modem that root does not read: its own logger comes through Shizuku.
+    val samsungLogOffered = (shannon || qualcomm) && services.modem.samsungLogHere && (modemState.source?.rooted != true || services.modem.readsWithoutRoot)
+    // A MediaTek modem root does not read: its log comes through Shizuku.
+    val mediatekLogOffered = mediatekModem && services.modem.mediatekLogHere && (modemState.source?.rooted != true || services.modem.readsWithoutRoot)
+    // Raw diagnostics: on a Qualcomm or a Shannon by root, or out of Samsung's logger.
+    val rawOffered = rooted || samsungLogOffered || !qualcomm && !shannon
     val themeFade = LocalThemeFade.current
     val activity = LocalActivity.current
     // Room for the floating bar.
@@ -107,9 +114,12 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
         ) {
             Text(stringResource(R.string.set_title), style = AppType.xxl, color = colors.foreground, modifier = Modifier.padding(top = 20.dp, bottom = 16.dp, start = 4.dp))
 
+            // First, as the dot on the gear leads here.
+            UpdateCard(services, Modifier.padding(bottom = 24.dp))
+
             Column(verticalArrangement = Arrangement.spacedBy(28.dp)) {
-                SettingsGroup(stringResource(R.string.set_group_appearance)) {
-                    StackedRow(stringResource(R.string.set_theme), plain(stringResource(R.string.set_theme_hint))) {
+                SettingsGroup(stringResource(R.string.set_group_display)) {
+                    StackedRow(stringResource(R.string.set_theme)) {
                         Segmented(
                             listOf(
                                 Segment(ThemeMode.SYSTEM, stringResource(R.string.set_theme_system), R.drawable.ic_phone),
@@ -128,54 +138,73 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                         SwitchRow(stringResource(R.string.set_glass), stringResource(R.string.set_glass_hint), glassOn) { settings.setGlass(it) }
                     }
                     // Takes effect at the next launch.
-                    SwitchRow(stringResource(R.string.set_splash), stringResource(R.string.set_splash_hint), splashOn) { settings.splashAnimation.set(it) }
+                    SwitchRow(stringResource(R.string.set_splash), null, splashOn) { settings.splashAnimation.set(it) }
                     SwitchRow(stringResource(R.string.set_bar_button_right), stringResource(R.string.set_bar_button_right_hint), barButtonRight) { settings.barButtonRight.set(it) }
+                    SwitchRow(stringResource(R.string.set_keep_screen), stringResource(R.string.set_keep_screen_hint), keepScreenOn) { settings.keepScreenOn.set(it) }
                 }
 
-                // Stored default for the map lines (the map's layer toggles are separate); hidden without files.
-                if (keptFiles.isNotEmpty()) {
-                    SettingsGroup(stringResource(R.string.nav_modem_map)) {
-                        SwitchRow(stringResource(R.string.modem_on_map), null, lines) { settings.modemOnMap.set(it) }
-                    }
-                }
-                FilesSettingsGroup(services.cellFiles, services.logSweep, onShowFile, onCollected, barRoom)
+                FilesSettingsGroup(services.cellFiles, services.logSweep, onShowFile, onCollected)
 
                 // Qualcomm with root: DIAG over DCI (coexists with other diagnostic apps) or memory-device mode; a
                 // change restarts the helper. Raw diagnostics in logs are off by default: logs grow many times larger.
                 val family = qualcomm || shannon || mediatek || unisoc
-                if (family || samsungWindowOffered) {
-                    SettingsGroup(stringResource(R.string.nav_section_modem)) {
-                        // Without root the rest of the group has little to act on.
-                        if (samsungWindowOffered) {
-                            com.efira.app.ui.modem.SamsungServiceModeRow(services.modem)
+                SettingsGroup(stringResource(R.string.nav_section_modem)) {
+                    // First the ways without root, the modem's own log before the service mode: the other rows have little
+                    // to act on until one of them reads.
+                    AnimatedVisibility(
+                        samsungLogOffered,
+                        enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                        exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                    ) {
+                        com.efira.app.ui.modem.SamsungLogRow(services.modem, settings)
+                    }
+                    AnimatedVisibility(
+                        mediatekLogOffered,
+                        enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                        exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                    ) {
+                        com.efira.app.ui.modem.MediatekLogRow(services.modem, settings)
+                    }
+                    if (samsungWindowOffered) {
+                        com.efira.app.ui.modem.SamsungServiceModeRow(services.modem)
+                    }
+                    AnimatedVisibility(
+                        qualcomm && rooted,
+                        enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                        exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                    ) {
+                        StackedRow(stringResource(R.string.set_diag_mode), plain(stringResource(R.string.set_diag_mode_hint))) {
+                            Segmented(
+                                listOf(
+                                    Segment(false, stringResource(R.string.set_diag_dci)),
+                                    Segment(true, stringResource(R.string.set_diag_memory_device)),
+                                ),
+                                diagMemoryDevice,
+                                { settings.modemDiagMemoryDevice.set(it) },
+                            )
                         }
-                        AnimatedVisibility(
-                            qualcomm,
-                            enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
-                            exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
-                        ) {
-                            StackedRow(stringResource(R.string.set_diag_mode), plain(stringResource(R.string.set_diag_mode_hint))) {
-                                Segmented(
-                                    listOf(
-                                        Segment(false, stringResource(R.string.set_diag_dci)),
-                                        Segment(true, stringResource(R.string.set_diag_memory_device)),
-                                    ),
-                                    diagMemoryDevice,
-                                    { settings.modemDiagMemoryDevice.set(it) },
-                                )
-                            }
-                        }
-                        // Qualcomm's and MediaTek's three levels (0), or Shannon's and UNISOC's on / off with its hint: keyed on
-                        // the hint, so a row that fades out keeps its own text.
-                        val switchHint = when {
-                            qualcomm || mediatek -> 0
-                            unisoc -> R.string.set_raw_diag_hint_unisoc
-                            else -> R.string.set_raw_diag_hint_shannon
-                        }
-                        if (family) AnimatedContent(switchHint, transitionSpec = { fadeIn(tween(FAMILY_MS)) togetherWith fadeOut(tween(FAMILY_MS - 60)) }, label = "rawDiag") { hintRes ->
-                            if (hintRes == 0) {
+                    }
+                    // Qualcomm's, MediaTek's and UNISOC's three levels, or Shannon's on / off (null): keyed on the maker, so a
+                    // row that fades out keeps its own text.
+                    val rawMaker = when {
+                        qualcomm -> RawDiagMaker.QUALCOMM
+                        mediatek -> RawDiagMaker.MEDIATEK
+                        unisoc -> RawDiagMaker.UNISOC
+                        else -> null
+                    }
+                    if (family) AnimatedVisibility(
+                        rawOffered,
+                        enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                        exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                    ) {
+                        AnimatedContent(rawMaker to samsungLogOffered, transitionSpec = { fadeIn(tween(FAMILY_MS)) togetherWith fadeOut(tween(FAMILY_MS - 60)) }, label = "rawDiag") { (maker, overShizuku) ->
+                            if (maker != null) {
                                 var askAll by rememberSaveable { mutableStateOf(false) }
-                                val hint = if (mediatek) R.string.set_raw_diag_hint_mtk else R.string.set_raw_diag_hint
+                                val hint = when (maker) {
+                                    RawDiagMaker.QUALCOMM -> if (overShizuku) R.string.set_raw_diag_hint_qualcomm_log else R.string.set_raw_diag_hint
+                                    RawDiagMaker.MEDIATEK -> R.string.set_raw_diag_hint_mtk
+                                    RawDiagMaker.UNISOC -> R.string.set_raw_diag_hint_unisoc
+                                }
                                 StackedRow(stringResource(R.string.set_raw_diag), plain(stringResource(hint))) {
                                     Segmented(
                                         listOf(
@@ -186,33 +215,34 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                                         rawDiag,
                                         { if (it == com.efira.app.core.RawDiag.ALL && rawDiag != it) askAll = true else settings.modemRawDiag.set(it) },
                                     )
-                                    RawDiagNote(rawDiag, mediatek)
+                                    RawDiagNote(rawDiag, maker, overShizuku)
                                 }
                                 if (askAll) {
                                     RawDiagAllDialog(
                                         onRecord = { settings.modemRawDiag.set(com.efira.app.core.RawDiag.ALL); askAll = false },
                                         onDismiss = { askAll = false },
-                                        mediatek = mediatek,
+                                        maker = maker,
+                                        overShizuku = overShizuku,
                                     )
                                 }
                             } else {
-                                // Shannon gives everything at the first level already, UNISOC its one log stream: on or off only.
-                                SwitchRow(stringResource(R.string.set_raw_diag), stringResource(hintRes), rawDiag != com.efira.app.core.RawDiag.OFF) {
+                                // Shannon gives everything at the first level already: on or off only.
+                                val hint = if (overShizuku) R.string.set_raw_diag_hint_silent_log else R.string.set_raw_diag_hint_shannon
+                                SwitchRow(stringResource(R.string.set_raw_diag), stringResource(hint), rawDiag != com.efira.app.core.RawDiag.OFF) {
                                     settings.modemRawDiag.set(if (it) com.efira.app.core.RawDiag.STANDARD else com.efira.app.core.RawDiag.OFF)
                                 }
                             }
                         }
-                        if (shannon && menuPortOffered) {
-                            SwitchRow(stringResource(R.string.set_menu_over_port), stringResource(R.string.set_menu_over_port_hint), menuOverPort) { settings.shannonMenuOverPort.set(it) }
-                        }
                     }
-                }
-
-                com.efira.app.ui.modem.CarSettingsGroup(settings)
-
-                SettingsGroup(stringResource(R.string.set_group_battery)) {
+                    AnimatedVisibility(
+                        shannon && menuPortOffered && rooted,
+                        enter = expandVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(FAMILY_MS - 60)),
+                        exit = shrinkVertically(tween(FAMILY_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(FAMILY_MS - 60)),
+                    ) {
+                        SwitchRow(stringResource(R.string.set_menu_over_port), stringResource(R.string.set_menu_over_port_hint), menuOverPort) { settings.shannonMenuOverPort.set(it) }
+                    }
                     SwitchRow(stringResource(R.string.set_location_always), stringResource(R.string.set_location_always_hint), locationAlways) { settings.locationAlways.set(it) }
-                    SwitchRow(stringResource(R.string.set_keep_screen), stringResource(R.string.set_keep_screen_hint), keepScreenOn) { settings.keepScreenOn.set(it) }
+                    com.efira.app.ui.modem.CarSettingsRow(settings)
                 }
 
                 SettingsGroup(stringResource(R.string.set_group_privacy)) {
@@ -237,11 +267,9 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                     }
                 }
 
-                BackupGroup(services)
-
-                // Hidden in builds without updates (a debug build not made for the debug channel).
-                if (services.updater.enabled) {
-                    SettingsGroup(stringResource(R.string.update_title)) { UpdateRows(services.updater, settings) }
+                SettingsGroup(stringResource(R.string.set_group_app)) {
+                    UpdateRows(services.updater, settings)
+                    BackupRow(services)
                 }
 
                 Column {

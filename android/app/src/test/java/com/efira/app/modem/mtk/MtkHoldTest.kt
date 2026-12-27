@@ -121,6 +121,38 @@ class MtkHoldTest {
         assertEquals(listOf(598), nrCells(MtkNr.statistics(nrRound, nrSeen)))
     }
 
+    /** NR n28 253/154570 beside LTE in connected DRX (Dimensity 9400): serving measurement, TRS and beam of one moment. */
+    private val legCell = "11400000180a0190294a01907409feb1a201db3705fd0004ca5b020701000000c2140000030100009dff9dff8fff0000f4f4eb00aaffaaffa5ff00000202f700"
+    private val legTrs = "11300000180a2390293a23908009feb1a201483804fd04101d00170000ff00ff1b009fff9aff5eff5eff9fff00000000"
+    private val legBeam = "11340000180a3390293e33908009feb1a2014a3804fd0430000000001d00170000ff00ff1b009fff9aff5eff5eff9fff0800ffff"
+
+    @Test
+    fun aLegStillTrackedStays() {
+        assertEquals("0 253 154570", MtkNr.serving(MtkNr.record(0, hexToBytes(legCell))!!.body)!!.let { "${it.carrier} ${it.pci} ${it.arfcn}" })
+        assertEquals("0 253", MtkNr.antennas(MtkIcdLayouts.NR_TRS_RX, MtkNr.record(0, hexToBytes(legTrs))!!.body)!!.let { "${it.carrier} ${it.pci}" })
+        val lte = measured(ltePrimary, 50, 100, count = 40)
+        fun sim(vararg nr: List<MtkNr.Record>, ended: Map<Int, Long> = emptyMap()) =
+            MediatekSource.withRecords(android(NetworkMode.LTE), lte + nr.toList().flatten(), now = 50_000, legEnded = ended).snapshot.sims.single()
+        fun shown(sim: SimRadio) = "${sim.mode} ${sim.nr()} ${sim.cells.singleOrNull { it.rat == Rat.NR }?.let { "${it.rsrp} ${it.rsrq} ${it.sinr}" }}"
+        val trs = measured(legTrs, 255, 320)
+        val beam = measured(legBeam, 255, 320)
+        val kept = "NR_NSA 253 SECONDARY -99.0 -12.0 2.0"
+        // Measured every 0.3 s, then not for 1.6 or 2.4 s, while TRS and the beam go on: the leg stays, with the levels
+        // last measured, not the beam's SNR of 27 dB.
+        assertEquals(kept, shown(sim(measured(legCell, 255, 300), trs, beam)))
+        assertEquals(kept, shown(sim(measured(legCell, 1_608, 300), trs, beam)))
+        assertEquals(kept, shown(sim(measured(legCell, 2_400, 300, count = 4), trs, beam)))
+        // TRS stopped with the measurement, or never came: the leg is gone.
+        assertEquals("LTE  null", shown(sim(measured(legCell, 1_608, 300), measured(legTrs, 1_600, 320))))
+        assertEquals("LTE  null", shown(sim(measured(legCell, 1_608, 300))))
+        // Signalling ended it 1 s ago: gone, whatever TRS says.
+        assertEquals("LTE  null", shown(sim(measured(legCell, 1_608, 300), trs, beam, ended = mapOf(1 to 49_000L))))
+        // TRS of another cell doesn't hold it.
+        val other = MtkNr.Measurings().apply { on(lte + measured(nrPrimary, 1_608, 300) + trs, 50_000) }
+        assertFalse(other.tracked(0, 598))
+        assertEquals(emptySet<MtkNr.Measurings.Cell>(), other.leg())
+    }
+
     /** Android's view of a SIM on LTE 9460/318 (the PCell of [ltePrimary]) plus [nr] cells, in [mode]. */
     private fun android(mode: NetworkMode, vararg nr: RadioCell): Reading.Cells {
         val lte = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 318, arfcn = 9460)

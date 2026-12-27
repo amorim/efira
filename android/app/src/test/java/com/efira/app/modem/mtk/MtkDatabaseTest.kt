@@ -90,7 +90,7 @@ class MtkDatabaseTest {
         val names = listOf("ref_count", "lp_reserved", "msg_len", "access_id", "file_idx", "para", "rec_amount")
         assertEquals(names.map(MtkDatabase::bucket), struct.members.map { it.name and 0x3FFF })
         // Unions and structs with tags are laid out otherwise: refused, not misread.
-        assertTrue(runCatching { MtkDatabase.struct(value.copyOf().also { it[0] = 4 }) }.isFailure)
+        assertTrue(runCatching { MtkDatabase.struct(value.copyOf().also { it[0] = 8 }) }.isFailure)
         assertTrue(runCatching { MtkDatabase.struct(value.copyOf(100)) }.isFailure)
     }
 }

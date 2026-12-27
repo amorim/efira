@@ -50,7 +50,9 @@ import java.util.Locale
  * telephony's OEM request ([MediatekForcing] over [ShellCalls.mtkAt]).
  *
  * Root can lend the shell identity too ([lender]: [RootLender]), on rooted phones whose modem the app can't reach
- * otherwise (Galaxy Shannon, with no engineering menu): the same calls then go through the shell's `service call`.
+ * otherwise (Galaxy Shannon, with no engineering menu): the same calls then go through the shell's `service call`. A rooted
+ * Unisoc phone also has an AT ring of its modem's ([unisocRing]): LTE and NR bands then use the modem's own lock, everything
+ * else Android's radio.
  *
  * [cells] returns a SIM's cells (slot from 0) as the app reads them: the latest, or (fresh) ones read after the call;
  * null when none came in time.
@@ -62,6 +64,7 @@ class ShizukuForcing internal constructor(
     private val seenChannels: SeenChannels,
     private val cells: suspend (slot: Int, fresh: Boolean) -> List<RadioCell>?,
     private val lender: Lender,
+    private val unisocRing: UnisocAtBridge? = null,
 ) {
     /** Through Shizuku. */
     constructor(context: Context, scope: CoroutineScope, seenBands: SeenBands, seenChannels: SeenChannels, cells: suspend (slot: Int, fresh: Boolean) -> List<RadioCell>?) :
@@ -118,13 +121,45 @@ class ShizukuForcing internal constructor(
     private val radio: PhoneRadio = ShellRadio(gate)
     private val restart = RadioRestart(radio, ::log)
     private val types = TypeForcing(radio)
+    private val anew = SearchAnew(radio, { RadioGuard(RadioGuard.mark(this.context), android.os.Process.myPid(), it.slot) }, { gate.shell(it) }, ::log)
 
     /** Android's usage setting works on Shannon; untested on other modems, so not offered there. */
     private val usages = AndroidUsage(context).takeIf { com.efira.app.modem.sec.ShannonSource.likely() }
 
     private val samsungNr = SamsungNrMode(gate)
+    private val xiaomiNr = XiaomiNrMode(gate, radio, memory)
 
-    private enum class Kind(val label: String) { ANDROID("Android radio HAL"), MEDIATEK("MediaTek AT"), UNISOC("Unisoc AT") }
+    /** The NR mode as the phone's maker lets the shell user set it: One UI's own call, or Xiaomi's setting. */
+    private inner class MakerMode(sim: Sim, hasNr: Boolean, enDc: Boolean?) {
+        private val dataSubId = SubscriptionManager.getDefaultDataSubscriptionId()
+        private val told = if (hasNr && !samsungNr.available && xiaomiNr.available) xiaomiNr.read(sim, dataSubId, enDc) else null
+        val settable = hasNr && samsungNr.available || told != null
+        val mode = told?.mode ?: samsungNr.read(sim, dataSubId) ?: NrMode.BOTH
+        val text = told?.text
+
+        /** One UI's is told apart by who asked for it (null). */
+        val forced = if (told != null) told.forced else if (settable) null else false
+        val offered = if (told != null) xiaomiNr.offered(enDc) else NrMode.entries
+
+        /** Xiaomi's mode uses Android's EN-DC switch itself: the two are not shown side by side. */
+        val enDc = enDc.takeIf { told == null }
+        val atRegistration = told != null
+    }
+
+    /** Sets the maker's NR mode; null puts back the phone's own. */
+    private fun setMakerMode(sim: Sim, mode: NrMode?) {
+        val data = SubscriptionManager.getDefaultDataSubscriptionId()
+        if (samsungNr.available || !xiaomiNr.available) return samsungNr.set(sim, data, mode ?: NrMode.BOTH)
+        val enDc = radio.dualConnectivity(sim.subId)?.takeIf { radio.dualConnectivitySwitch }
+        if (mode == null) xiaomiNr.clear(sim, data, enDc) else xiaomiNr.set(sim, data, mode, enDc)
+    }
+
+    private enum class Kind(val label: String) {
+        ANDROID("Android radio HAL"), MEDIATEK("MediaTek AT"), UNISOC("Unisoc AT"),
+
+        /** Root on Unisoc: the modem's own lock for LTE and NR bands, Android's radio for the rest. */
+        UNISOC_ROOT("Unisoc AT"),
+    }
 
     /** How this phone is locked, determined when connecting. */
     private class Way(val kind: Kind, val chip: String, val phone: Phone, val searches: SearchForcing, val at: OemAt?, val mediatek: MediatekWay?) {
@@ -133,17 +168,20 @@ class ShizukuForcing internal constructor(
 
         /** The same phone through Android's radio only, for a SIM the modem's commands don't reach. */
         val plain: Way by lazy { if (kind == Kind.ANDROID) this else Way(Kind.ANDROID, chip, phone, searches, null, null) }
+
+        /** Android's radio beside the modem's own lock ([Kind.UNISOC_ROOT]), for the SIM the modem's commands do reach. */
+        val beside: Way by lazy { Way(Kind.ANDROID, chip, phone, searches, null, null) }
     }
 
     /**
      * The way one SIM is locked. MediaTek commands may go through a telephony call that names no SIM: they then reach
      * the main SIM's side of the modem whichever SIM is asked, so the other SIM uses Android's radio only, never a
-     * command that would lock its neighbour.
+     * command that would lock its neighbour. The same goes for a Unisoc modem's AT ring, taken to be the first SIM's.
      */
     private fun sided(way: Way, sim: Sim): Way {
         val at = way.at ?: return way
-        if (way.kind != Kind.MEDIATEK || at.namesSim) return way
-        val main = com.efira.app.modem.mtk.MediatekSource.mainSlot()
+        if (way.kind != Kind.MEDIATEK && way.kind != Kind.UNISOC_ROOT || at.namesSim) return way
+        val main = if (way.kind == Kind.MEDIATEK) com.efira.app.modem.mtk.MediatekSource.mainSlot() else 0
         if (sim.slot == main) return way
         return way.plain.also { it.remark = Remark(R.string.shizuku_mtk_other_sim, main + 1) }
     }
@@ -163,7 +201,7 @@ class ShizukuForcing internal constructor(
 
     init {
         probe()
-        // Shizuku started or stopped while the app is open.
+        // Shizuku started, stopped or let the app in while it is open.
         lender.watch { running ->
             if (!running) way = null
             probe()
@@ -242,7 +280,8 @@ class ShizukuForcing internal constructor(
             drops3gChannels = com.efira.app.modem.sec.ShannonNv.pixel)
         val searches = SearchForcing(
             radio, memory, phone,
-            sight = { sim, fresh -> cells(sim.slot, fresh) },
+            // Android names no cells to an app that isn't in front: that is no sign of a phone without one.
+            sight = { sim, fresh -> cells(sim.slot, fresh)?.takeUnless { fresh && it.isEmpty() && !inFront() } },
             restartRadio = { sim ->
                 try {
                     restart.simRadio(sim)
@@ -256,17 +295,76 @@ class ShizukuForcing internal constructor(
             log = ::log,
             boot = { runCatching { android.provider.Settings.Global.getInt(context.contentResolver, android.provider.Settings.Global.BOOT_COUNT) }.getOrNull() },
             remembered = { sim, rat -> (registered(sim) ?: home(sim))?.let { seenChannels.of(it, rat) }.orEmpty() },
+            camped = ::campedOn,
+            searchAnew = if (chip == UNISOC) anew::now else null,
         )
         // Probed only for modems with AT commands: scanning every service takes a while.
-        val at = if (chip == MEDIATEK || chip == UNISOC) OemAt(gate, chip == MEDIATEK, { simOf(it).subId }, ::log).takeIf { it.available } else null
+        val at = if (chip == MEDIATEK || chip == UNISOC) OemAt(
+            gate, chip == MEDIATEK, { simOf(it).subId }, ::log,
+            unisocShell = if (chip == UNISOC) UnisocShellAt.of(context) else null,
+            unisocRing = unisocRing.takeIf { chip == UNISOC },
+        ).takeIf { it.available } else null
         val kind = when {
             at != null && chip == MEDIATEK -> Kind.MEDIATEK
+            at != null && chip == UNISOC && lender === RootLender -> try {
+                // A firmware without the band lock stays with Android's radio.
+                UnisocBands { line -> at.send(0, line) }.read(withNr = false)
+                Kind.UNISOC_ROOT
+            } catch (failure: Exception) {
+                log("Unisoc: the modem's own band lock is not read (${context.say(failure)}); bands go through Android's radio")
+                Kind.ANDROID
+            }
             at != null && chip == UNISOC -> Kind.UNISOC
             else -> Kind.ANDROID
         }
         log("${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}: $chip ($hints), held through ${kind.label}" + (at?.name?.let { " ($it)" } ?: ""))
         if (!radio.searchable) log("this Android's telephony has no system selection: bands and channels cannot be locked through it")
         return Way(kind, chip, phone, searches, at, if (kind == Kind.MEDIATEK) MediatekWay({ slot, line -> at!!.send(slot, line) }, memory, phone.model, searches, restart, ::log) else null)
+    }
+
+    /** Whether the SIM in [slot] was last locked, and not released, through Android's radio interface. */
+    fun recorded(slot: Int): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && memory["${PreferencesMemory.SEARCHES}.sim${slot + 1}"]?.let(KeptSearches::of)?.all?.isNotEmpty() == true
+
+    /** Remembers Android's types from [before] the app's first restriction, with those it set; forgets them once all are on. */
+    private fun noteTypes(sim: Sim, before: Long?, rats: Set<Rat>) {
+        val key = "$TYPES.sim${sim.number}"
+        val set = runCatching { radio.typesFor(sim.subId, NetworkTypes.USER) }.getOrNull()
+        val own = typesNoted(key)?.takeIf { it.first == before }?.second ?: before
+        memory[key] = if (own == null || set == null || rats.containsAll(NetworkTypes.rats(own))) null else "$set,$own"
+    }
+
+    private fun typesNoted(key: String): Pair<Long, Long>? =
+        memory[key]?.split(',')?.mapNotNull { it.toLongOrNull() }?.takeIf { it.size == 2 }?.let { it[0] to it[1] }
+
+    /**
+     * Gives Android back the types of the SIM in [slot] that were restricted without root ([noteTypes]), unless they were
+     * changed since: root's own forcing doesn't touch them.
+     */
+    suspend fun giveBackTypes(slot: Int) {
+        val key = "$TYPES.sim${slot + 1}"
+        val (set, before) = typesNoted(key) ?: return
+        owned {
+            if (!ready() && connectLocked() != null) return@owned
+            val sim = simOf(slot)
+            if (sim.subId < 0) return@owned
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    if (radio.typesFor(sim.subId, NetworkTypes.USER) != set || radio.setTypes(sim.subId, before)) memory[key] = null
+                }
+            }
+        }
+    }
+
+    /** [SearchForcing.wholeChannel] for root's own forcing of the SIM in [slot], as root lends the shell user. */
+    suspend fun wholeChannel(slot: Int, channel: Int?): Boolean = owned {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || !ready() && connectLocked() != null) return@owned false
+        val sim = simOf(slot)
+        val searches = way?.searches
+        if (searches == null || sim.subId < 0 || !radio.searchable) return@owned false
+        withContext(Dispatchers.IO) { runCatching { searches.wholeChannel(sim, channel) }.getOrDefault(false) }.also { taken ->
+            if (taken && channel == null) forget(sim) else if (taken) remember(sim, LTE, CellLock(channel!!, -1))
+        }
     }
 
     /** A command's result: the SIM's state read afterwards, the error, and a note on how it went. */
@@ -352,7 +450,24 @@ class ShizukuForcing internal constructor(
         }
     }
 
+    private fun inFront(): Boolean = android.app.ActivityManager.RunningAppProcessInfo().also(android.app.ActivityManager::getMyMemoryState)
+        .importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+
     // ── The SIM ──
+
+    /**
+     * The cell the SIM is registered on, by its channel alone; null without service, or where Android doesn't say. Asked as
+     * the shell user where the app gets nothing: MIUI answers it with no service state at all.
+     */
+    @SuppressLint("MissingPermission")
+    private fun campedOn(sim: Sim): RadioCell? {
+        val phone = context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(sim.subId)
+        val own = runCatching { phone?.serviceState }.getOrNull()
+        val at = if (own != null) com.efira.app.modem.RegisteredCell.of(phone!!) else {
+            radio.service(sim.subId)?.let { com.efira.app.modem.RegisteredCell.of(it, radio.networkType(sim.subId) ?: 0) }
+        }
+        return at?.let { (rat, channel) -> RadioCell(rat, com.efira.app.modem.CellRole.PRIMARY, arfcn = channel) }
+    }
 
     /** The SIM in a slot as telephony knows it; subscription −1 when the slot is empty. */
     @SuppressLint("MissingPermission")
@@ -400,6 +515,7 @@ class ShizukuForcing internal constructor(
     private val bandMenu: Boolean by lazy { PhoneBandMenu.available(context) }
 
     private suspend fun read(way: Way, sim: Sim): Forcing {
+        if (way.kind == Kind.UNISOC_ROOT) return readWithModem(way, sim)
         val state = types.read(sim)
         val kept = way.searches.kept(sim)
         val seen = cells(sim.slot, false).orEmpty()
@@ -432,7 +548,7 @@ class ShizukuForcing internal constructor(
             Kind.ANDROID -> {
                 val known = known(state, kept)
                 val hardware = known.entries.associate { (rat, every) -> familyOf(rat) to every.toSet() }
-                val nrModeSettable = state.hasNr && samsungNr.available
+                val maker = MakerMode(sim, state.hasNr, enDc)
                 val gsm1800 = way.searches.gsm1800(sim, kept)
                 // GSM and 3G channels, whole ones: null where the radio doesn't hold them.
                 fun older(rat: Rat): List<CellLock>? =
@@ -440,29 +556,32 @@ class ShizukuForcing internal constructor(
                 Forcing(
                     technologies = technologies(known.keys),
                     bands = known.entries.associate { (rat, every) -> familyOf(rat) to (kept.bands(rat) ?: every).toSet() },
-                    nrMode = samsungNr.read(sim, SubscriptionManager.getDefaultDataSubscriptionId()) ?: NrMode.BOTH,
+                    nrMode = maker.mode,
+                    nrModeText = maker.text,
+                    modeAtRegistration = maker.atRegistration,
                     hardware = hardware,
                     lteCells = listOfNotNull(pinned(Rat.LTE, LTE)),
                     nrCell = null,
                     nrSeparate = false,
                     maxCells = 1,
                     pciOptional = true,
-                    nrModeForced = if (nrModeSettable) null else false,
+                    nrModeForced = maker.forced,
                     nrCells = if (Rat.NR in known) listOfNotNull(pinned(Rat.NR, NR)) else null,
                     gsmCells = older(Rat.GSM),
                     wcdmaCells = older(Rat.WCDMA),
                     older = SearchForcing.OLDER_RULES,
                     nrLockSa = false,
                     plmn = plmn,
-                    nrModeSettable = nrModeSettable,
+                    nrModeSettable = maker.settable,
+                    nrModes = maker.offered,
                     pciLock = false,
                     channelAsBand = way.phone.qualcomm,
                     via = via,
-                    enDc = enDc,
+                    enDc = maker.enDc,
                     usage = usages?.read(sim.subId),
                     // The radio HAL accepts any standard band; bands seen on this phone in this region come first.
                     seen = hardware.keys.associateWith { seenBands.here(it) },
-                    note = note(way.searches.strayBand(kept, seen)?.let { context.getString(R.string.shizuku_stray_band, it) }, strayChannel),
+                    note = note(way.searches.strayRemark(kept, seen)?.let(context::say), strayChannel),
                     androidBandMenu = way.phone.qualcomm && bandMenu,
                     legacyBandsNote = when {
                         way.phone.qualcomm && way.searches.oldQualcomm(sim) -> if (bandMenu) R.string.shizuku_legacy_bands_note else R.string.shizuku_legacy_bands_plain
@@ -504,7 +623,7 @@ class ShizukuForcing internal constructor(
                     note = note(modem.note.takeUnless { throughRadio }, strayChannel.takeIf { throughRadio }),
                 )
             }
-            Kind.UNISOC -> {
+            Kind.UNISOC, Kind.UNISOC_ROOT -> {
                 val modem = unisoc(way, sim).read(withNr = state.hasNr)
                 modem.nrProblem?.let { log("Unisoc NR bands were not read: $it") }
                 val hardware = unisocHardware(way, modem)
@@ -533,6 +652,29 @@ class ShizukuForcing internal constructor(
         }
     }
 
+    /** What Android's radio holds, with the LTE and NR bands as the Unisoc modem itself holds them. */
+    private suspend fun readWithModem(way: Way, sim: Sim): Forcing {
+        val android = read(way.beside, sim)
+        val modem = unisoc(way, sim).read(withNr = BandFamily.NR in android.hardware)
+        modem.nrProblem?.let { log("Unisoc NR bands were not read: $it") }
+        val kept = way.searches.kept(sim)
+        val hardware = unisocHardware(way, modem)
+        // A lock of Android's radio from before holds beside the modem's own.
+        fun held(family: BandFamily, rat: Rat, on: List<Int>) = hardware[family]?.let { has ->
+            on.toSet().ifEmpty { has }.let { open -> kept.bands(rat)?.let { lock -> open.intersect(lock.toSet()).ifEmpty { lock.toSet() } } ?: open }
+        }
+        val bands = listOfNotNull(
+            held(BandFamily.LTE, Rat.LTE, modem.lte)?.let { BandFamily.LTE to it },
+            held(BandFamily.NR, Rat.NR, modem.nr.orEmpty())?.let { BandFamily.NR to it },
+        )
+        return android.copy(
+            hardware = android.hardware + hardware, bands = android.bands + bands,
+            // The modem names its own bands: nothing to order by what was seen.
+            seen = android.seen - hardware.keys,
+            via = "${lender.name} · ${way.kind.label}" + if (lender.asRoot()) " (root)" else "",
+        )
+    }
+
     // ── Changing ──
 
     private suspend fun apply(way: Way, sim: Sim, command: ForcingCommand): List<Remark> {
@@ -542,7 +684,7 @@ class ShizukuForcing internal constructor(
         way.phone.fewNrBands = fewNr(sim)
         way.phone.ownWcdmaBands = ownWcdma(sim)
 
-        suspend fun technologies(rats: Set<Rat>): List<Remark> {
+        suspend fun setTechnologies(rats: Set<Rat>): List<Remark> {
             val mediatek = way.mediatek ?: return types.set(sim, rats)
             return try {
                 // Android first, then the modem command: MediaTek's radio skips a setting it thinks is already applied,
@@ -558,6 +700,11 @@ class ShizukuForcing internal constructor(
             }
         }
 
+        suspend fun technologies(rats: Set<Rat>): List<Remark> {
+            val before = runCatching { radio.typesFor(sim.subId, NetworkTypes.USER) }.getOrNull()
+            return setTechnologies(rats).also { noteTypes(sim, before, rats) }
+        }
+
         suspend fun lockCell(rat: Rat, channel: Int, pcis: List<Int>): List<Remark> {
             val band = (if (rat == Rat.LTE) lteBandForEarfcn(channel) else nrBandForArfcn(channel.toLong(), seenBands.here(BandFamily.NR)))
                 ?: throw Refusal(Remark(R.string.shizuku_channel_no_band, channel))
@@ -569,16 +716,17 @@ class ShizukuForcing internal constructor(
         return when (command) {
             is ForcingCommand.Technologies -> technologies(command.technologies).also {
                 // Samsung's radio drops its locks once the RATs change, so they are sent again.
-                if (way.kind == Kind.ANDROID && Build.MANUFACTURER.equals("samsung", ignoreCase = true)) runCatching { searches.again(sim, known) }
+                if ((way.kind == Kind.ANDROID || way.kind == Kind.UNISOC_ROOT) && Build.MANUFACTURER.equals("samsung", ignoreCase = true)) runCatching { searches.again(sim, known) }
             }
             is ForcingCommand.Bands -> {
                 val family = if (command.family == BandFamily.NR_SA || command.family == BandFamily.NR_NSA) BandFamily.NR else command.family
+                suspend fun byRadio(): List<Remark> {
+                    val rat = ratOf(family)
+                    val every = known[rat] ?: throw Refusal(Remark(R.string.shizuku_no_such_bands, family.title))
+                    return if (command.bands.isEmpty() || command.bands.containsAll(every)) searches.freeBands(sim, rat, known) else searches.lockBands(sim, rat, command.bands.sorted(), known)
+                }
                 when (way.kind) {
-                    Kind.ANDROID -> {
-                        val rat = ratOf(family)
-                        val every = known[rat] ?: throw Refusal(Remark(R.string.shizuku_no_such_bands, family.title))
-                        if (command.bands.isEmpty() || command.bands.containsAll(every)) searches.freeBands(sim, rat, known) else searches.lockBands(sim, rat, command.bands.sorted(), known)
-                    }
+                    Kind.ANDROID -> byRadio()
                     Kind.MEDIATEK -> {
                         val mediatek = way.mediatek!!
                         val on = registered(sim)
@@ -589,11 +737,21 @@ class ShizukuForcing internal constructor(
                         val offered = unisocHardware(way, unisoc(way, sim).read(withNr = state.hasNr))[family].orEmpty()
                         unisocBands(way, sim, family, command.bands.takeUnless { it.isEmpty() || it.containsAll(offered) }, state.hasNr)
                     }
+                    Kind.UNISOC_ROOT -> {
+                        val own = if (family == BandFamily.LTE || family == BandFamily.NR) unisocHardware(way, unisoc(way, sim).read(withNr = state.hasNr))[family].orEmpty() else emptySet()
+                        // The modem's lock is of LTE and NR alone, and of NR only where the modem names its bands.
+                        if (own.isEmpty()) byRadio() else {
+                            // One lock at a time: Android's radio lets go of the bands the modem is to hold.
+                            val rat = ratOf(family)
+                            val freed = if (searches.kept(sim).bands(rat) != null) searches.freeBands(sim, rat, known) else emptyList()
+                            freed + unisocBands(way, sim, family, command.bands.takeUnless { it.isEmpty() || it.containsAll(own) }, state.hasNr)
+                        }
+                    }
                 }
             }
             is ForcingCommand.Mode -> {
-                if (way.kind != Kind.ANDROID) throw Refusal(Remark(R.string.shizuku_samsung_no_mode))
-                samsungNr.set(sim, SubscriptionManager.getDefaultDataSubscriptionId(), command.mode)
+                if (way.kind != Kind.ANDROID && way.kind != Kind.UNISOC_ROOT) throw Refusal(Remark(R.string.shizuku_samsung_no_mode))
+                setMakerMode(sim, command.mode)
                 emptyList()
             }
             is ForcingCommand.LockCells -> lockCell(Rat.LTE, command.earfcn, command.pcis)
@@ -612,7 +770,7 @@ class ShizukuForcing internal constructor(
             // Modem commands only; Android has no equivalent.
             is ForcingCommand.LockCellOf -> when (way.kind) {
                 Kind.MEDIATEK -> way.mediatek!!.lockOlderCell(sim, command)
-                Kind.ANDROID -> searches.lockOlder(sim, command.rat, command.channels, command.pcs1900, known)
+                Kind.ANDROID, Kind.UNISOC_ROOT -> searches.lockOlder(sim, command.rat, command.channels, command.pcs1900, known)
                 Kind.UNISOC -> throw Refusal(Remark(R.string.shizuku_modem_only))
             }
             is ForcingCommand.BlockGsm, is ForcingCommand.BlockLte -> throw Refusal(Remark(R.string.shizuku_modem_only))
@@ -637,13 +795,13 @@ class ShizukuForcing internal constructor(
                     notes += when (way.kind) {
                         Kind.ANDROID -> searches.freeAll(sim, known)
                         Kind.MEDIATEK -> way.mediatek!!.clear(sim, registered(sim), known)
-                        Kind.UNISOC -> unisocClear(way, sim, state.hasNr, known)
+                        Kind.UNISOC, Kind.UNISOC_ROOT -> unisocClear(way, sim, state.hasNr, known)
                     }
                     forget(sim)
                 }
                 // RATs narrowed here reset to all the phone has; Samsung's NR mode to both SA and NSA.
                 if (command.state.technologiesForced) part { notes += technologies(Rat.entries.toSet()) }
-                if (command.state.modeForced && command.state.nrModeSettable) part { samsungNr.set(sim, SubscriptionManager.getDefaultDataSubscriptionId(), NrMode.BOTH) }
+                if (command.state.modeForced && command.state.nrModeSettable) part { setMakerMode(sim, null) }
                 if (command.state.usageForced) part { command.state.usageBefore?.let { setUsage(sim, it) } }
                 refused?.let { throw it }
                 notes
@@ -710,13 +868,7 @@ class ShizukuForcing internal constructor(
         val sim = simOf(slot)
         withContext(Dispatchers.IO) {
             val error = try {
-                when (val code = radio.setDualConnectivity(sim.subId, enabled)) {
-                    0 -> null
-                    1 -> context.getString(R.string.shizuku_endc_not_now)
-                    2 -> context.getString(R.string.shizuku_endc_error)
-                    3 -> context.getString(R.string.shizuku_endc_refused)
-                    else -> context.getString(R.string.shizuku_endc_code, code)
-                }
+                XiaomiNrMode.enDcProblem(radio.setDualConnectivity(sim.subId, enabled))?.let(context::say)
             } catch (failure: Exception) {
                 context.say(failure)
             }
@@ -769,7 +921,8 @@ class ShizukuForcing internal constructor(
         val way = way
         if (way != null && lender.allowed()) runCatching {
             appendLine("Modem: ${way.chip}; held through ${way.kind.label}" + (way.at?.name?.let { " ($it)" } ?: ""))
-            appendLine("System selection: ${radio.searchable}, EN-DC switch: ${radio.dualConnectivitySwitch}, Samsung NR mode: ${samsungNr.available}")
+            appendLine("System selection: ${radio.searchable}, EN-DC switch: ${radio.dualConnectivitySwitch}, Samsung NR mode: ${samsungNr.available}, Xiaomi NR mode: ${xiaomiNr.available}")
+            if (xiaomiNr.available) appendLine("Xiaomi NR mode: ${xiaomiNr.summary()}")
             samsungNr.calls().takeIf { it.isNotEmpty() }?.let { appendLine("One UI telephony: $it") }
             appendLine("Radio: ${way.searches.learnt()}")
             way.at?.let { appendLine("AT through telephony names the SIM: ${it.namesSim}") }
@@ -829,6 +982,9 @@ class ShizukuForcing internal constructor(
 
         private const val LTE = "lte"
         private const val NR = "nr"
+
+        /** Per SIM: Android's types as the app set them, and those of before ([noteTypes]). */
+        private const val TYPES = "types"
 
         /** Preferences file older versions kept the locks in. */
         private const val EARLIER_PREFS = "efira_forcing"

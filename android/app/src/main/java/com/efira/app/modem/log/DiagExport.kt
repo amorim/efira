@@ -1,8 +1,11 @@
 package com.efira.app.modem.log
 
+import com.efira.app.modem.unisoc.UnisocTrace
 import java.io.BufferedOutputStream
 import java.io.OutputStream
 import java.nio.channels.FileChannel
+import java.time.Instant
+import java.time.ZoneId
 
 /**
  * Exports a log's raw DIAG ([DiagRecord]) as a file other tools read: Qualcomm as a QMDL, Shannon as the frames its DM
@@ -20,6 +23,8 @@ import java.nio.channels.FileChannel
  * three. "Everything" is those bytes as read; "Standard" records go back into data frames (kind 0x10), one per helper
  * reply. Without the agent, a Helio's md_monitor traps go out as md_monitor sent them (u32 0xF4E8CDAE, u16 0xCAAC,
  * u32 length), and records from its classic trace as they were.
+ *
+ * UNISOC goes out as the phone's own log files are: a 16-byte head ([SmpHeads]), then the SMP frames as they came.
  */
 object DiagExport {
     const val QMDL = "qmdl"
@@ -44,6 +49,7 @@ object DiagExport {
         val sink = BufferedOutputStream(out, 256 * 1024)
         val frame = Frame(sink)
         val records = MtkRecords(sink)
+        val heads = SmpHeads(sink, runs(channel, opened), opened.meta.zone)
         var count = 0L
         opened.diag.forEachIndexed { index, chunk ->
             for (record in LogFormat.records(channel, chunk)) {
@@ -60,7 +66,11 @@ object DiagExport {
                     when (kind) {
                         KIND_LOG -> frame.packet(sim, byteArrayOf(0x10, 0, length.toByte(), (length shr 8).toByte()), b, data, length)
                         KIND_EVENT -> frame.packet(sim, byteArrayOf(0x60, length.toByte(), (length shr 8).toByte()), b, data, length)
-                        KIND_SDM, KIND_MTK_BYTES, KIND_MTK_CLASSIC, KIND_UNISOC_SMP, KIND_UNISOC_BYTES -> sink.write(b, data, length)
+                        KIND_SDM, KIND_MTK_BYTES, KIND_MTK_CLASSIC, KIND_UNISOC_BYTES -> sink.write(b, data, length)
+                        KIND_UNISOC_SMP -> {
+                            heads.before(b, data, length)
+                            sink.write(b, data, length)
+                        }
                         KIND_MTK_RECORD -> records.add(b, data, length)
                         KIND_MTK_TRAP -> {
                             val head = ByteArray(10)
@@ -140,6 +150,73 @@ object DiagExport {
         }
     }
 
+    /** A run of the UNISOC modem, whose tick starts anew with it: when it was at tick 0, when its first block was read (ms since 1970). */
+    private class Run(var start: Long, val readAt: Long)
+
+    /** Whether a block at [tick] after one at [last] says the modem started anew. Blocks come in order, but for a few ms. */
+    private fun anew(tick: Long, last: Long) = tick < last - 5_000
+
+    /**
+     * The modem's runs in a UNISOC log; empty for the other modems. A frame is stamped when it was read, after the modem
+     * made it: a run's least difference between the two is the nearest.
+     */
+    private fun runs(channel: FileChannel, opened: OpenedLog): List<Run> {
+        val runs = ArrayList<Run>()
+        var last = 0L
+        for (chunk in opened.diag) {
+            for (record in LogFormat.records(channel, chunk)) {
+                if (record !is DiagRecord) continue
+                if (record.source != DiagRecord.UNISOC) return emptyList()
+                val b = record.entries
+                var at = 0
+                while (at + ENTRY <= b.size) {
+                    val length = u32(b, at + 10)
+                    val data = at + ENTRY
+                    if (length < 0 || data + length > b.size) break
+                    val tick = if (b[at].toInt() and 0xFF == KIND_UNISOC_SMP) UnisocTrace.tick(b, data, length) else -1
+                    if (tick >= 0) {
+                        val readAt = u32(b, at + 2).toLong().and(0xFFFFFFFFL).or(u32(b, at + 6).toLong() shl 32)
+                        if (runs.isEmpty() || anew(tick, last)) runs += Run(readAt - tick, readAt) else runs.last().let { it.start = minOf(it.start, readAt - tick) }
+                        last = tick
+                    }
+                    at = data + length
+                }
+            }
+        }
+        return runs
+    }
+
+    /**
+     * The head of a UNISOC log file, before the first frame and again where the modem started anew: u32 0x12345678, u32
+     * seconds and u32 microseconds of the local time in [zone] (counted as if it were UTC), u32 the modem's tick then.
+     */
+    private class SmpHeads(private val out: OutputStream, private val runs: List<Run>, private val zone: String) {
+        private var run = -1
+        private var last = 0L
+
+        fun before(b: ByteArray, data: Int, length: Int) {
+            if (runs.isEmpty()) return
+            if (run < 0) head(runs[++run])
+            val tick = UnisocTrace.tick(b, data, length)
+            if (tick < 0) return
+            if (anew(tick, last)) head(runs[++run])
+            last = tick
+        }
+
+        private fun head(run: Run) {
+            // The first blocks may be minutes older than the recording: it began when they were read.
+            val ms = run.readAt
+            val offset = runCatching { ZoneId.of(zone) }.getOrDefault(ZoneId.of("UTC")).rules.getOffset(Instant.ofEpochMilli(ms))
+            val local = ms + offset.totalSeconds * 1_000L
+            val head = ByteArray(16)
+            put32(head, 0, SMP_MAGIC)
+            put32(head, 4, Math.floorDiv(local, 1_000L).toInt())
+            put32(head, 8, Math.floorMod(local, 1_000L).toInt() * 1_000)
+            put32(head, 12, (run.readAt - run.start).toInt())
+            out.write(head)
+        }
+    }
+
     private fun put32(b: ByteArray, at: Int, value: Int) {
         for (i in 0 until 4) b[at + i] = (value ushr (8 * i)).toByte()
     }
@@ -163,6 +240,7 @@ object DiagExport {
     private const val FRAME_MAGIC = 0x10EFCAAC
     private const val MCP_MAGIC = 0xF4E8CDAE.toInt()
     private const val MCP_TRAPS = 0xCAAC
+    private const val SMP_MAGIC = 0x12345678
 
     /** CRC-16/X.25, reflected (polynomial 0x8408). */
     private val CRC_TABLE = IntArray(256) { index ->

@@ -1,5 +1,7 @@
 package com.efira.app.modem
 
+import com.efira.app.modem.qc.satelliteBandForEarfcn
+
 /**
  * Whether a SIM is served from a satellite. An operator's direct-to-cell satellites are plain LTE cells on its own band
  * (T-Mobile US: band 25, 5 MHz), nothing in their radio tells them from a tower's, but they broadcast a network code
@@ -67,6 +69,22 @@ object Satellite {
         return StarlinkBeam((eci shr 8).toInt(), (eci and 0xFF).toInt())
     }
 
+    /**
+     * Geostationary satellites with NTN cells, by LTE band and place in degrees east: their cells broadcast where they
+     * are, not what they are called. The places are those a Pixel 9 looks for Skylo's cells at
+     * (/vendor/etc/telephony/satellite_access_config.json).
+     */
+    private val GEOSTATIONARY = listOf(
+        Triple(256, 10.25, "EchoStar XXI"), // Europe, S band; Skylo's 901-98
+        Triple(255, -101.3, "SkyTerra-1"), // USA and Canada; the rest are L band
+        Triple(255, -98.0, "Inmarsat-4 F3"), // Hawaii, Puerto Rico, Alaska
+        Triple(255, 143.5, "Inmarsat-4 F2"), // Australia
+    )
+
+    /** The name of the geostationary satellite at [orbit] with cells on [band]; null for one not listed. */
+    fun geostationary(band: Int?, orbit: SatelliteOrbit): String? =
+        if (orbit.kind != "GEO") null else GEOSTATIONARY.firstOrNull { (on, east) -> on == band && Math.abs(orbit.longitude - east) < 0.5 }?.third
+
     /** NTN bands: NR n254-n256 (TS 38.101-5), LTE 255 and 256 for IoT over satellite (TS 36.102). */
     private val NTN_BANDS = 254..256
 
@@ -77,7 +95,8 @@ object Satellite {
         val mcc = cell.mcc
         val mnc = cell.mnc
         if (mcc != null && mnc != null && mcc + mnc in NETWORKS) return true
-        val band = cell.band ?: return false
+        // A session keeps a cell's channel, not its band.
+        val band = cell.band ?: cell.arfcn?.takeIf { cell.rat == Rat.LTE }?.let(::satelliteBandForEarfcn) ?: return false
         return (cell.rat == Rat.LTE || cell.rat == Rat.NR) && band in NTN_BANDS
     }
 }

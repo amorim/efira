@@ -1,5 +1,7 @@
 package com.efira.app.modem
 
+import com.efira.app.modem.asn1.AsnNode
+import com.efira.app.modem.asn1.CapabilityCombos
 import com.efira.app.modem.asn1.MessageDecoder
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
@@ -102,5 +104,54 @@ class CapabilityBandsTest {
         assertNull(bands[0])
         assertEquals(listOf(3, 20), bands.getValue(1).requestedLte)
         assertEquals(listOf(28, 78), bands.getValue(1).requestedNr)
+    }
+
+    /** NR and EN-DC combinations hold the bands the network asked about; LTE's list every band as a single carrier too. */
+    @Test
+    fun theCombinationsNameTheirOwnBands() {
+        val tracker = CapabilityBandsTracker(decoder::decode)
+        tracker.on(capability())
+        val bands = tracker.snapshot().getValue(0)
+        assertEquals(bands.reportedLte, bands.comboLte)
+        assertEquals(listOf(3, 28, 78), bands.comboNr)
+        assertEquals(listOf(1, 3, 7, 20), bands.comboEndcLte)
+        assertEquals(listOf(3, 28, 78), bands.comboEndcNr)
+        // The same bands as in the lists of combinations.
+        val overview = CapabilityCombos.of(decoder.decode(capability())!!)!!
+        assertEquals(overview.lte!!.flatMap { it.bands }.map { it.band }.distinct().sorted(), bands.comboLte)
+        assertEquals(overview.nrca!!.flatMap { it.bands }.map { it.band }.distinct().sorted(), bands.comboNr)
+    }
+
+    private fun node(name: String, vararg children: AsnNode, value: String? = null) = AsnNode(name, value, children.toList())
+
+    /** An answer with NR alone: n8, n28 and n78 supported, combinations of [combined] only. */
+    private fun nrAnswer(vararg combined: Int): AsnNode {
+        val supported = listOf(8, 28, 78).map { node("[]", node("bandNR", value = "$it")) }.toTypedArray()
+        val lists = combined.map { band ->
+            node("[]", node("bandList", node("[0]", node("nr", node("bandNR", value = "$band"), node("ca-BandwidthClassDL-NR", value = "a")))), node("featureSetCombination", value = "0"))
+        }.toTypedArray()
+        val rf = if (combined.isEmpty()) node("rf-Parameters", node("supportedBandListNR", *supported))
+        else node("rf-Parameters", node("supportedBandListNR", *supported), node("supportedBandCombinationList", *lists))
+        return node("UL-DCCH-Message", node("[0]", node("rat-Type", value = "nr"), node("ue-CapabilityRAT-Container", rf)))
+    }
+
+    @Test
+    fun aBandSwitchedOffLeavesTheCombinationsButNotTheReportedBands() {
+        var answer = nrAnswer(8, 28, 78)
+        val tracker = CapabilityBandsTracker { answer }
+        tracker.on(capability())
+        assertEquals(listOf(8, 28, 78), tracker.snapshot().getValue(0).comboNr)
+        answer = nrAnswer(8)
+        assertTrue(tracker.on(capability()))
+        val bands = tracker.snapshot().getValue(0)
+        assertEquals(listOf(8, 28, 78), bands.reportedNr)
+        assertEquals(listOf(8), bands.comboNr)
+        // Not in this answer: not known.
+        assertNull(bands.comboLte)
+        assertNull(bands.comboEndcNr)
+        // An answer without the list has no combinations: the earlier ones don't stay.
+        answer = nrAnswer()
+        assertTrue(tracker.on(capability()))
+        assertEquals(emptyList<Int>(), tracker.snapshot().getValue(0).comboNr)
     }
 }

@@ -29,7 +29,8 @@ data class Registration(
     }
 }
 
-/** What the carrier config on this phone (CarrierConfigManager) allows the SIM; the phone obeys it. */
+/** What the carrier config on this phone (CarrierConfigManager) allows the SIM. Null: not told, or the phone
+ * doesn't go by it (IMS on a Galaxy). */
 data class CarrierFacts(
     val nsa: Boolean? = null,
     val sa: Boolean? = null,

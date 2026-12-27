@@ -145,9 +145,9 @@ class LinkHold internal constructor(private val pool: ValuePool) {
     fun on(snapshot: RadioSnapshot): LinkHeld? {
         val missing = HashMap<Int, Map<HeldCarrier, Figures>>()
         for (sim in snapshot.sims) {
-            // A reading without modem figures (the helper had none this round) releases nothing.
+            // A reading without modem figures (the helper had none this round, or its logs stopped) releases nothing.
             val diag = sim.diag
-            if (diag == null) {
+            if (diag == null || diag.stalled) {
                 told.bySim[sim.slot]?.let { missing[sim.slot] = it }
                 continue
             }

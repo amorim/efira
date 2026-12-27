@@ -120,6 +120,30 @@ class QmiRoundTest {
         assertNull(primary.sinr)
     }
 
+    /** The CA info of a modem on no cell: −1 / 0 (X52), 0 / 0 and 0 / 65535 (older firmware), as recorded. */
+    @Test
+    fun anUnfilledPcellIsNoCell() {
+        fun unfilled(pci: Int, short: Int, wide: Int) = frame(QmiReads.CA, tlv(0x13, *le16(pci), *le16(short), *le32(0xFF), *le16(120)), tlv(0x16, *le32(wide)))
+        val band = frame(QmiReads.RF, tlv(0x01, 1, NasRadioBand.LTE, *le16(122), *le16(1500)))
+        for (ca in listOf(unfilled(0, 0xFFFF, -1), unfilled(0, 0, 0), unfilled(0xFFFF, 0, 0))) {
+            assertNull(NasAggregation.of(ca).primary)
+            val round = QmiRound(
+                mapOf(
+                    QmiReads.SYS to frame(QmiReads.SYS, lteInService), QmiReads.SIG to signal, QmiReads.RF to band,
+                    QmiReads.LOC to frame(QmiReads.LOC, result = 1, error = 0x0D), QmiReads.CA to ca,
+                ),
+            )
+            val primary = round.cells().single()
+            assertNull(primary.arfcn)
+            assertNull(primary.pci)
+            assertEquals(3, primary.band)
+            assertEquals(-88.0, primary.rsrp!!, 1e-9)
+        }
+        // A channel past the 16-bit field is in the 32-bit one.
+        val far = NasAggregation.of(frame(QmiReads.CA, tlv(0x13, *le16(51), *le16(0xFFFF), *le32(5), *le16(122)), tlv(0x16, *le32(66486))))
+        assertEquals(66486, far.primary?.earfcn)
+    }
+
     @Test
     fun aRefusedReadLeavesTheRestStanding() {
         // Cell location refused (as some firmware does during a call): the serving cell is still built from the CA
@@ -191,6 +215,24 @@ class QmiRoundTest {
             1, '2'.code, '5'.code, '5'.code, '0'.code, '3'.code, 0xFF, 1, *le16(26768),
         ),
     )
+
+    /** A cell shared by two networks: the cell location has the first one it lists, the system info the SIM's. */
+    @Test
+    fun aSharedCellIsNamedByTheSimsNetwork() {
+        val first = intArrayOf(0x52, 0xF5, 0x10)
+        val cell = QmiRound(mapOf(QmiReads.SYS to campedOn(ownCell), QmiReads.LOC to location(plmn = first))).cells().first()
+        assertEquals(listOf("255", "03", 26768, ownCell.toLong(), 51), listOf(cell.mcc, cell.mnc, cell.tac, cell.cellId, cell.pci))
+        // Without the system info's word on the cell the location's stands.
+        val bare = QmiRound(mapOf(QmiReads.SYS to frame(QmiReads.SYS, lteInService), QmiReads.LOC to location(plmn = first))).cells().first()
+        assertEquals(listOf("255", "01"), listOf(bare.mcc, bare.mnc))
+    }
+
+    @Test
+    fun aSharedNrCellIsNamedByTheSimsNetwork() {
+        // 262 01 first, with a TAC of its own.
+        val shared = QmiRound(mapOf(QmiReads.SYS to nrSystem(44375), QmiReads.LOC to nrLocation(intArrayOf(0x62, 0xF2, 0x10), intArrayOf(0, 0x10, 0)))).cells().single()
+        assertEquals(listOf("262", "02", 44375, 76_480_734L, 598), listOf(shared.mcc, shared.mnc, shared.tac, shared.cellId, shared.pci))
+    }
 
     @Test
     fun anotherSimsCellIsDropped() {

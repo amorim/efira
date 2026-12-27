@@ -866,6 +866,9 @@ class CaComboSet(
             var nrAt = 0L
             // NR lists kept by name, the one still arriving, and an empty list (the modem's NR CA where it has none).
             val kept = HashMap<String, NrList>()
+            // The same by name, length and kind: some modems send the parts of one list among those of another of its name
+            // (an X70: 2057 EN-DC combinations of kind 3, with 348 of kind 1 between the first five hundred and the rest).
+            val lists = HashMap<Triple<String, Int, Int>, NrList>()
             var run: NrList? = null
             var runLast = -1
             var emptyRaw: QcLogRaw? = null
@@ -904,7 +907,8 @@ class CaComboSet(
                     told.parts.values.any { part -> part.combos.any { it.hasLte } } -> ENDC
                     else -> NRCA
                 }
-                kept[name] = told.over(kept[name])
+                val key = Triple(name, told.total, told.kind)
+                kept[name] = told.over(lists[key]).also { lists[key] = it }
                 if (name == NRDC) noNrdc = null
             }
 

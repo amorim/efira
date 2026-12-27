@@ -81,7 +81,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /** The page set on screen, plus the source, L1 flag and pages left out that decide which pages a set has. */
-internal data class PageOrderShown(val set: PageSet, val source: SourceKind?, val l1: Boolean, val without: Set<ModemPage> = emptySet())
+internal data class PageOrderShown(val set: PageSet, val source: SourceKind?, val l1: Boolean, val without: Set<ModemPage> = emptySet(), val signalling: Boolean = false, val accessed: Boolean = false)
 
 private val ROW = 44.dp
 
@@ -113,7 +113,7 @@ internal fun PageOrderSheet(visible: Boolean, onDismiss: () -> Unit, services: E
         }
     }
     val set = picked ?: at.set
-    val default = remember(at.source, at.l1, at.without, set) { defaultPages(at.source, set, at.l1) - at.without }
+    val default = remember(at.source, at.l1, at.without, at.signalling, set) { defaultPages(at.source, set, at.l1, at.signalling) - at.without }
     val saved = ordered(default, orders.of(set))
     fun save(order: List<ModemPage>?) = services.settings.modemPageOrder.set(orders.with(set, order, default).encode())
 
@@ -139,7 +139,7 @@ internal fun PageOrderSheet(visible: Boolean, onDismiss: () -> Unit, services: E
         Hairline(colors.border)
         Column(Modifier.weight(1f, fill = false).animateContentSize(tween(220))) {
             key(set) {
-                OrderList(saved, { pageTitle(it, set, at.source) }, onScreen.takeIf { set == at.set }, ::save)
+                OrderList(saved, { pageTitle(it, set, at.source, at.accessed) }, onScreen.takeIf { set == at.set }, ::save)
             }
         }
     }

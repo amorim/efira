@@ -25,6 +25,7 @@ class HelperVersionsTest {
     @Test
     fun theAppExpectsTheHelpersItBundles() {
         assertEquals(helper("efira-diagd.c", "HELPER_VERSION"), app("QualcommSource.kt", "DIAG_HELPER_VERSION"))
+        assertEquals(helper("efira-qlogd.c", "LOG_VERSION"), app("QualcommLogSource.kt", "LOG_VERSION"))
         assertEquals(helper("efira-qmid.c", "VERSION"), app("QualcommSource.kt", "QMI_HELPER_VERSION"))
         assertEquals(helper("efira-sdmd.c", "VERSION"), app("ShannonSource.kt", "HELPER_VERSION"))
         assertEquals(helper("efira-mtkd.c", "VERSION"), app("MediatekSource.kt", "HELPER_VERSION"))

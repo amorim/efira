@@ -7,7 +7,8 @@ import java.util.Locale
 /**
  * What the `*#0011#` reader and the background window last saw, for the debug archive: the last complete screen as it
  * came, its kind, the figures read and the rows nothing read, why no report came, the window's own view, and the
- * steps of the last open with their times. Only the last of each is kept. Process-wide, so it outlives a reader stopped when Shizuku goes away.
+ * steps of the last open with their times; also the last screen of each [Sort]. Only the last of each is kept.
+ * Process-wide, so it outlives a reader stopped when Shizuku goes away.
  */
 internal object ServiceModeTrace {
     private const val MAX_ROWS = 160
@@ -16,6 +17,23 @@ internal object ServiceModeTrace {
 
     /** A GUTI's last part is the M-TMSI; a window detail joins rows, so the GUTI need not start the text. */
     private val GUTI = Regex("""\b(GUTI\s*:\s*(?:[0-9A-Fa-f]+-){4})[0-9A-Fa-f]+""", RegexOption.IGNORE_CASE)
+
+    /** Screens with rows the last one may not have. */
+    private enum class Sort(val title: String, val fits: (ServiceModeReport) -> Boolean) {
+        CA("with carrier aggregation", { it.secondaries.isNotEmpty() || it.nrSecondaries.isNotEmpty() }),
+        ACTIVE("with an activated SCell", { report -> active(report).any { it } }),
+        MIXED("with activated and configured SCells", { report -> active(report).let { true in it && false in it } }),
+        UNREAD("without the serving cell's levels", { it.primary != null && it.primary.rsrp == null }),
+        NR("with 5G", { it.nr != null }),
+        CALL("in a call", { it.call != null }),
+    }
+
+    /** Whether each SCell of [report] is activated, of those the page tells it for. */
+    private fun active(report: ServiceModeReport): List<Boolean> = report.secondaries.values.map { it.active } + report.nrSecondaries.mapNotNull { it.active }
+
+    private class Kept(val at: Long, val rows: List<String>)
+
+    private val kept = java.util.EnumMap<Sort, Kept>(Sort::class.java)
 
     private var readerSince: Long? = null
     private var rows = 0L
@@ -64,6 +82,8 @@ internal object ServiceModeTrace {
         fields = read.fields
         unmatched = read.unmatched.take(MAX_ROWS).map(::masked)
         reason = why
+        val report = read.report ?: return
+        for (sort in Sort.entries) if (sort.fits(report)) kept[sort] = Kept(screen.atMs, frame.orEmpty())
     }
 
     @Synchronized
@@ -111,6 +131,7 @@ internal object ServiceModeTrace {
         mergeReason = null
         window.clear()
         steps.clear()
+        kept.clear()
     }
 
     /** The archive file's text; null when neither the reader nor the window ran. */
@@ -143,6 +164,12 @@ internal object ServiceModeTrace {
                 if (fields.isEmpty()) append("  none\n") else for (f in fields) append("  ").append(f).append('\n')
                 append("rows read by nothing:\n")
                 if (unmatched.isEmpty()) append("  none\n") else for (u in unmatched) append("  ").append(u).append('\n')
+            }
+            for ((at, sorts) in kept.entries.groupBy({ it.value.at }, { it.key })) {
+                if (at == frameAt) continue
+                append("\n== last screen ").append(sorts.joinToString(", ") { it.title }).append(" ==\n")
+                append("at: ").append(time(at)).append('\n')
+                for (row in kept.getValue(sorts.first()).rows) append("| ").append(row).append('\n')
             }
             if (window.isNotEmpty()) {
                 append("\n== background window ==\n")

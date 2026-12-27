@@ -393,10 +393,13 @@ static double q7(uint32_t raw) { return (int32_t)raw / 128.0; }   /* signed, 1/1
 
 #define BEAM_SNR_UNIT 65536           /* 0 dB in a beam's linear SNR (B97F 1.1, 1.2; B975 1.3, 1.5) */
 
+/* The bottom of ML1's RSRP scale, dBm: what it has of a cell it has not measured, its RSRQ at the bottom too, -43 dB. */
+#define NR_RSRP_FLOOR (-156)
+
 /* Adds a serving cell's level to its carrier. A sleeping SCell is often all zeros, and an RSRQ of 0 dB would pass for a
- * value: it counts only beside a real RSRP. False without one. */
+ * value: it counts only beside a real RSRP. One not measured yet is at the bottom of the scale. False without one. */
 static int nr_cell_level(struct nr_carrier *c, double rsrp, double rsrq) {
-    if (!between(rsrp, -160, -20)) return 0;
+    if (!between(rsrp, NR_RSRP_FLOOR, -20)) return 0;
     mean_add(&c->win.level[NR_RSRP], rsrp);
     c->win.level[NR_RSRP_LAST] = (struct mean){ rsrp, 1 };
     if (between(rsrq, -40, 10)) mean_add(&c->win.level[NR_RSRQ], rsrq);
@@ -496,7 +499,7 @@ static const uint8_t *b97f_serving_beam(const int32_t *L, unsigned ssb, const ui
 static void b97f_receivers(const int32_t *L, const uint8_t *layer, const uint8_t *beam, struct nr_carrier *c) {
     for (int i = 0; i < 4; i++) {
         uint32_t raw = i >= 2 ? f_get(layer, L[B97F_RX23 + i - 2]) : beam ? f_get(beam, L[B97F_RX01 + i]) : 0;
-        if (between(q7(raw), -156, -20)) mean_add(&c->win.level_rx[NR_RX_RSRP][i], q7(raw));
+        if (between(q7(raw), NR_RSRP_FLOOR, -20)) mean_add(&c->win.level_rx[NR_RX_RSRP][i], q7(raw));
         if (i >= 2 && !raw) c->held_rx[NR_RX_RSRP][i].at = 0;
     }
 }
@@ -605,7 +608,7 @@ static void b97f_snr(const int32_t *L, const struct b97f_layer *layer, struct nr
         for (int i = 0; i < RX_CHAINS; i++) {
             const uint8_t *entry = i < layer->receivers ? layer->block + i * L[B97F_BLOCK_SIZE] : NULL;
             double rsrp = entry ? q7(f_get(entry, L[B97F_BLOCK_RSRP])) : 0;
-            if (!between(rsrp, -156, -20)) {
+            if (!between(rsrp, NR_RSRP_FLOOR, -20)) {
                 c->held_rx[NR_RX_RSRP][i].at = 0;   /* not measured now: drop the level kept from before */
                 continue;
             }
@@ -622,6 +625,33 @@ static void b97f_snr(const int32_t *L, const struct b97f_layer *layer, struct nr
     if (best_of(db, good, RX_CHAINS, &best)) mean_add(&c->win.level[NR_SINR], best);
     else if (between(cell_snr, -30, 60)) mean_add(&c->win.level[NR_SINR], cell_snr);
 }
+
+/* The strongest RSRP a serving cell's receivers have in the log: in the layer's block, else in its beam and the layer. False
+ * when none has one. */
+static int b97f_best_receiver(const int32_t *L, const struct b97f_layer *layer, const uint8_t *beam, double *best) {
+    double db[RX_CHAINS];
+    unsigned have = 0;
+    for (int i = 0; i < RX_CHAINS; i++) {
+        uint32_t raw = 0;
+        if (f_has(L[B97F_BLOCK_RSRP])) {
+            if (layer->block && i < layer->receivers) raw = f_get(layer->block + i * L[B97F_BLOCK_SIZE], L[B97F_BLOCK_RSRP]);
+        } else if (i < 2) {
+            if (beam && f_has(L[B97F_RX01 + i])) raw = f_get(beam, L[B97F_RX01 + i]);
+        } else if (i < 4 && f_has(L[B97F_RX23 + i - 2])) {
+            raw = f_get(layer->head, L[B97F_RX23 + i - 2]);
+        }
+        db[i] = q7(raw);
+        if (between(db[i], NR_RSRP_FLOOR, -20)) have |= 1u << i;
+    }
+    return best_of(db, have, RX_CHAINS, best);
+}
+
+/* Whether a serving cell's level is still climbing. The modem's filter starts at the bottom of both scales when a cell is
+ * added and takes a second or more to come to what the receivers measure: -151.9 dBm / -41 dB, -145.4 / -37.2, -134.6 / -32.7
+ * beside receivers at -100. A cell's level is never below one of its receivers' (38.215 5.1.1): on the climb it is more than
+ * 12 dB below the best one with an RSRQ below -20 dB, otherwise so far below only with one above -16. Without a receiver's level
+ * ([best] NULL) the RSRQ alone tells: a settled one is not below -23 dB (X70, X85, X105). */
+static int nr_climbing(double rsrp, double rsrq, const double *best) { return best ? *best - rsrp > 12 && rsrq < -20 : rsrq < -23; }
 
 /* Puts a layer's serving cell into the layer's carrier: RSRP and RSRQ, per-receiver RSRP where the version knows
  * beams (in 3.3 the receivers' own block, with their SNR), and which cell the carrier is. A version without a cell's
@@ -640,7 +670,10 @@ static void b97f_serving(const int32_t *L, const struct b97f_layer *layer, struc
             *kept = (struct serving_beam){ { cell, now_ms() }, (int)layer->serving_ssb };
         }
     }
-    int measured = nr_cell_level(c, rsrp, rsrq);   /* the carrier is this cell either way */
+    /* The carrier is this cell either way, and its receivers' levels stand while its own climbs. */
+    double best;
+    int climbing = between(rsrp, NR_RSRP_FLOOR, -20) && nr_climbing(rsrp, rsrq, b97f_best_receiver(L, layer, beam, &best) ? &best : NULL);
+    int measured = climbing || nr_cell_level(c, rsrp, rsrq);
     if (f_has(L[B97F_BLOCK_RSRP])) {
         if (measured) b97f_snr(L, layer, c, snr);
     } else if (f_has(L[B97F_BEAM_RSRP])) {

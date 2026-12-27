@@ -83,8 +83,8 @@ internal fun ModemPart(details: ModemDetails?, reading: Boolean, set: CaComboSet
     when {
         dms != null -> {
             listOfNotNull(dms.manufacturer, dms.model?.takeIf { it != "0" }).joinToString(" ").ifEmpty { null }?.let { CapsLine(stringResource(R.string.modem_caps_maker), it) }
-            dms.firmware?.let { CapsLine(stringResource(R.string.modem_caps_firmware), it) }
-            dms.revision?.takeIf { it != dms.firmware }?.let { CapsLine(stringResource(R.string.modem_caps_revision), it) }
+            dms.firmware?.let { CapsLine(stringResource(R.string.modem_caps_firmware), it, AsShown) }
+            dms.revision?.takeIf { it != dms.firmware }?.let { CapsLine(stringResource(R.string.modem_caps_revision), it, AsShown) }
             if (dms.radios.isNotEmpty()) CapsLine(stringResource(R.string.modem_caps_radios), dms.radios.joinToString(", "))
             dms.dataCapability?.let { CapsLine(stringResource(R.string.modem_caps_voice_data), dataCapability(it)) }
             dms.operatingMode?.let { CapsLine(stringResource(R.string.modem_caps_mode), operatingMode(it)) }
@@ -389,7 +389,7 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
         AppButton(stringResource(if (shown) R.string.modem_caps_hide_ids else R.string.modem_caps_show_ids), { shown = !shown }, kind = ButtonKind.GHOST, height = 28.dp)
     }
     sim.atr?.let { CapsLine("ATR", it.chunked(2).joinToString(" ")) }
-    sim.iccid?.let { CapsLine("ICCID", if (shown) it.chunked(4).joinToString(" ") else masked(it, 6, 1)) }
+    sim.iccid?.let { CapsLine("ICCID", if (shown) it.chunked(4).joinToString(" ") else masked(it, 6, 1), HoldCopy(text = it, secret = true).takeIf { shown }) }
     for (app in sim.apps) CapsLine(app.kind ?: app.label ?: "AID", listOfNotNull(app.label?.takeIf { it != app.kind }, app.aid.uppercase()).joinToString(" · "))
 
     CapsHeading(stringResource(R.string.modem_caps_sim_subscription))
@@ -398,7 +398,7 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
         // MCC and MNC shown apart from the subscriber number, which stays hidden until revealed.
         val code = home?.let { 3 + it.mnc.length } ?: 5
         val msin = imsi.drop(code)
-        CapsLine("IMSI", "${imsi.take(3)} ${imsi.substring(3, code)} " + if (shown) msin else "•".repeat(msin.length))
+        CapsLine("IMSI", "${imsi.take(3)} ${imsi.substring(3, code)} " + if (shown) msin else "•".repeat(msin.length), HoldCopy(text = imsi, secret = true).takeIf { shown })
     }
     home?.let { PlmnLine(stringResource(R.string.modem_caps_sim_home), it, names, "MCC ${it.mcc} · MNC ${it.mnc}") }
     sim.spn?.let { CapsLine("SPN", it) }

@@ -38,7 +38,11 @@ class SearchForcingTest {
         memory: FakeMemory = FakeMemory(),
         /** Channels seen on the SIM's network before. */
         remembered: (Rat) -> List<Int> = { emptyList() },
-        cells: () -> List<RadioCell>? = { onB3 },
+        /** The cell the SIM is registered on, as Android names it at once. */
+        camped: () -> RadioCell? = { null },
+        /** A radio that looks at its locks only while it searches: what a new search does. */
+        searchAnew: (suspend (Sim) -> Boolean)? = null,
+        cells: suspend () -> List<RadioCell>? = { onB3 },
     ): Stand {
         val radio = FakeRadio()
         val restarts = ArrayList<Sim>()
@@ -47,6 +51,8 @@ class SearchForcingTest {
         val forcing = SearchForcing(
             radio, memory, phone, sight = { _, _ -> cells() }, restartRadio = { restarts += it; null }, log = { log += it }, pause = { waits?.add(it) },
             remembered = { _, rat -> remembered(rat) },
+            camped = { camped() },
+            searchAnew = searchAnew,
         )
         return Stand(radio, memory, forcing, restarts, log)
     }
@@ -133,6 +139,25 @@ class SearchForcingTest {
     }
 
     @Test
+    fun aRadioThatFollowsItsLockOnlyInASearchIsSentToSearch() = runBlocking {
+        var now = onB3
+        var searches = 0
+        val waits = ArrayList<Long>()
+        val stand = stand(waits = waits, searchAnew = { searches++; now = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050, band = 7)); true }) { now }
+        assertEquals(listOf(Remark(R.string.shizuku_search_only)), stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
+        // The bands once, no channels sent before them to lead the phone.
+        assertEquals(listOf(listOf(Search(Rat.LTE, listOf(7)))), stand.radio.requests)
+        assertEquals(1, searches)
+        assertEquals(400L, waits.sum())
+        // Already on the band: nothing to search for.
+        stand.forcing.lockBands(sim, Rat.LTE, listOf(1, 7), known)
+        assertEquals(1, searches)
+        // A channel likewise.
+        stand.forcing.lockChannel(sim, Rat.LTE, 1300, 3, pciAsked = false, known)
+        assertEquals(2, searches)
+    }
+
+    @Test
     fun aRadioThatDoesNotAnswerIsNotAskedInAnotherForm() {
         val stand = stand()
         stand.radio.onSearch = { Taken.SILENT }
@@ -206,7 +231,177 @@ class SearchForcingTest {
         // After that, a phone already where the lock wants it is done at the first reading.
         waits.clear()
         stand.forcing.lockBands(sim, Rat.LTE, listOf(3), known)
-        assertEquals(listOf(1_500L), waits)
+        assertEquals(listOf(400L), waits)
+    }
+
+    /** Cell lists come seconds apart: the SIM's registration on a chosen band ends the watch before the next one. */
+    @Test
+    fun theRegistrationSaysWhereThePhoneIsBeforeAList() = runBlocking {
+        var asked = 0
+        var on: RadioCell? = null
+        // The first list is from before the lock, the next one never comes.
+        val stand = stand(camped = { on }) {
+            if (++asked == 3) on = RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050)
+            if (asked >= 3) kotlinx.coroutines.awaitCancellation()
+            onB3
+        }
+        stand.memory["bandsAlone.Maker.Model"] = "1"
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
+        assertEquals(3, asked)
+        // Registered on another technology, or off the chosen bands, it proves nothing: the list decides.
+        on = RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 1300)
+        val still = stand(camped = { on })
+        still.memory["bandsAlone.Maker.Model"] = "1"
+        assertEquals(listOf(Remark(R.string.shizuku_band_lock_ignored, "LTE", "B3")), still.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
+    }
+
+    /** On no cell it is still searching; once it stays on 2G it has searched, and gets its bands back sooner. */
+    @Test
+    fun aPhoneLeftOn2GIsNotWaitedForToTheEnd() {
+        val waits = ArrayList<Long>()
+        val on2G = listOf(RadioCell(Rat.GSM, CellRole.PRIMARY, arfcn = 1020))
+        var looks = 0
+        var cells: () -> List<RadioCell> = { onB3 }
+        val stand = stand(waits = waits) { cells() }
+        stand.memory["bandsAlone.Maker.Model"] = "1"
+        stand.radio.onSearch = { request ->
+            if (request.any { it.bands == listOf(20) }) cells = { if (++looks <= 10) emptyList() else on2G }
+            Taken.YES
+        }
+        assertEquals(Remark(R.string.shizuku_blind_back), refusal { stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known) })
+        assertEquals(10 + 6, looks)
+        assertTrue(waits.toString(), waits.sum() < 25_000L)
+    }
+
+    /** Known channels take the phone to the band; then the lock is the bands alone, as chosen. */
+    @Test
+    fun aPhoneIsLedToItsBandsByKnownChannels() = runBlocking {
+        val waits = ArrayList<Long>()
+        val onB20 = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 6300, band = 20))
+        var cells = onB3
+        val stand = stand(waits = waits, remembered = { if (it == Rat.LTE) listOf(1300, 6300) else emptyList() }) { cells }
+        stand.memory["bandsAlone.Maker.Model"] = "1"
+        stand.radio.onSearch = { request ->
+            if (request.any { 6300 in it.channels }) cells = onB20
+            Taken.YES
+        }
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known))
+        assertEquals(listOf(listOf(Search(Rat.LTE, listOf(20), listOf(6300))), listOf(Search(Rat.LTE, listOf(20)))), stand.radio.requests)
+        // Android doesn't say where the SIM is registered here: 2 s for that, half a second more, then the bands alone.
+        assertEquals(listOf(400L) + List(20) { 100L } + listOf(500L, 400L), waits)
+        assertEquals(listOf(20), stand.forcing.kept(sim).bands(Rat.LTE))
+        // Already on a chosen band, or a Qualcomm radio: the bands alone, at once.
+        stand.radio.requests.clear()
+        stand.forcing.lockBands(sim, Rat.LTE, listOf(3, 20), known)
+        assertEquals(listOf(listOf(Search(Rat.LTE, listOf(3, 20)))), stand.radio.requests)
+        val qualcomm = stand(qualcomm = true, remembered = { listOf(6300) })
+        qualcomm.memory["bandsAlone.Maker.Model"] = "1"
+        qualcomm.forcing.lockBands(sim, Rat.LTE, listOf(20), known)
+        assertTrue(qualcomm.radio.requests.toString(), qualcomm.radio.requests.none { request -> request.any { it.channels.isNotEmpty() } })
+    }
+
+    /** Not back 8 s after the bands alone: held by the channels that led there, not left searching. */
+    @Test
+    fun aPhoneLostByTheBandsAloneIsHeldByItsChannels() = runBlocking {
+        val onB20 = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 6300, band = 20))
+        var cells = onB3
+        val waits = ArrayList<Long>()
+        val stand = stand(waits = waits, remembered = { if (it == Rat.LTE) listOf(6300) else emptyList() }) { cells }
+        stand.memory["bandsAlone.Maker.Model"] = "1"
+        stand.radio.onSearch = { request ->
+            cells = if (request.any { 6300 in it.channels }) onB20 else emptyList()
+            Taken.YES
+        }
+        val notes = stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known)
+        assertEquals(1, notes.size)
+        val led = listOf(Search(Rat.LTE, listOf(20), listOf(6300)))
+        assertEquals(listOf(led, listOf(Search(Rat.LTE, listOf(20))), led), stand.radio.requests)
+        assertEquals(listOf(20), stand.forcing.kept(sim).bands(Rat.LTE))
+        assertTrue(waits.sum().toString(), waits.sum() < 13_000)
+    }
+
+    /**
+     * As an Exynos 2200 does it: each request sends it searching, the cell goes 0.3 s later; by its channel it is back
+     * after 0.9 s, by the bands alone after [search] ms (null: not at all).
+     */
+    private fun searching(search: Long?, waits: MutableList<Long> = ArrayList()): Pair<Stand, () -> Long> {
+        val b20 = RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 6300, band = 20)
+        var from = onB3.first()
+        var to: RadioCell? = null
+        var asked = -10_000L
+        var takes: Long? = 0
+        fun on(): RadioCell? = (waits.sum() - asked).let { since -> if (since < 300) from else to.takeIf { takes.let { it != null && since >= it } } }
+        val stand = stand(waits = waits, remembered = { if (it == Rat.LTE) listOf(6300) else emptyList() }, camped = { if (asked < 0) from else on() }) {
+            if (asked < 0) onB3 else listOfNotNull(on())
+        }
+        stand.memory["bandsAlone.Maker.Model"] = "1"
+        stand.radio.onSearch = { request ->
+            if (asked >= 0) from = on() ?: from
+            asked = waits.sum()
+            to = b20
+            takes = if (request.any { 6300 in it.channels }) 900 else search
+            Taken.YES
+        }
+        return stand to { asked }
+    }
+
+    /** Registered still a moment after the request says nothing: the radio has not begun its search. */
+    @Test
+    fun aLockIsDoneOnceTheSimIsBackNotBeforeItLeaves() = runBlocking {
+        val waits = ArrayList<Long>()
+        val (stand, asked) = searching(7_000, waits)
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known))
+        assertEquals(listOf(listOf(Search(Rat.LTE, listOf(20), listOf(6300))), listOf(Search(Rat.LTE, listOf(20)))), stand.radio.requests)
+        assertEquals(7_000L, waits.sum() - asked())
+    }
+
+    @Test
+    fun aSearchByTheBandsAloneThatFindsNothingEndsAtTheChannels() = runBlocking {
+        val waits = ArrayList<Long>()
+        val (stand, _) = searching(null, waits)
+        assertEquals(1, stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known).size)
+        assertEquals(listOf(Search(Rat.LTE, listOf(20), listOf(6300))), stand.radio.requests.last())
+        assertEquals(3, stand.radio.requests.size)
+        assertTrue(waits.sum().toString(), waits.sum() < 18_000)
+    }
+
+    /** A radio that takes the bands alone without a search is not waited for. */
+    @Test
+    fun aSimThatStaysOnItsCellIsDoneInASecond() = runBlocking {
+        val waits = ArrayList<Long>()
+        val (stand, asked) = searching(0, waits)
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(20), known))
+        assertEquals(1_000L, waits.sum() - asked())
+    }
+
+    /** The network adds the NR cell beside LTE: an NR lock doesn't reach it, and waiting doesn't change it. */
+    @Test
+    fun anNrCellBesideLteIsNotWaitedOut() = runBlocking {
+        val sa = listOf(RadioCell(Rat.NR, CellRole.PRIMARY, arfcn = 372750, band = 3))
+        val nsa = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 100, band = 1), RadioCell(Rat.NR, CellRole.SECONDARY, arfcn = 372750, band = 3))
+        var cells = sa
+        val waits = ArrayList<Long>()
+        val stand = stand(samsungMenu = true, waits = waits) { cells }
+        stand.radio.onSearch = { cells = nsa; Taken.YES }
+        assertEquals(listOf(Remark(R.string.shizuku_stray_leg, "n3")), stand.forcing.lockBands(sim, Rat.NR, listOf(28), known))
+        assertEquals(listOf(400L, 400L), waits)
+        assertEquals(listOf(listOf(Search(Rat.NR, listOf(28)))), stand.radio.requests)
+        val kept = stand.forcing.kept(sim)
+        assertEquals(Remark(R.string.shizuku_stray_leg, "n3"), stand.forcing.strayRemark(kept, nsa))
+        // Camped there itself, the phone is outside its lock.
+        assertEquals(Remark(R.string.shizuku_stray_band, "n3"), stand.forcing.strayRemark(kept, sa))
+        assertNull(stand.forcing.strayRemark(kept, nsa.take(1)))
+    }
+
+    @Test
+    fun anUnknownRadioIsKnownOnceThePhoneHasMoved() = runBlocking {
+        val waits = ArrayList<Long>()
+        var looks = 0
+        val onB7 = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050, band = 7))
+        val stand = stand(qualcomm = true, waits = waits) { if (++looks > 3) onB7 else onB3 }
+        assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
+        assertEquals(List(3) { 400L }, waits)
+        assertEquals("1", stand.memory.kept["bandsAlone.Maker.Model"])
     }
 
     @Test
@@ -214,17 +409,18 @@ class SearchForcingTest {
         val waits = ArrayList<Long>()
         var looks = 0
         val onB7 = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050, band = 7), RadioCell(Rat.LTE, CellRole.NEIGHBOUR, arfcn = 1300, band = 3))
-        // On B3 with B7 visible; it moves after three checks.
+        // On B3 with B7 visible, whose channel leads it there: it moves after three checks, and one look is enough after.
         val stand = stand(waits = waits) { if (++looks > 4) onB7 else onB3 }
         stand.memory["bandsAlone.Maker.Model"] = "1"
         assertEquals(emptyList<Remark>(), stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
-        assertEquals(listOf(1_500L, 2_000L, 2_000L, 2_000L), waits)
-        // One that never moves gets the same total as an unknown radio: 1.5 s + 9 × 2 s, against 8 s + 2 × 6 s.
+        assertEquals(List(4) { 400L } + List(20) { 100L } + listOf(500L, 400L), waits)
+        // One that never moves is led for 8 s, then gets as long as an unknown radio (8 s + 2 × 6 s): 3.2 s of quick
+        // looks each time, then 2 s apart.
         waits.clear()
         val still = stand(waits = waits)
         still.memory["bandsAlone.Maker.Model"] = "1"
         assertEquals(listOf(Remark(R.string.shizuku_band_lock_ignored, "LTE", "B3")), still.forcing.lockBands(sim, Rat.LTE, listOf(7), known))
-        assertEquals(19_500L, waits.sum())
+        assertEquals(List(8) { 400L } + List(2) { 2_000L } + List(8) { 400L } + List(8) { 2_000L }, waits)
     }
 
     @Test
@@ -232,7 +428,7 @@ class SearchForcingTest {
         val waits = ArrayList<Long>()
         val stand = stand(waits = waits)
         stand.forcing.lockChannel(sim, Rat.LTE, 1300, 3, pciAsked = false, known)
-        assertEquals(listOf(1_500L), waits)
+        assertEquals(listOf(400L), waits)
         // No B20 cell visible: the phone must find one, and is done when it has.
         waits.clear()
         var cells = onB3
@@ -242,7 +438,7 @@ class SearchForcingTest {
             Taken.YES
         }
         assertEquals(emptyList<Remark>(), searching.forcing.lockBands(sim, Rat.LTE, listOf(20), known))
-        assertEquals(listOf(1_500L), waits)
+        assertEquals(listOf(400L), waits)
     }
 
     // ── Qualcomm ──
@@ -821,11 +1017,11 @@ class SearchForcingTest {
         // On B3 with B7 visible; the phone moves to B7 only at the third check.
         val onB7 = listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, arfcn = 3050, band = 7))
         var looks = 0
-        val stand = stand(cells = { if (++looks < 4) onB3 else onB7 })
+        val stand = stand(qualcomm = true, cells = { if (++looks < 4) onB3 else onB7 })
         stand.forcing.lockBands(sim, Rat.LTE, listOf(7), known)
         val watch = stand.log.filter { "look " in it || "watching" in it }
         // The watch plan, then each check with its time and the phone's cell.
-        assertTrue(watch.toString(), watch.first().startsWith("SIM 1: the lock is out, watching where the phone goes — first look after 8.0 s, then every 6 s, 2 more at most"))
+        assertTrue(watch.toString(), watch.first().startsWith("SIM 1: the lock is out, watching where the phone goes — first look after 0.4 s, for 20 s at most"))
         assertEquals(3, watch.count { ", look " in it })
         assertTrue(watch.toString(), Regex("""SIM 1, look 1 at \+\d+\.\d s: not where the lock wants it — LTE B3 1300""").matches(watch[1]))
         assertTrue(watch.toString(), Regex("""SIM 1, look 3 at \+\d+\.\d s: nothing against the lock — LTE B7 3050""").matches(watch[3]))

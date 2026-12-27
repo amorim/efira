@@ -81,6 +81,14 @@ class EventTrackerTest {
         assertNull(tracker.connected(1))
     }
 
+    /** A Helio's trigger names the reason of the access before it: the line has none. */
+    @Test
+    fun aReasonOfTheAccessBeforeIsNotTold() {
+        val line = tracker.on(com.efira.app.modem.qc.RachTrigger(1, 5_000, 1, 0, null, null, null, before = true)).single()
+        assertEquals("LTE_RACH_Attempt", line.title)
+        assertNull(line.detail)
+    }
+
     @Test
     fun aTryThatFailedSaysHow() {
         val end = RachLogs.parse(1, 0, 2, RachLogs.MAC_ATTEMPT, bytes("0101000006310e0001000101010411ff9eff"))!!
@@ -168,12 +176,15 @@ class EventTrackerTest {
         assertEquals(listOf("LTE_CA_Deactivation", "LTE_SCell_Removed"), ModemEvents.between(aggregated, on72, 1).map { it.title })
         // A text screen (Samsung's service mode) opened or closed between the two: its carriers became known or unknown,
         // none was added. While it is there on both sides, or the modem itself lists them, a change is one.
-        val screen = com.efira.app.modem.qc.DiagStats(1_000L, emptyList(), ratesMeasured = false)
+        val screen = com.efira.app.modem.qc.DiagStats(1_000L, emptyList(), ratesMeasured = false, totals = com.efira.app.modem.qc.SourceTotals(lteDown = 5.0))
         val listed = com.efira.app.modem.qc.DiagStats(1_000L, emptyList())
         assertTrue(ModemEvents.between(on72, aggregated.copy(diag = screen), 1).isEmpty())
         assertTrue(ModemEvents.between(aggregated.copy(diag = screen), on72, 1).isEmpty())
         assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72.copy(diag = screen), aggregated.copy(diag = screen), 1).map { it.title })
         assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72, aggregated.copy(diag = listed), 1).map { it.title })
+        // A source of the RRC state alone says nothing of carriers: Android's change is one.
+        val words = com.efira.app.modem.qc.DiagStats(1_000L, emptyList(), ratesMeasured = false, lteRrcState = "Connected")
+        assertEquals(listOf("LTE_CA_Activation", "LTE_SCell_Added"), ModemEvents.between(on72, aggregated.copy(diag = words), 1).map { it.title })
         // The serving cell is Android's all along.
         assertEquals(listOf("LTE_Cell_Change"), ModemEvents.between(on80, aggregated.copy(diag = screen), 1).map { it.title })
         assertTrue(ModemEvents.between(on72, on72, 1).isEmpty())

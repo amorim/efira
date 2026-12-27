@@ -20,7 +20,8 @@ docker run -d --name efira-viewer -p 127.0.0.1:8792:8792 ghcr.io/reyzzxx/efira-v
 `latest` is the newest build; every version has its own tag too, such as `0.7-alpha`. To update, `docker pull` the image,
 `docker rm -f efira-viewer` and run it again. In a clone, `cd viewer && docker compose up` starts the same image, and
 `docker compose up --build` builds it from the source, with nothing else to install. That first build takes a few minutes
-on x86-64 Linux and 10–30 minutes on Apple Silicon, where the Android build runs emulated.
+on x86-64 Linux and 10–30 minutes on Apple Silicon, where the Android build runs emulated; it needs about 6 GB of memory for
+Docker.
 
 **From source** — with JDK 21 (`java` on the `PATH`, or `JAVA_HOME`), Python 3 and the Android SDK (`ANDROID_HOME` or
 `android/local.properties`); the first build downloads Gradle and the app's libraries:

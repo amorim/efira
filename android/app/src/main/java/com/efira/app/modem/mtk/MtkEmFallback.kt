@@ -18,6 +18,7 @@ object MtkEmFallback {
     private const val EM_SIP = 107
 
     private const val EM_CELL_SELECT = 0
+    private const val EM_DCH_CELLS = 500
 
     /**
      * `em_info` numbers polled as latest-state records (registered cell, 2G GSM/GPRS, 3G WCDMA/HSPA, C2K/EV-DO, speech
@@ -51,6 +52,23 @@ object MtkEmFallback {
 
     private fun prefixed(prefix: String, vararg entries: Pair<String, Field>): Map<String, Field> =
         entries.associate { (k, v) -> "$prefix$k" to v }
+
+    /** The transmit power and the first of the 32 cells of [EM_DCH_CELLS]. */
+    private val DCH_CELL = mapOf(
+        "tx_power" to f(0, 1),
+        "umts_cell_list[0]" to f(4, 84),
+        "umts_cell_list[0].UARFCN" to f(4, 2), "umts_cell_list[0].PSC" to f(6, 2),
+        "umts_cell_list[0].RSCP" to f(8, 4), "umts_cell_list[0].ECN0" to f(12, 4),
+        "umts_cell_list[0].cell_type" to f(16, 1), "umts_cell_list[0].Band" to f(17, 1),
+        "umts_cell_list[0].RSSI" to f(20, 4), "umts_cell_list[0].Cell_identity" to f(24, 4),
+        "umts_cell_list[0].validity" to f(28, 1), "umts_cell_list[0].lac" to f(54, 2),
+    )
+
+    /**
+     * [EM_DCH_CELLS] of most MOLY.NR15 builds: the flag at offset 1 comes after the 32 cells there, so the count takes its
+     * place and the body is longer than 4 + 32 × 84.
+     */
+    private val DCH_CELLS_LONGER = Spec(MtkWcdma.DCH_CELLS[0], 4 + 32 * 84 + 1, mapOf("num_cells" to f(1, 1)) + DCH_CELL)
 
     private val SPECS: Map<Int, Spec> = mapOf(
         // ── The registered cell ──
@@ -207,18 +225,7 @@ object MtkEmFallback {
             MtkWcdma.TX_POWER[0], 1,
             mapOf("Avg_TX_power" to f(0, 1)),
         ),
-        500 to Spec(
-            MtkWcdma.DCH_CELLS[0], 88,
-            mapOf(
-                "tx_power" to f(0, 1), "num_cells" to f(2, 1),
-                "umts_cell_list[0]" to f(4, 84),
-                "umts_cell_list[0].UARFCN" to f(4, 2), "umts_cell_list[0].PSC" to f(6, 2),
-                "umts_cell_list[0].RSCP" to f(8, 4), "umts_cell_list[0].ECN0" to f(12, 4),
-                "umts_cell_list[0].cell_type" to f(16, 1), "umts_cell_list[0].Band" to f(17, 1),
-                "umts_cell_list[0].RSSI" to f(20, 4), "umts_cell_list[0].Cell_identity" to f(24, 4),
-                "umts_cell_list[0].validity" to f(28, 1), "umts_cell_list[0].lac" to f(54, 2),
-            ),
-        ),
+        EM_DCH_CELLS to Spec(MtkWcdma.DCH_CELLS[0], 88, mapOf("num_cells" to f(2, 1)) + DCH_CELL),
         503 to Spec(
             MtkWcdma.HS_SERVING[0], 4,
             mapOf("HSDSCH_Serving_UARFCN" to f(0, 2), "HSDSCH_Serving_PSC" to f(2, 2)),
@@ -265,6 +272,9 @@ object MtkEmFallback {
         ),
     )
 
+    private fun spec(em: Int, body: Int): Spec? =
+        if (em == EM_DCH_CELLS && DCH_CELLS_LONGER.fits(body)) DCH_CELLS_LONGER else SPECS[em]?.takeIf { it.fits(body) }
+
     /**
      * Resolves a fallback layout for an agent 0x13 record; null if the record is not one of the known EM types or its
      * body is shorter than expected.
@@ -289,16 +299,14 @@ object MtkEmFallback {
             )
         }
         val bodyLen = if (llen in 8L..65_536L && 52L + llen <= record.size) (llen - 8L).toInt() else record.size - AGENT_BASE
-        val spec = SPECS[em] ?: return null
-        return if (spec.fits(bodyLen)) spec.agent else null
+        return spec(em, bodyLen)?.agent
     }
 
     /** Resolves a fallback layout for a classic trace or md_monitor primitive (body starts at byte 28). */
     fun resolveClassic(record: ByteArray): Message? {
         if (record.size < CLASSIC_BASE) return null
         val em = MtkSignal.u32(record, 24).toInt()
-        val spec = SPECS[em] ?: return null
-        return if (spec.fits(record.size - CLASSIC_BASE)) spec.classic else null
+        return spec(em, record.size - CLASSIC_BASE)?.classic
     }
 
     /** Resolves a fallback layout for either an agent 0x13 record (by its 24-bit length) or a classic primitive. */

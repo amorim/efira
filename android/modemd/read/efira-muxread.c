@@ -12,10 +12,10 @@
  *           then blocks [u24 unpacked length][u24 packed length][Snappy], read one at a time.
  *   muxraw: the logger port's bytes as Efira's «Save raw DIAG» writes them, no wall time.
  * Both hold the logger's frames: u32 0x10EFCAAC, u32 length, u32 kind, u32 the XOR of the three; a data frame's (kind
- * 0x10) payload is records [u8 type][u24 length]…. A record of the physical layer or RRC (type 0x11: logcode u16 at 6,
- * the modem's ms u32 at 12; type 0x20: its ms u32 at 8) sets the helper's clock: the wall time is the part's start (03)
- * — or --anchor, or for a .muxraw --end less the log's length — plus the modem's ms since the first record; a record
- * stamped far from the last (another clock) keeps the time where it is.
+ * 0x10) payload is records [u8 type][u24 length]…. The log's time is the helper's ("The time in a log"): the text trace's
+ * counter and the modem's ms in the records of the physical layer and RRC. The wall time is the part's start (03) — or
+ * --anchor, or for a .muxraw --end less the log's length — plus the log's own; a recording's first part begins with what
+ * the modem had held from before, so its start stands for the beginning found by the helper's start_look.
  *
  * Out, a line each, as the app asks the helper live: once every --rate ms (1000) of the log's time
  *   O <the helper's "ota" reply>                  the messages over the air since the last (also asked when 384 wait)
@@ -63,6 +63,9 @@ static int trace_clock(int id, struct timespec *t) { (void)id; t->tv_sec = trace
 
 #define MAX_PARTS 256
 #define ROUND_GAP_MS 3600000LL
+#define LEAP_MS 3600000             /* a stamp further ahead is of another clock */
+#define LOOK_BYTES (64 << 20)       /* the beginning of a recording is looked for in so much of a part */
+#define APART_MS 30000              /* two times of one moment that far apart are not of one recording */
 
 typedef struct { int muz; const char *path; long long size; } Part;
 static Part parts[MAX_PARTS];
@@ -133,30 +136,14 @@ static int64_t unsnappy(const uint8_t *s, size_t n, uint8_t *d, size_t cap) {
 
 /* ── The log's time ────────────────────────────────────────────────────── */
 
-static long long anchor_wall = -1;      /* the wall time of anchor_modem */
-static long long anchor_modem = -1;     /* the modem's ms it stands for */
-static long long last_modem = -1;       /* the last modem ms taken (unwrapped) */
-static long long modem_span;            /* pass one: the log's length by the modem's ms */
+static LogClock clock_now = {.at = -1};  /* the log's own time (the helper's "The time in a log") */
+static long long anchor_wall = -1;      /* the wall time of anchor_at */
+static long long anchor_at = 0;         /* a moment of the log's own time */
+static long long held_until = 0;        /* the wall time the recording began at: the records before it the modem had held */
+static int left;                        /* counter values to leave out with all before them */
 static int timing = 3;
 static long long first_ms, last_ms;
 static long frames_n, frame_bad, records_n, rounds, blocks_n, blocks_bad;
-
-/* A record's own modem time (ms), −1 when it has none. */
-static long long record_ms(const uint8_t *p, int n) {
-    if (p[0] == 0x11 && n >= 16) return rd32le(p + 12);
-    if (p[0] == 0x20 && n >= 12) return rd32le(p + 8);
-    return -1;
-}
-
-/* The modem's ms of a record as a step of the log's clock; a stamp far from the last (another clock) is not one. */
-static int modem_step(long long ms) {
-    if (last_modem < 0) { last_modem = ms; return 1; }
-    long long d = ms - last_modem;
-    if (d < -(1LL << 31)) d += 1LL << 32;          /* the u32 went round (49.7 days) */
-    if (d >= 0 && d < 3600000) { last_modem += d; return 1; }
-    if (d < 0 && d > -5000) return 1;
-    return 0;
-}
 
 /* ── Rounds ────────────────────────────────────────────────────────────── */
 
@@ -191,31 +178,32 @@ static void round_out(void) {
     ask_recent();
     char head[48], q[2800];
     snprintf(head, sizeof head, "R %lld ", trace_ms);
+    rounds++;
+    /* Of what the modem held from before the recording only the messages and events are taken: its cells are seconds of the
+     * recording before, minutes old. */
+    if (trace_ms < held_until) { printf("%s{\"ok\":true,\"records\":[]}\n", head); return; }
     snprintf(q, sizeof q, "{\"cmd\":\"records\"%s%s%s%s%s%s}",
              codes_json[0] ? ",\"codes\":[" : "", codes_json, codes_json[0] ? "]" : "",
              em_json[0] ? ",\"em\":[" : "", em_json, em_json[0] ? "]" : "");
     ask(head, q);
-    rounds++;
 }
 
 /* ── Records and frames ────────────────────────────────────────────────── */
 
 static int scanning;   /* pass one: only the modem's clock */
 
+static LogStart start;              /* of the part looked through */
+static int looking, has_before;
+static uint32_t before;             /* the counter where the part before ended */
+
 static void record(const uint8_t *p, int n) {
-    long long ms = record_ms(p, n);
-    if (scanning) {
-        if (ms >= 0 && modem_step(ms)) {
-            if (anchor_modem < 0) anchor_modem = last_modem;
-            modem_span = last_modem - anchor_modem;
-        }
-        return;
-    }
-    if (ms >= 0 && modem_step(ms)) {
-        if (anchor_modem < 0) anchor_modem = last_modem;
-        long long wall = anchor_wall + (last_modem - anchor_modem);
+    if (looking) { start_look(&start, has_before ? &before : NULL, p, n); return; }
+    if (left_out(&left, p, n)) return;
+    if (clock_move(&clock_now, p, n, LEAP_MS) && !scanning) {
+        long long wall = anchor_wall + (clock_now.at - anchor_at);
         if (wall > trace_ms || !trace_ms) trace_ms = wall;
     }
+    if (scanning) return;
     if (!trace_ms) return;      /* nothing has told the time yet */
     if (!first_ms) first_ms = trace_ms;
     if (next_round == 0) next_round = trace_ms - trace_ms % round_ms + round_ms;
@@ -313,8 +301,83 @@ static long muz_head(FILE *in, int first_part) {
     return at;
 }
 
+static uint8_t packed[1 << 24], unpacked[1 << 24];
+
+/* The next block of [in], unpacked: its length, how much of the file it took in [size]; −1 at the end. */
+static int64_t block(FILE *in, uint32_t *size, uint32_t *raw) {
+    uint8_t b[6];
+    if (fread(b, 1, 6, in) != 6) return -1;
+    *raw = b[0] | b[1] << 8 | (uint32_t)b[2] << 16;
+    *size = b[3] | b[4] << 8 | (uint32_t)b[5] << 16;
+    if (*size == 0 || *size > sizeof packed || fread(packed, 1, *size, in) != *size) return -1;
+    int64_t got = unsnappy(packed, *size, unpacked, sizeof unpacked);
+    return got < 0 ? 0 : got;
+}
+
+/* A frame may go on in the next part (the logger starts a new file where its size is reached); one cut short by the end
+ * of a recording does not: the part after it begins with a frame of its own. */
+static void join_part(const uint8_t *p, size_t n) {
+    if (!fhave || n < 16 || rd32le(p) != FRAME_MAGIC || (FRAME_MAGIC ^ rd32le(p + 4) ^ rd32le(p + 8)) != rd32le(p + 12)) return;
+    frame_bad += (long)fhave;
+    fhave = 0;
+}
+
+/* Looks through a part for where its recording begins; the reader's state is as before then. */
+static void look(FILE *in) {
+    static uint8_t *rest;
+    long long bad = frame_bad, frames_so = frames_n, bytes = 0;
+    size_t had = fhave;
+    if (had) { free(rest); rest = malloc(had); if (!rest) exit(3); memcpy(rest, fbuf, had); }
+    memset(&start, 0, sizeof start);
+    has_before = clock_now.counted;
+    before = clock_now.count;
+    looking = 1;
+    while (bytes < LOOK_BYTES && start.begins != 1 && !(start.begins < 0 && start.counted)) {
+        uint32_t size, raw;
+        int64_t got = block(in, &size, &raw);
+        if (got < 0) break;
+        if (!bytes) join_part(unpacked, (size_t)got);
+        bytes += got;
+        frames(unpacked, (size_t)got, 0);
+    }
+    looking = 0;
+    fhave = had;
+    if (had) memcpy(fbuf, rest, had);
+    frame_bad = bad;
+    frames_n = frames_so;
+}
+
+/* Where in the log's own time the part at hand is once the counter says [count]; the clock stays as it is. */
+static long long part_at(uint32_t count) {
+    long long now = clock_now.at < 0 ? 0 : clock_now.at;
+    int32_t on = (int32_t)(count - clock_now.count);
+    if (!clock_now.counted || on < -COUNTS(CLOCK_BACK_MS))      /* taken up here, or started over */
+        return now + (int64_t)(int32_t)(count - start.resumed) * COUNT_US / 1000;
+    return clock_now.count_from + (clock_now.counts + on) * COUNT_US / 1000;
+}
+
+/* The wall time of the log from this part on: its head says when its file was begun, in whole seconds. */
+static void part_time(int first_part, long long given) {
+    long long held = start_held(&start), at;
+    int goes_back = start.begins == 1 && (int64_t)(int32_t)(start.begun - start.first) * COUNT_US / 1000 >= HELD_MS;
+    left = left_before(&start);
+    if (first_part) {
+        anchor_at = goes_back ? held : 0;
+        anchor_wall = given > 0 ? given : part_start_ms + (goes_back ? 500 : 0);
+        timing = 0;
+    } else {
+        /* Without the counter only the head tells of a pause between the parts. */
+        at = start.counted ? part_at(goes_back ? start.begun : start.resumed) : clock_now.at;
+        if (part_start_ms - (anchor_wall + at - anchor_at) > APART_MS) {
+            anchor_wall = part_start_ms;
+            anchor_at = at;
+            if (!start.counted) clock_now.stamped = 0;
+        }
+    }
+    held_until = goes_back ? anchor_wall + part_at(start.begun) - anchor_at : 0;
+}
+
 static int read_parts(void) {
-    static uint8_t packed[1 << 24], unpacked[1 << 24];
     static uint8_t chunk[1 << 20];
     for (int k = 0; k < nparts; k++) {
         FILE *in = fopen(parts[k].path, "rb");
@@ -323,21 +386,20 @@ static int read_parts(void) {
             long at = muz_head(in, k == 0);
             if (at < 0) { fprintf(stderr, "not a MediaTek log: %s\n", parts[k].path); fclose(in); return -1; }
             done_bytes += at;
-            /* Each part says when it began: the first anchors the log; a later one starts it again only when the
-             * modem's ms disagree with it by more than half a minute (the logger was started over). */
             if (!scanning && part_start_ms > 0) {
-                if (anchor_wall < 0 && timing != 0) { anchor_wall = part_start_ms; timing = 0; }
-                else if (trace_ms && llabs(part_start_ms - trace_ms) > 30000) { anchor_wall = part_start_ms; anchor_modem = -1; last_modem = -1; }
+                look(in);
+                part_time(k == 0 || anchor_wall < 0, anchor_wall);
+                rewind(in);
+                muz_head(in, k == 0);
             }
-            for (;;) {
-                uint8_t b[6];
-                if (fread(b, 1, 6, in) != 6) break;
-                uint32_t raw = b[0] | b[1] << 8 | (uint32_t)b[2] << 16, size = b[3] | b[4] << 8 | (uint32_t)b[5] << 16;
-                if (size == 0 || size > sizeof packed || fread(packed, 1, size, in) != size) break;
+            for (int first = 1;; first = 0) {
+                uint32_t size, raw;
+                int64_t got = block(in, &size, &raw);
+                if (got < 0) break;
+                if (first) join_part(unpacked, (size_t)got);
                 done_bytes += 6 + size;
                 blocks_n++;
-                int64_t got = unsnappy(packed, size, unpacked, sizeof unpacked);
-                if (got != (int64_t)raw) { blocks_bad++; if (got <= 0) continue; }
+                if (got != (int64_t)raw) { blocks_bad++; if (got == 0) continue; }
                 frames(unpacked, (size_t)got, 0);
                 if (!scanning) progress();
             }
@@ -349,7 +411,6 @@ static int read_parts(void) {
                 if (!scanning) progress();
             }
         }
-        /* A frame may go on in the next part (the logger starts a new file where its size is reached). */
         if (k == nparts - 1) frames(NULL, 0, 1);
         fclose(in);
     }
@@ -401,8 +462,8 @@ int main(int argc, char **argv) {
         scanning = 1;
         if (read_parts()) return 2;
         scanning = 0;
-        anchor_wall = end - modem_span;
-        anchor_modem = last_modem = -1;
+        anchor_wall = end - (clock_now.at < 0 ? 0 : clock_now.at);
+        clock_now = LOG_CLOCK_NEW;
         timing = 2;
         done_bytes = 0;
         frames_n = frame_bad = blocks_n = blocks_bad = 0;

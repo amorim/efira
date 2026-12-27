@@ -24,6 +24,12 @@ internal interface Gate {
 
     /** Whether calls may pass the system a callback object. False for the root shell ([RootGate]). */
     val hears: Boolean get() = true
+
+    /**
+     * Like [binder], also where this app may not even find the service, only the gate's user may (a maker's own service:
+     * Motorola's `motoexttelephony` is found by its own apps and the shell).
+     */
+    fun found(service: String): IBinder? = binder(service)
 }
 
 /** Calls through Shizuku as Android's shell user (or root when Shizuku was started with root). */
@@ -37,6 +43,49 @@ internal object ShizukuGate : Gate {
     override fun shell(command: String, timeoutMs: Long): String = ShizukuShell.exec(command, timeoutMs)
 
     override val caller: String get() = if (ShizukuAccess.asRoot()) "root" else SHELL_PACKAGE
+
+    /**
+     * The service manager asked through Shizuku, so the lookup is the shell user's, not this app's; the binder it answers
+     * with comes back in the reply, and is then called through Shizuku too. Throws when the service manager can't be asked.
+     */
+    override fun found(service: String): IBinder? {
+        binder(service)?.let { return it }
+        val asked = ShizukuBinderWrapper(Class.forName("com.android.internal.os.BinderInternal").getMethod("getContextObject").invoke(null) as IBinder)
+        val manager = manager(asked)
+        var failure: Throwable? = null
+        // checkService does not wait for a service still starting; newer releases answer with a union holding the binder.
+        for (call in listOf("checkService", "getService", "checkService2", "getService2")) {
+            val method = manager.javaClass.methods.firstOrNull { it.name == call && it.parameterTypes.contentEquals(arrayOf(String::class.java)) } ?: continue
+            try {
+                method.isAccessible = true
+                binderIn(method.invoke(manager, service))?.let { return ShizukuBinderWrapper(it) }
+            } catch (thrown: ReflectiveOperationException) {
+                failure = failure ?: thrown.cause ?: thrown
+            }
+        }
+        failure?.let { throw IOException("the service manager: ${it.javaClass.simpleName}: ${it.message}", it) }
+        return null
+    }
+
+    /**
+     * The service manager's interface over [asked]. ServiceManagerNative's own proxy will not do on Android 17: it
+     * takes a binder and then calls the service manager directly, as this process. Before Android 11 there is no other.
+     */
+    private fun manager(asked: IBinder): Any {
+        val type = runCatching { Class.forName("android.os.IServiceManager\$Stub") }.getOrElse { Class.forName("android.os.ServiceManagerNative") }
+        return type.getMethod("asInterface", IBinder::class.java).invoke(null, asked) ?: throw IOException("no service manager interface")
+    }
+
+    /** The binder in a service manager's answer: itself, or in a union's member (`Service`: binder, or with its metadata). */
+    private fun binderIn(answer: Any?): IBinder? {
+        if (answer == null || answer is IBinder) return answer as IBinder?
+        for (getter in answer.javaClass.methods.filter { it.parameterCount == 0 && it.name.startsWith("get") && it.name != "getClass" }) {
+            val value = runCatching { getter.invoke(answer) }.getOrNull() ?: continue
+            if (value is IBinder) return value
+            runCatching { value.javaClass.getField("service").get(value) as? IBinder }.getOrNull()?.let { return it }
+        }
+        return null
+    }
 }
 
 internal const val SHELL_PACKAGE = "com.android.shell"
@@ -82,6 +131,9 @@ internal class ShellRadio(private val gate: Gate) : PhoneRadio {
         fun type(name: String) = runCatching { (call(name, subId) as? Number)?.toInt() }.getOrNull()?.takeIf { it > 0 }
         return type("getVoiceNetworkTypeForSubscriber") ?: type("getDataNetworkTypeForSubscriber")
     }
+
+    override fun service(subId: Int): android.telephony.ServiceState? =
+        runCatching { call("getServiceStateForSubscriber", subId) as? android.telephony.ServiceState }.getOrNull()
 
     // ── System selection ──
 

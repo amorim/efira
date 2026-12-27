@@ -21,4 +21,15 @@ class RestartToolsTest {
         assertNull(restartTools(rooted = true, family = SourceKind.QUALCOMM, viaAndroid = true))
         assertNull(restartTools(rooted = true, family = SourceKind.SHANNON, viaAndroid = true))
     }
+
+    @Test
+    fun dataAloneIsReattachedWithRoot() {
+        for (family in listOf(SourceKind.QUALCOMM, SourceKind.MEDIATEK)) assertEquals(true, canReattach(rooted = true, family, viaAndroid = false, pixel = false))
+        // The AT channel is a Pixel's; a Galaxy's Exynos has another.
+        assertEquals(true, canReattach(rooted = true, SourceKind.SHANNON, viaAndroid = false, pixel = true))
+        assertEquals(false, canReattach(rooted = true, SourceKind.SHANNON, viaAndroid = false, pixel = false))
+        assertEquals(false, canReattach(rooted = true, SourceKind.UNISOC, viaAndroid = false, pixel = false))
+        assertEquals(false, canReattach(rooted = false, SourceKind.SHANNON, viaAndroid = false, pixel = true))
+        assertEquals(false, canReattach(rooted = true, SourceKind.MEDIATEK, viaAndroid = true, pixel = false))
+    }
 }

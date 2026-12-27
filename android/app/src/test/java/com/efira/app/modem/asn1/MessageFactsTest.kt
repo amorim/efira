@@ -940,6 +940,23 @@ class MessageFactsTest {
             ),
         )
         assertEquals(listOf(fact(FactKind.LTE_LINK, "TM9 · ↓4×4")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", four, facts = sim))
+        // p-a comes with the connection's setup, its reestablishment or a change.
+        fun physical(message: String, vararg more: AsnNode) = node("DL-CCCH-Message", node(message, node("radioResourceConfigDedicated", node("physicalConfigDedicated", *more))))
+        fun offset(value: String) = node("pdsch-ConfigDedicated", leaf("p-a", value))
+        val antennas = node("antennaInfo", node("explicitValue", leaf("transmissionMode", "tm4")))
+        assertEquals(listOf(fact(FactKind.LTE_LINK, "TM4 · p-a −3 dB")), facts(L3Layer.LTE_RRC, "RRC Connection Setup", physical("rrcConnectionSetup-r8", offset("dB-3"), antennas)))
+        assertEquals(
+            listOf(fact(FactKind.REESTABLISHED), fact(FactKind.LTE_LINK, "p-a −4.77 dB")),
+            facts(L3Layer.LTE_RRC, "RRC Connection Reestablishment", physical("rrcConnectionReestablishment-r8", offset("dB-4dot77"))),
+        )
+        assertEquals(listOf(fact(FactKind.LTE_LINK, "p-a 0 dB")), facts(L3Layer.LTE_RRC, "RRC Connection Reconfiguration", physical("rrcConnectionReconfiguration-r8", offset("dB0"))))
+        assertEquals(emptyList<MessageFact>(), facts(L3Layer.LTE_RRC, "RRC Connection Setup", physical("rrcConnectionSetup-r8")))
+        // On TDD the way downlink subframes are acknowledged.
+        val answers = node("pucch-ConfigDedicated", node("ackNackRepetition", node("release")), leaf("tdd-AckNackFeedbackMode", "multiplexing"))
+        assertEquals(
+            listOf(fact(FactKind.LTE_LINK, "TM4 · p-a −3 dB · ACK/NACK multiplexing")),
+            facts(L3Layer.LTE_RRC, "RRC Connection Setup", physical("rrcConnectionSetup-r8", offset("dB-3"), answers, antennas)),
+        )
         // Secondary cells: the same settings with the carriers that have them, also where a later message changes a cell.
         fun changed(index: Int, vararg more: AsnNode) = node("x", leaf("sCellIndex-r10", "$index"), node("radioResourceConfigDedicatedSCell-r10", node("physicalConfigDedicatedSCell-r10", *more)))
         val table = node("cqi-ReportConfigSCell-v1250", leaf("altCQI-Table-r12", "allSubframes"))
@@ -1224,7 +1241,7 @@ class MessageFactsTest {
             ),
         )
         assertEquals(
-            listOf(fact(FactKind.CLOSED_CELL), fact(FactKind.CAMP_LEVEL, "−128"), fact(FactKind.CELL_UPLINK_POWER, "23"), fact(FactKind.TDD_PATTERN, "DSUDDDSUDD")),
+            listOf(fact(FactKind.CLOSED_CELL), fact(FactKind.CAMP_LEVEL, "−128"), fact(FactKind.CELL_UPLINK_POWER, "23"), fact(FactKind.TDD_PATTERN, "sa2 / ssp7 · DSUDDDSUDD")),
             facts(L3Layer.LTE_RRC, "System Information Block Type 1", camp).filter { it.kind != FactKind.CELL },
         )
         // IMS emergency deep in SIB1's extensions, as a vodafone.de cell sends it: for limited service, and eCall.
@@ -1266,13 +1283,43 @@ class MessageFactsTest {
                 node("x", node("sib3", node("cellReselectionServingFreqInfo", leaf("cellReselectionPriority", "5")))),
             ),
         )
-        assertEquals(listOf(fact(FactKind.REFERENCE_POWER, "18"), fact(FactKind.OWN_PRIORITY, "5")), facts(L3Layer.LTE_RRC, "System Information", blocks))
+        assertEquals(listOf(fact(FactKind.REFERENCE_POWER, "18"), fact(FactKind.PDSCH_RATIO, "1"), fact(FactKind.OWN_PRIORITY, "5")), facts(L3Layer.LTE_RRC, "System Information", blocks))
         // Priorities handed over in a release apply for a limited time.
         val release = node(
             "DL-DCCH-Message",
             node("idleModeMobilityControlInfo", list("freqPriorityListEUTRA", node("x", leaf("carrierFreq", "2850"), leaf("cellReselectionPriority", "6")), node("x", leaf("carrierFreq", "1300"), leaf("cellReselectionPriority", "5"))), leaf("t320", "min180")),
         )
         assertEquals(listOf(fact(FactKind.PRIORITIES, "B7 › B3"), fact(FactKind.PRIORITIES_FOR, "180")), facts(L3Layer.LTE_RRC, "RRC Connection Release", release))
+    }
+
+    @Test
+    fun anLteCellsPowerIsCountedFromItsReferenceSignalAndPb() {
+        fun MessageFacts.said(name: String, tree: AsnNode, pci: Int?, earfcn: Int?) =
+            of(L3Message(1, 0, 1, L3Layer.LTE_RRC, false, "BCCH", name, null, pci, earfcn, ByteArray(0))) { tree }
+        fun mib(width: String, ports: String? = null) = node("LTE MIB Message", *listOfNotNull(ports?.let { leaf("Num TX Antennas", it) }, leaf("DL Bandwidth", width)).toTypedArray())
+        fun sib2(power: String, ratio: String) =
+            node("BCCH-DL-SCH-Message", node("sib2", node("radioResourceConfigCommon", node("pdsch-ConfigCommon", leaf("referenceSignalPower", power), leaf("p-b", ratio)))))
+        val facts = MessageFacts()
+        fun power(tree: AsnNode, pci: Int? = 110, earfcn: Int? = 1600) = facts.said("System Information", tree, pci, earfcn).filter { it.kind != FactKind.REFERENCE_POWER }
+        // 17 dBm is 50.12 mW: × 1200 subcarriers / 2 = 30.14 W on each of two ports.
+        facts.said("Master Information Block", mib("20 MHz", "2"), 110, 1600)
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×30 W", "1", "−3")), power(sib2("17", "1")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×60 W", "0", "0")), power(sib2("17", "0")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×20 W", "2", "−4.77")), power(sib2("17", "2")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×15 W", "3", "−6")), power(sib2("17", "3")))
+        // The message itself, without the ports, keeps those the modem's record gave the cell.
+        facts.said("Master Information Block", node("BCCH-BCH-Message", leaf("dl-Bandwidth", "n100")), 110, 1600)
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×30 W", "1", "−3")), power(sib2("17", "1")))
+        // Another cell, whose MIB was not read.
+        assertEquals(listOf(fact(FactKind.PDSCH_RATIO, "1")), power(sib2("17", "1"), pci = 111))
+        // Small cells.
+        facts.said("Master Information Block", mib("1.4 MHz", "1"), 5, 1600)
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "1×1.8 W", "1", "−3")), power(sib2("17", "1"), pci = 5))
+        assertEquals(listOf(fact(FactKind.CELL_POWER, "1×23 mW", "0", "0")), power(sib2("-5", "0"), pci = 5))
+        // Messages that name no cell: the width of the MIB before them, and no ports, not even those of an earlier one.
+        facts.said("Master Information Block", mib("10 MHz", "4"), null, null)
+        facts.said("Master Information Block", mib("10 MHz"), null, null)
+        assertEquals(listOf(fact(FactKind.CELL_POWER_PORT, "15 W", "1", "−3")), power(sib2("17", "1"), null, null))
     }
 
     @Test

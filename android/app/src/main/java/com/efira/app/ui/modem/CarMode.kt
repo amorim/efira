@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import com.efira.app.core.TrackMetric
 import com.efira.app.ui.components.pressTint
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -982,7 +983,7 @@ private fun CarTripCard(services: EfiraApp.Services, sim: CarSim, part: CarTrip.
             if (part != null) for (dbm in CarTrip.LEVEL_HIGH downTo CarTrip.LEVEL_LOW) for (rat in Rat.entries) {
                 val ms = part.levelMs[rat.ordinal][dbm - CarTrip.LEVEL_LOW]
                 if (ms <= 0) continue
-                val color = legends.of(LegendKey.of(Level.RSRP, rat)).color(dbm.toDouble(), betterUp = true)
+                val color = legends.of(LegendKey.of(levelOf(TrackMetric.RSRP, rat), rat)).color(dbm.toDouble(), betterUp = true)
                 time[color] = (time[color] ?: 0L) + ms
             }
             time

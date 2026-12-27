@@ -5,6 +5,7 @@ import com.efira.app.modem.mtk.MtkIcdLayouts.NR_DMRS
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_FREQUENCY
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_MAC_UL_STATS
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_PDCCH
+import com.efira.app.modem.mtk.MtkNrLayouts.DCI
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_TIMING_ERROR
 import com.efira.app.modem.mtk.MtkIcdLayouts.NR_TPC
 import org.json.JSONArray
@@ -71,6 +72,16 @@ internal object MtkDebug {
                 carrier(read.once["Carrier Index"]?.toInt())?.put("fe", last)
             }
         }
+        // A log without the PDCCH's own records (the phone's logger does not take them): the formats as counted for the second
+        // in "NL1 DCI Stats"; the aggregation levels are nowhere else.
+        for (r in fresh) {
+            if (r.code != DCI) continue
+            val told = MtkNr.read(r.code, r.body)?.once ?: continue
+            val index = told["Cell Index"]?.toInt() ?: continue
+            if (index in levels) continue
+            val counts = COUNTED.map { told[it]?.toInt() ?: 0 }
+            formats[index] = IntArray(FORMATS) { counts.getOrElse(it) { 0 } }
+        }
         for ((index, counts) in levels) carrier(index)?.put("al", array(counts.toList()))
         for ((index, counts) in formats) carrier(index)?.put("dci", array(counts.toList()))
         val out = JSONObject()
@@ -90,6 +101,9 @@ internal object MtkDebug {
 
     private const val LEVELS = 5
     private const val FORMATS = 8
+
+    /** The formats "NL1 DCI Stats" counts, in the order of the PDCCH's. */
+    private val COUNTED = listOf("Num of DCI 0_0", "Num of DCI 0_1", "Num of DCI 1_0", "Num of DCI 1_1")
 
     /** Maximum age at which a record still counts as current. */
     private const val FRESH_MS = 2_000L

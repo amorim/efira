@@ -126,10 +126,29 @@ internal fun EfsUnlockDialog(
             }
         },
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (risk in risks) Risk(risk)
-        }
+        Risks(risks)
         BackupPanel(state, backups, backupNote, Modifier.bringIntoViewRequester(panel))
+    }
+}
+
+/** The same warning where the partitions cannot be copied (without root): unlock or leave. */
+@Composable
+internal fun UnlockWithoutBackupDialog(@StringRes title: Int, @StringRes note: Int, risks: List<Int>, onUnlock: () -> Unit, onDismiss: () -> Unit) {
+    SetDialog(
+        stringResource(title),
+        description = stringResource(note),
+        onDismiss = onDismiss,
+        footer = {
+            SetButton(stringResource(R.string.efs_unlock), onUnlock, Modifier.fillMaxWidth(), BtnKind.PRIMARY)
+            SetButton(stringResource(R.string.efs_cancel), onDismiss, Modifier.fillMaxWidth(), BtnKind.OUTLINE)
+        },
+    ) { Risks(risks) }
+}
+
+@Composable
+private fun Risks(risks: List<Int>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (risk in risks) Risk(risk)
     }
 }
 

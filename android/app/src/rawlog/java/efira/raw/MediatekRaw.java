@@ -136,12 +136,13 @@ final class MediatekRaw {
         }
         String chip = head.optString("chip", "");
         String software = head.optString("software", "");
+        String baseband = software.isEmpty() ? o.baseband : software;
         LogMeta meta = new LogMeta(first, "", Open.device(o, "MediaTek", inputs), o.android, zone, null,
-                chip.isEmpty() ? "MediaTek" : "MediaTek " + chip, software.isEmpty() ? o.baseband : software, null, null, Map.of(), false);
+                chip.isEmpty() ? "MediaTek" : "MediaTek " + chip, baseband, null, null, Map.of(), false);
         MessageDecoder decoder = new MessageDecoder(Open::asset);
         ModemSession session = ModemSession.Companion.live(o.writing.toFile(), meta, new ModemProcessor(decoder, null), new SdmState(), ModemSession.FAST_PRESET);
         Timeline timeline = new Timeline(session, fixes, first, last);
-        Agent agent = new Agent(timeline, inputs.log, first, last);
+        Agent agent = new Agent(timeline, inputs.log, baseband == null ? "" : baseband, first, last);
         try (timeline) {
             agent.read(lines, progress, 0.5, 0.99);
         }
@@ -275,6 +276,8 @@ final class MediatekRaw {
     static final class Agent {
         final Timeline timeline;
         final FieldLog log;
+        /** The modem's version ("MOLY.NR17.R2…"), which the channels' numbers go by; empty when the log does not say. */
+        final String software;
         final long first, last;
         final Map<String, java.util.Set<Integer>> familyModules = new HashMap<>();
         final Map<Integer, Long> lately = new LinkedHashMap<>();
@@ -295,9 +298,10 @@ final class MediatekRaw {
         long lastAt;
         int withCells;
 
-        Agent(Timeline timeline, FieldLog log, long first, long last) {
+        Agent(Timeline timeline, FieldLog log, String software, long first, long last) {
             this.timeline = timeline;
             this.log = log;
+            this.software = software;
             this.first = first;
             this.last = last;
         }
@@ -375,9 +379,16 @@ final class MediatekRaw {
         }
 
         /**
-         * 1 or 2: the SIM a message of [family] from [module] speaks for, without the layout's list: SIM 2's module is the one
-         * right after SIM 1's, as MediatekSource.simOfFamily reads it.
+         * 1 or 2: the SIM a message of [trace] from [module] speaks for, as MediatekSource.agentSim reads it without the
+         * layout's list: by the trace's number, else by the modules seen in its [family].
          */
+        int simOf(String family, long trace, int module) {
+            if (onlySim != 0) return onlySim;
+            Integer named = MtkSignal.INSTANCE.simOfTrace(trace, module);
+            return named != null ? named : simOfFamily(family, module);
+        }
+
+        /** SIM 2's module is the one right after SIM 1's, as MediatekSource.simOfFamily reads it. */
         int simOfFamily(String family, int module) {
             if (onlySim != 0) return onlySim;
             java.util.Set<Integer> seen = familyModules.computeIfAbsent(family, k -> new java.util.HashSet<>());
@@ -395,7 +406,7 @@ final class MediatekRaw {
                 JSONObject item = messages.optJSONObject(i);
                 if (item == null) continue;
                 int channel = item.optInt("ch");
-                Integer id = MtkSignal.INSTANCE.channel(channel, null);
+                Integer id = MtkSignal.INSTANCE.channel(channel, MtkSignal.INSTANCE.namesOf(channel, software));
                 if (id == null) continue;
                 byte[] pdu;
                 byte[] before;
@@ -409,7 +420,7 @@ final class MediatekRaw {
                 byte[] payload = MtkSignal.INSTANCE.otaPayload(id, before, pdu);
                 L3Message told = MtkSignal.INSTANCE.log(new QcLogRaw(0, 0, 1, MtkSignal.OTA, payload));
                 if (told == null) continue;
-                int sim = simOfFamily("OTA " + id / 100, item.optInt("mod"));
+                int sim = simOf("OTA " + id / 100, item.optLong("id"), item.optInt("mod"));
                 long t = item.optLong("t");
                 if (told.getLayer() == L3Layer.LTE_RRC && LEG_ENDS.contains(told.getName())) legEnded.merge(sim, t, Math::max);
                 if (told.getLayer() == L3Layer.NR_RRC && "PCCH".equals(told.getChannel())) nrPagingTraced = true;

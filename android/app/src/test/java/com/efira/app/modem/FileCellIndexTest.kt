@@ -103,6 +103,69 @@ class FileCellIndexTest {
         assertEquals("FAR", town(180, 28.0).resolve(RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", cellId = 5000L * 256 + 1), null, here)?.site?.name)
     }
 
+    /** A file of few sites along a road: the serving one, and others with the codes 1 to 4, 3, 7, 12 and 25 km from it. */
+    private val road = LatLon(50.5, 10.5).let { mill ->
+        val lines = StringBuilder("tech;mcc;mnc;site;lat;lon;node;cell;code;channel\n")
+        lines.append("NR;262;02;MILL;${mill.lat};${mill.lon};9067;212;880;156510\nNR;262;02;MILL;${mill.lat};${mill.lon};9067;222;914;372750\n")
+        listOf(3.0, 7.0, 12.0, 25.0).forEachIndexed { at, km -> lines.append("NR;262;02;S$at;${mill.lat - km / 111.2};${mill.lon};${100 + at};221;${at + 1};372750\n") }
+        mill to FileCellIndex.build(listOf(CellFiles.Entry("r", "road.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse(lines.toString()))))
+    }
+
+    @Test
+    fun aCarrierIsOfASiteNearTheServingOne() {
+        val (mill, files) = road
+        val phone = LatLon(mill.lat - 2 / 111.2, mill.lon)
+        fun carrier(code: Int, serving: LatLon? = mill, from: LatLon? = phone) =
+            files.resolveCarrier(RadioCell(Rat.NR, CellRole.SECONDARY, pci = code, arfcn = 372750), 262_002, from, serving)
+        assertEquals("MILL", carrier(914)?.site?.name)
+        assertEquals("the distance is the phone's", 2_000.0, carrier(914)!!.distanceM!!, 5.0)
+        assertEquals("S0", carrier(1)?.site?.name)
+        assertFalse(carrier(1)!!.ambiguous)
+        assertEquals("S1", carrier(2)?.site?.name)
+        assertTrue("7 km from the serving site, though 5 from the phone", carrier(2)!!.ambiguous)
+        assertNull("12 km from the serving site, though 10 from the phone", carrier(3))
+        assertNull(carrier(4))
+        // As a neighbour the phone may hear it.
+        assertEquals("S3", files.resolve(RadioCell(Rat.NR, CellRole.NEIGHBOUR, pci = 4, arfcn = 372750), 262_002, phone)?.site?.name)
+        // The serving site is not known: from the phone. Without a place too: from the serving site alone.
+        assertEquals("S0", carrier(1, serving = null)?.site?.name)
+        assertNull(carrier(4, serving = null))
+        assertNull(carrier(4, from = null))
+        assertNull("nothing says how far", carrier(1, from = null)!!.distanceM)
+        // By its identity it is what it is, however far.
+        assertTrue(files.resolveCarrier(RadioCell(Rat.NR, CellRole.SECONDARY, "262", "02", cellId = (103L shl 12) or 221, pci = 4, arfcn = 372750), null, phone, mill)!!.exact)
+    }
+
+    /** A serving cell that says who it is and is not in the file is not its namesake there. */
+    @Test
+    fun aCellOfAnotherIdentityIsNotTheOne() {
+        fun files(text: String) = FileCellIndex.build(listOf(CellFiles.Entry("i", "i.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse(text.trimIndent()))))
+        val here = LatLon(51.27, 6.52)
+        fun FileCellIndex.name(rat: Rat, id: Long?, pci: Int, channel: Int) = resolve(RadioCell(rat, CellRole.PRIMARY, "262", "02", cellId = id, pci = pci, arfcn = channel), null, here)?.site?.name
+        val full = files(
+            """
+            tech;mcc;mnc;site;lat;lon;node;cell;code;channel
+            GSM;262;02;G;51.27;6.52;;500;35;62
+            UMTS;262;02;U;51.27;6.52;342;101;210;10663
+            LTE;262;02;L;51.27;6.52;700;1;11;1300
+            NR;262;02;N;51.27;6.52;9067;212;880;156510
+            LTE;262;02;Unnumbered;51.27;6.53;;;12;1300
+            """,
+        )
+        assertNull(full.name(Rat.GSM, 501, 35, 62))
+        assertNull(full.name(Rat.WCDMA, 342L * 65_536 + 102, 210, 10663))
+        assertNull(full.name(Rat.WCDMA, 343L * 65_536 + 101, 210, 10663))
+        assertNull(full.name(Rat.LTE, 701L * 256 + 1, 11, 1300))
+        assertNull(full.name(Rat.NR, (9068L shl 14) or 212, 880, 156510))
+        // Without an identity the channel and code are all there is; so they are where the file has no number.
+        for ((rat, pci, channel) in listOf(Triple(Rat.GSM, 35, 62), Triple(Rat.WCDMA, 210, 10663), Triple(Rat.LTE, 11, 1300), Triple(Rat.NR, 880, 156510))) assertTrue(full.name(rat, null, pci, channel) != null)
+        assertEquals("Unnumbered", full.name(Rat.LTE, 701L * 256 + 2, 12, 1300))
+        // The same eNB with its cells numbered otherwise, a C-Id without the RNC, a gNB of 22 bits in a file that does not say so.
+        assertEquals("L", full.name(Rat.LTE, 700L * 256 + 21, 11, 1300))
+        assertEquals("U", full.name(Rat.WCDMA, 101, 210, 10663))
+        assertEquals("N", full.name(Rat.NR, (9067L shl 14) or 212, 880, 156510))
+    }
+
     @Test
     fun withoutAPlaceOnlyOneCandidateIsAnAnswer() {
         assertNull(index.resolve(RadioCell(Rat.WCDMA, CellRole.NEIGHBOUR, pci = 210, arfcn = 10663), kyivstar, null))
@@ -146,6 +209,21 @@ class FileCellIndexTest {
         RadioCell(rat, CellRole.PRIMARY, "262", mnc, tac = tac, cellId = (node shl bits) or cell, pci = pci, arfcn = channel)
 
     private fun FileCellIndex.kept(cell: RadioCell) = (lacking(cell, day) as? FileCellIndex.Lacking.Cell)?.cell
+
+    /** A file may have a shared cell under the base station's network alone. */
+    @Test
+    fun aSharedCellIsFoundUnderItsOtherNetwork() {
+        val index = FileCellIndex.build(listOf(plan))
+        val near = LatLon(51.27, 6.52)
+        fun name(cell: RadioCell) = index.resolve(cell, null, near)?.takeIf { it.exact }?.site?.name
+        assertEquals("the SIM's own network goes first", "Mill", name(air(700, 1, 11).copy(networks = "262-01,262-02")))
+        assertEquals("listed by its SIB1", "Post", name(air(700, 1, 99, mnc = "03").copy(networks = "262-01,262-03")))
+        assertNull("not known to be shared, with another code", name(air(700, 1, 99, mnc = "03")))
+        assertEquals("the same identity, channel and code", "Post", name(air(700, 1, 31, mnc = "03")))
+        assertNull("on another channel", name(air(700, 1, 31, channel = 1849, mnc = "03")))
+        assertNull("of another country", name(air(700, 1, 31).copy(mcc = "232")))
+        assertEquals("Mill 5G", name(air(83_005_142, 1, 553, channel = 431_070, mnc = "01", rat = Rat.NR)))
+    }
 
     @Test
     fun whatTheFilesLackOfACell() {

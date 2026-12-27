@@ -30,6 +30,12 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
     nrNeighbours?.let { beams ->
         out.put("nr_nb", JSONArray().also { list -> for (b in beams) list.put(JSONArray().put(b.arfcn).put(code(Rat.NR, b.pci)).put(b.beam ?: JSONObject.NULL).put(round(b.rsrp)).put(round(b.rsrq)).also { a -> b.sinr?.let { a.put(round(it)) } }) })
     }
+    // NR's CSI-RS SINR by resource: resource, place in its set, time (ms), measurements, sum, counts and sums per antenna.
+    if (nrCsiSinr.isNotEmpty()) {
+        out.put("nr_csi", JSONArray().also { list ->
+            for (m in nrCsiSinr) list.put(JSONArray().put(m.resource).put(m.index).put(m.atMs?.let(::round) ?: JSONObject.NULL).put(m.count).put(m.sum).put(JSONArray(m.rxCounts)).put(JSONArray(m.rxSums)))
+        })
+    }
     if (lteNeighbours.isNotEmpty()) {
         out.put("lte_nb", JSONArray().also { list ->
             for (n in lteNeighbours) list.put(JSONArray().put(n.earfcn).put(code(Rat.LTE, n.pci)).put(round(n.rsrp)).put(orNull(n.rsrq)).put(orNull(n.sinr)))
@@ -60,6 +66,8 @@ internal fun DiagStats.toJson(code: (Rat, Int) -> Int = { _, pci -> pci }): JSON
     if (nrUpByCarrier) out.put("nr_up_by_cc", true)
     if (lteUpPartial) out.put("lte_ul_part", true)
     if (!ratesMeasured) out.put("no_rates", 1)
+    if (sparse) out.put("sparse", 1)
+    if (stalled) out.put("stalled", 1)
     totals?.orNone()?.let { t -> out.put("totals", numbers(listOf(t.lteDown, t.lteUp, t.nrDown, t.nrUp, t.lteTxPower, t.nrTxPower))) }
     subscriptions?.let { subs ->
         out.put("subs", JSONArray(subs.counts))
@@ -107,12 +115,12 @@ private fun json(c: DiagNrCarrier, code: (Rat, Int) -> Int): JSONObject = JSONOb
     .put("tb", c.transportBlocks).number("mbps_sched", c.mbps).number("ul_mbps", c.ulMbps)
     .number("bler", c.bler).number("mcs", c.mcs).number("rbs", c.rbs).number("layers", c.layers).text("mod", c.modulation).int("rx", c.rxAntennas)
     .number("bsinr", c.beamSinr).number("csinr", c.csiSinr).int("csi_ports", c.csiPorts).int("bwp", c.bwp)
-    .numbers("rsrp_rx", c.rsrpRx).numbers("sinr_rx", c.sinrRx).numbers("csinr_rx", c.csiSinrRx)
+    .numbers("rsrp_rx", c.rsrpRx).numbers("sinr_rx", c.sinrRx).numbers("csinr_rx", c.csiSinrRx).numbers("pdsch_rx", c.pdschSinrRx).int("bler10", c.blerTens)
     .number("rssi", c.rssi).numbers("rssi_rx", c.rssiRx)
     .number("ul_rbs", c.ulRbs).number("ul_mcs", c.ulMcs).text("ul_mod", c.ulModulation).number("ul_layers", c.ulLayers)
     .text("ul_tx_mode", c.ulTxMode).number("ul_pwr", c.ulPower).number("ul_pucch", c.ulPucch).number("ul_bler", c.ulBler)
     .counts("mods", c.mods).counts("ul_mods", c.ulMods).long("ul_arfcn", c.ulArfcn).number("ul_srs", c.ulSrs)
-    .apply { c.ulConfigured?.let { put("ul_conf", it) } }
+    .apply { c.ulConfigured?.let { put("ul_conf", it) }; c.activated?.let { put("act", it) } }
     .number("dl_gr", c.dlGrants).number("ul_gr", c.ulGrants).int("ssb", c.ssb).number("csi_rsrp", c.csiRsrp)
     .counts("al", c.dciLevels?.map(Int::toLong)).counts("dci", c.dciFormats?.map(Int::toLong))
     .number("ul_mac", c.ulMacMbps).number("ul_phy", c.ulPhyMbps).number("dl_phy", c.dlPhyMbps).number("mbps", c.dlMacMbps).number("ul_phr", c.ulHeadroom)
@@ -120,6 +128,7 @@ private fun json(c: DiagNrCarrier, code: (Rat, Int) -> Int): JSONObject = JSONOb
 
 private fun json(r: RtpStream): JSONArray = JSONArray().put(r.spanMs).put(r.packets).put(r.bytes ?: JSONObject.NULL).put(r.lost).put(r.payloadBytes).put(r.payloadType)
     .put(round(r.jitterMs)).put(r.clockHz).put(r.total ?: JSONObject.NULL).put(r.totalLost).put(r.modemDropped ?: JSONObject.NULL).put(r.modemLate ?: JSONObject.NULL)
+    .apply { r.speechBytes?.let { put(JSONObject.NULL).put(it) } }
 
 private fun json(g: DiagGprs): JSONObject = JSONObject().put("dl_ts", g.dlTimeslots).put("ul_ts", g.ulTimeslots).put("rx", g.rxDbm).int("tx", g.txDbm)
     .int("ta", g.timingAdvance).number("dl_kbps", g.dlKbps).number("ul_kbps", g.ulKbps).number("dl_blocks", g.dlBlocks).number("ul_blocks", g.ulBlocks)
@@ -139,6 +148,7 @@ private fun json(g: DiagGsm): JSONObject = JSONObject().number("ci", g.ci).int("
         val channel = JSONObject().int("type", d.type).int("sub", d.subchannel).int("tn", d.timeslot).int("hop", d.hopping?.let { if (it) 1 else 0 })
             .int("maio", d.maio).int("hsn", d.hsn).int("arfcn", d.arfcn).int("freqs", d.frequencies).int("cipher", d.cipher).int("mode", d.mode)
             .int("dtx", d.dtx?.let { if (it) 1 else 0 }).int("txlev", d.txLevel).int("ta", d.timingAdvance).int("rlt", d.radioLinkCounter).int("rlt_max", d.radioLinkMax)
+            .int("cipher_unknown", if (d.cipherUnknown) 1 else null)
         if (d.rxLevFull != null && d.rxLevSub != null) channel.put("rxlev", JSONArray().put(d.rxLevFull).put(d.rxLevSub))
         if (d.rxQualFull != null && d.rxQualSub != null) channel.put("rxqual", JSONArray().put(d.rxQualFull).put(d.rxQualSub))
         put("ded", channel)
@@ -209,6 +219,7 @@ private fun json(n: DiagNbiot, code: (Rat, Int) -> Int): JSONObject = JSONObject
     .text("op", n.operationMode).number("bw", n.bandwidthMhz).int("tx", n.txAntennas).number("scs", n.scsKhz)
     .apply { n.accessBarring?.let { put("ab", it) } }
     .int("srxlev", n.srxlev).int("rank", n.rank).int("ta", n.timingAdvance)
+    .apply { n.reads?.let { put("reads", JSONArray().put(it.mib).put(it.mibFailed).put(it.sib1).put(it.sib1Failed)) } }
     .number("rsrp", n.rsrp).number("rsrq", n.rsrq).number("rssi", n.rssi).number("snr", n.snr)
     .numbers("rsrp_rx", n.rsrpRx).numbers("rsrq_rx", n.rsrqRx).numbers("rssi_rx", n.rssiRx).numbers("snr_rx", n.snrRx)
     .apply {

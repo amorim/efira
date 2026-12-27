@@ -158,10 +158,13 @@ static struct lte_row lte_row_of(int i, long now) {
         if (listed->known && same_cell(listed->cell, row.cell)) row.entry = listed;
     }
     /* Where the modem reports its SCells in B179, one not measured recently has been released, whatever an old list
-     * says; elsewhere the list decides. */
-    int configured = i > 0 && S->scells_measured ? !was_pcell && fresh(c->seen.at, now, SCELL_GONE_MS)
+     * says; elsewhere the list decides. Recently is by the PCell's last measurement, not by the clock: a modem that has logged
+     * nothing since has not said that the SCell is gone (an X85 at rest is silent for three seconds at a time). */
+    long measured = fresh(pcell->seen.at, now, HOLD_MS) ? pcell->seen.at : now;
+    int configured = i > 0 && S->scells_measured ? row.live && fresh(c->seen.at, measured, SCELL_GONE_MS)
                                                  : row.live || (row.listed && (i == 0 || c->listed.state > 0));
-    row.show = configured || c->win.blocks || c->win.ul_blocks || (i == 0 && S->lte_up.known) || c->win.demaps
+    row.show = configured || c->win.blocks || c->win.ul_blocks || (i == 0 && S->lte_up.known)
+               || (S->lte_up.blocks && c->win.sent_blocks) || c->win.demaps
                || c->win.level[LTE_RSRP].n;
     return row;
 }
@@ -206,6 +209,43 @@ static void put_lte_csf(struct out *o, const struct lte_carrier *c, long now) {
     }
     if (w->has_pmi || last.pmi >= 0) put(o, ",\"pmi\":%d", w->has_pmi ? w->pmi : last.pmi);
     if (w->has_ri || last.ri >= 0) put(o, ",\"ri\":%d", w->has_ri ? w->ri : last.ri);
+}
+
+/* Whether the cell is TDD: by its channel (TS 36.101, 5.7.3: bands 33-53 lie between the FDD ones). */
+static int lte_tdd(struct cell cell) { return cell.channel >= 36000 && cell.channel < 65536; }
+
+/* The uplink of a window. Its blocks are B139's and B16D's. Where a raw log has a part of B139 only, the rate is B067's: it
+ * names no carrier, so it is shared out by B16E's blocks, and without those it all stands on the PCell and the blocks'
+ * figures are not told. Without B16D the MCS, the retransmissions and the PUCCH power are those of B16C, B16E and B16F. */
+static void put_lte_up(struct out *o, int i, long ms) {
+    const struct lte_carrier *c = &S->lte[i];
+    const struct lte_win *w = &c->win;
+    const int counted = S->lte_up.known, blocks = S->lte_up.blocks;
+    if (blocks) {
+        double all = 0;
+        for (int other = 0; other < SLOTS; other++) all += S->lte[other].win.sent_bytes;
+        if (w->sent_blocks) put(o, ",\"ul_mbps\":%.3f", mbps(S->lte_up.bytes.granted * w->sent_bytes / all, ms));
+        put_mean(o, "ul_rbs", w->sent_rbs);
+    } else if (counted) {
+        if (i == 0) put(o, ",\"ul_mbps\":%.3f", mbps(S->lte_up.bytes.granted, ms));
+    } else {
+        if (w->ul_blocks > 0) put(o, ",\"ul_mbps\":%.3f", mbps(w->ul_bytes, ms));
+        put_mean(o, "ul_rbs", w->ul_rbs);
+        if (w->ul_rbs.n) put_used(o, "ul_mod", w->ul_mod, UL_MODS, MOD_NAMES);
+    }
+    const int granted = blocks ? w->sent_blocks > 0 : !counted && !modem_up.reported && w->ul_blocks > 0;
+    if (blocks && granted && w->granted_mcs.n) put_used(o, "ul_mod", w->granted_mod, UL_MODS, MOD_NAMES);
+    if (granted) put_mean(o, "ul_mcs", w->granted_mcs);
+    else if (!counted) put_mean(o, "ul_mcs", w->ul_mcs);
+    put_mean(o, "ul_pwr", w->pusch_power);
+    put_mean(o, "ul_pucch", modem_up.reported ? w->pucch_power : w->pucch_sent_power);
+    if (granted) {
+        /* The grants of a window are for blocks a few subframes later. In TDD a repeat without a grant is not told. */
+        long repeats = w->sent_repeats + w->granted_repeats;
+        if (c->seen.at && !lte_tdd(c->seen.cell)) put_percent(o, "ul_bler", repeats < w->sent_blocks ? repeats : w->sent_blocks, w->sent_blocks);
+    } else if (!counted) {
+        put_percent(o, "ul_bler", w->pusch_repeats, w->pusch);
+    }
 }
 
 /* The window's DL blocks beyond count and bytes: MCS, resource blocks, modulation, for all blocks and per
@@ -297,19 +337,7 @@ static void put_lte_carrier(struct out *o, int i, const struct lte_row *row, lon
 
     put(o, ",\"tb\":%ld,\"mbps\":%.3f,\"mbps_sched\":%.3f", w->blocks, mbps(w->bytes_passed, ms), mbps(w->cw[0].bytes + w->cw[1].bytes, ms));
     if (w->blocks > 0) put(o, ",\"mbps_cw\":[%.3f,%.3f]", mbps(w->cw[0].bytes, ms), mbps(w->cw[1].bytes, ms));
-    /* B067 names no carrier: the SIM's whole uplink stands on the PCell. The few blocks of B139 are then no measure of
-     * the window, nor are B16D's, which nothing here shows to be whole. */
-    const int counted = S->lte_up.known;
-    if (counted && i == 0) put(o, ",\"ul_mbps\":%.3f", mbps(S->lte_up.bytes.granted, ms));
-    else if (!counted && w->ul_blocks > 0) put(o, ",\"ul_mbps\":%.3f", mbps(w->ul_bytes, ms));
-    if (!counted) {
-        put_mean(o, "ul_rbs", w->ul_rbs);
-        if (w->ul_rbs.n) put_used(o, "ul_mod", w->ul_mod, UL_MODS, MOD_NAMES);
-        put_mean(o, "ul_mcs", w->ul_mcs);
-    }
-    put_mean(o, "ul_pwr", w->pusch_power);
-    put_mean(o, "ul_pucch", w->pucch_power);
-    if (!counted) put_percent(o, "ul_bler", w->pusch_repeats, w->pusch);
+    put_lte_up(o, i, ms);
     put_percent(o, "bler", w->failed, w->decoded);
     if (w->blocks > 0) put_lte_blocks(o, w);
     put_mean(o, "layers", w->layers);
@@ -351,6 +379,20 @@ static int nr_leg_lost(long now) {
     return 1;
 }
 
+/* Whether the leg beside LTE fell silent: the LTE cell is measured HOLD_MS and more after the last of the leg's serving
+ * logs, measurements and configurations. An LTE handover with a full configuration and no nr-Config releases the leg, and
+ * older modems (B825 0.8) write no configuration for that: the last one would stand until the next leg, without levels.
+ * Against LTE's last measurement, not the present: a pause of both (the other SIM has the radio) says nothing. Only where
+ * the leg's logs have come at all: a log mask may lack them. */
+static int nr_leg_silent(void) {
+    if (S->nr_mode != 1) return 0;
+    long heard = S->nr_heard_at;
+    for (const struct nr_carrier *carrier = S->nr; carrier < S->nr + NR_SLOTS; carrier++)
+        if (carrier->seen.at > heard) heard = carrier->seen.at;
+    if (!heard) return 0;
+    return S->lte[0].seen.at - (heard > S->nr_cfg_at ? heard : S->nr_cfg_at) >= HOLD_MS;
+}
+
 /* The reported PCell (NSA: PSCell); -1: not known. B823 names it, but the modem writes it on SA cells: beside LTE its
  * last word is the cell NR served alone on before, and the leg may have that cell as an SCell. So a configuration that
  * came later goes first, where only one of its cells has an uplink: the SpCell always has one. With several (uplink
@@ -373,7 +415,7 @@ static int nr_pcell_row(const struct nr_row *row) {
  * are matched to measured carriers by identity, and one no measured carrier matches stands under its own number. */
 static int nr_rows(struct nr_row *row, long now) {
     memset(row, 0, NR_SLOTS * sizeof *row);
-    if (nr_leg_lost(now)) return -1;
+    if (nr_leg_lost(now) || nr_leg_silent()) return -1;
     for (int i = 0; i < NR_SLOTS; i++) {
         row[i].live = nr_measured(&S->nr[i], now);
         row[i].cfg = row[i].live ? nr_config_of(S->nr[i].seen.cell) : NULL;
@@ -648,7 +690,7 @@ static void window_restart(long now) {
     S->beams.n = 0;
     S->serving_beams.n = 0;
     S->beams_seen = 0;
-    S->lte_up.known = 0;
+    S->lte_up.known = S->lte_up.blocks = 0;
     memmove(&S->drx.part[1], &S->drx.part[0], (DRX_PARTS - 1) * sizeof S->drx.part[0]);
     memset(&S->drx.part[0], 0, sizeof S->drx.part[0]);
     memset(layer_bytes_s[sim], 0, sizeof layer_bytes_s[sim]);
@@ -716,8 +758,8 @@ static int write_stats(char *text, size_t cap, int for_sim) {
     if (!silent) {
         put_lte_neighbours(&o, now);
         put_layers(&o, ms);
-        /* LTE's uplink by B067: its blocks' figures are unknown, not absent for want of traffic */
-        if (S->lte_up.known) put(&o, ",\"lte_ul_part\":true");
+        /* LTE's uplink by B067 alone: its blocks' figures are unknown, not absent for want of traffic */
+        if (S->lte_up.known && !S->lte_up.blocks) put(&o, ",\"lte_ul_part\":true");
         if (lte_ta) put(&o, ",\"lte_ta\":%d", S->lte_ta.value);
         if (nr_ta) put(&o, ",\"nr_ta\":%d", S->nr_ta.value);
         if (S->nr_rrc) put(&o, ",\"nr_rrc\":\"%s\"", NR_RRC_WORDS[S->nr_rrc]);

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import com.efira.app.ui.settings.Text
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -18,9 +19,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
+import com.efira.app.modem.CoreDomain
 import com.efira.app.modem.GprsLink
 import com.efira.app.modem.GsmCellInfo
 import com.efira.app.modem.GsmCellSelection
+import com.efira.app.modem.NetworkTerms
 import com.efira.app.modem.PdpQos
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
@@ -49,7 +52,7 @@ private fun servingSelection(sim: ResolvedSim, info: GsmCellInfo?): GsmCellSelec
 
 /** The serving cell's camping and reselection parameters, and the GPRS timers. */
 @Composable
-internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?) {
+internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?, signalled: Boolean = false, terms: Map<CoreDomain, NetworkTerms>? = null) {
     PageHeading("GSM Cell Config")
     val cell = sim.primary?.cell ?: return
     val selection = servingSelection(sim, info)
@@ -72,13 +75,14 @@ internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?) {
         )
         Spacer(Modifier.height(4.dp))
     }
+    if (signalled) CallAndDataCard(sim, Rat.GSM, terms, selection?.let { if (it.t3212 == 0) "deactivated" else "${it.t3212 * 6} min" })
     if (selection == null) Hint(stringResource(R.string.modem_gsm_broadcast_wait))
 }
 
 /** The last channel request's cause and the serving cell's access parameters. */
 @Composable
-internal fun GsmRachPage(sim: ResolvedSim, info: GsmCellInfo?) {
-    PageHeading("GSM RACH Analysis")
+internal fun GsmRachPage(sim: ResolvedSim, info: GsmCellInfo?, under: Boolean = false) {
+    PageHeading("GSM RACH Analysis", under = under)
     val cell = sim.primary?.cell ?: return
     val selection = servingSelection(sim, info)
     Card {
@@ -128,18 +132,22 @@ internal fun GprsPdpPage(sessions: SimSessions?) {
                     "Delivery Order" to qos?.deliveryOrder?.let { DELIVERY_ORDERS.getOrNull(it) },
                     "Transfer Delay" to qos?.transferDelayMs?.let { if (it == 0) "Subscribed" else "$it ms" },
                 ),
+                copied = PDP_COPIED,
             )
         }
     }
 }
 
-/** Named values, one per line: names in a fixed share of the width ([NAMES_SHARE]), long values wrapping. */
+/**
+ * Named values, one per line: names in a fixed share of the width ([NAMES_SHARE]), long values wrapping. A long press
+ * copies those named in [copied].
+ */
 @Composable
-internal fun NamedValues(lines: List<Pair<String, String?>>) {
+internal fun NamedValues(lines: List<Pair<String, String?>>, copied: Set<String> = emptySet()) {
     val colors = appColors
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
         for ((name, value) in lines) {
-            Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+            Row(Modifier.fillMaxWidth().copiesOnHold(AsShown.takeIf { name in copied }, name, value).padding(vertical = 3.dp)) {
                 Text(name, style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.End, maxLines = 1, modifier = Modifier.weight(NAMES_SHARE).alignByBaseline())
                 Spacer(Modifier.width(10.dp))
                 Text(
@@ -150,6 +158,8 @@ internal fun NamedValues(lines: List<Pair<String, String?>>) {
         }
     }
 }
+
+private val PDP_COPIED = setOf("APN", "IP Address")
 
 /** The names' share of a [NamedValues] line. */
 private const val NAMES_SHARE = 0.33f
@@ -176,9 +186,9 @@ internal fun GprsDataPage(sim: ResolvedSim, info: GsmCellInfo?, problem: String?
     Card {
         MatrixTitles(listOf("Downlink", "Uplink"))
         MatrixLine("RLC Thpt", 2) { Plain((if (it == 0) gprs?.dlRlcKbps else gprs?.ulRlcKbps ?: rlcKbps(gprs?.ulBlocks, ulCoding))?.let(::kbps)) }
-        MatrixLine("RLC Errors", 2) { Plain(if (it == 1) gprs?.rlcRetx?.let(::percent) else null) }
+        MatrixLine("RLC Errors", 2) { ErrorBar(if (it == 1) gprs?.rlcRetx else null) }
         MatrixLine("LLC Thpt", 2) { Plain((if (it == 0) gprs?.dlKbps else gprs?.ulKbps)?.let(::kbps)) }
-        MatrixLine("LLC Errors", 2) { Plain((if (it == 0) gprs?.llcBler else gprs?.llcRetx)?.let(::percent)) }
+        MatrixLine("LLC Errors", 2) { ErrorBar(if (it == 0) gprs?.llcBler else gprs?.llcRetx) }
         MatrixLine("CS Used", 2) { Plain((if (it == 0) gprs?.dlCodingScheme else ulCoding)?.let(::codingName)) }
         MatrixLine("TS Used", 2) { Plain(timeslots(gprs, down = it == 0)) }
         MatrixLine("EDGE Wnd", 2) { Plain((if (it == 0) gprs?.dlTbf else gprs?.ulTbf)?.takeIf { t -> t.egprs }?.window?.toString()) }
@@ -194,10 +204,17 @@ internal fun GprsDataPage(sim: ResolvedSim, info: GsmCellInfo?, problem: String?
     val gmsk = gmskBep(link, gprs)
     Card {
         MatrixTitles(listOf("Mean", "CV"))
-        MatrixLine("8PSK_BEP", 2) { Plain((if (it == 0) psk8.first else psk8.second)?.toString()) }
-        MatrixLine("GMSK_BEP", 2) { Plain((if (it == 0) gmsk.first else gmsk.second)?.toString()) }
+        MatrixLine("8PSK_BEP", 2) { if (it == 0) AmountBar(psk8.first?.toDouble(), MEAN_BEP_TOP) else AmountBar(psk8.second?.toDouble(), CV_BEP_TOP) }
+        MatrixLine("GMSK_BEP", 2) { if (it == 0) AmountBar(gmsk.first?.toDouble(), MEAN_BEP_TOP) else AmountBar(gmsk.second?.toDouble(), CV_BEP_TOP) }
     }
 }
+
+@Composable
+private fun ErrorBar(share: Double?) = LevelBar(Level.BLER, share, share?.let(::percent), rat = Rat.GSM)
+
+/** Highest MEAN_BEP and CV_BEP (TS 45.008): the least errors, the steadiest quality. */
+private const val MEAN_BEP_TOP = 31.0
+private const val CV_BEP_TOP = 7.0
 
 /** 8PSK (Mean, CV) BEP: signalling takes precedence over modem link-quality fallback. */
 internal fun psk8Bep(link: GprsLink?, gprs: DiagGprs?): Pair<Int?, Int?> =
@@ -290,6 +307,16 @@ private val MEAN_OCTETS_AN_HOUR = listOf(
 /** A count with thousands separators: "256,000". */
 private fun grouped(n: Int): String = String.format(Locale.US, "%,d", n)
 
+/** [rxLev] as reported (0–63), shown in dBm. */
+@Composable
+private fun RxLevBar(rxLev: Int?, modifier: Modifier) {
+    val dbm = rxLev?.let { it - 110.0 }
+    LevelBar(Level.RXLEV, dbm, dbm?.let { "${level(it)} dBm" }, modifier, Rat.GSM)
+}
+
+@Composable
+private fun RxQualBar(quality: Int?, modifier: Modifier = Modifier.barLimit()) = LevelBar(Level.RXQUAL, quality?.toDouble(), quality?.toString(), modifier, Rat.GSM)
+
 /**
  * The dedicated channel (call or SDCCH) as the modem reports it (Qualcomm 0x5135, 0x5076, 0x5139, 0x513A): type and
  * location, ciphering and coding, RX and TX. Speech quality (MOS, delays) is omitted: it isn't a modem measurement.
@@ -304,23 +331,28 @@ internal fun GsmDedicatedPage(sim: ResolvedSim, info: GsmCellInfo?) {
         Spacer(Modifier.height(4.dp))
         Facts("Channel Mode", channel?.mode?.let(::channelMode), "TCH ARFCN", channel?.arfcn?.takeIf { channel.type == 0 || channel.type == 1 }?.toString())
         val maximum = channel?.radioLinkMax ?: servingSelection(sim, info)?.radioLinkTimeout
-        Facts("RLT", channel?.radioLinkCounter?.let { if (maximum != null) "$it / $maximum" else "$it" }, "RxQual", channel?.rxQualSub?.toString())
-        Facts(
-            "Timeslots", channel?.timeslot?.toString(), "Timing Advance", channel?.timingAdvance?.toString(),
-            "MS TxPower", channel?.txLevel?.let { level -> gsmPowerDbm(level, channel.arfcn ?: cell.arfcn, cell.mcc)?.let(::dbm) },
-        )
+        FactCells {
+            Cell("RLT", channel?.radioLinkCounter?.let { if (maximum != null) "$it / $maximum" else "$it" }, 1f)
+            Cell("RxQual", null, 1f) { RxQualBar(channel?.rxQualSub) }
+        }
+        val power = channel?.txLevel?.let { level -> gsmPowerDbm(level, channel.arfcn ?: cell.arfcn, cell.mcc) }
+        FactCells {
+            Cell("Timeslots", channel?.timeslot?.toString(), 1f)
+            Cell("Timing Advance", channel?.timingAdvance?.toString(), 1f)
+            Cell("MS TxPower", null, 1f) { LevelBar(Level.GSM_TX_POWER, power?.toDouble(), power?.let(::dbm), rat = Rat.GSM) }
+        }
         Facts(
             "Channel Type", channel?.type?.let { CHANNEL_TYPES.getOrNull(it) }, "Sub Channel", channel?.subchannel?.toString(),
-            "Ciphering", if (known) channel?.cipher?.let { "A5/${it + 1}" } ?: "Off" else null,
+            "Ciphering", if (known) channel?.cipher?.let { "A5/${it + 1}" } ?: "Off".takeUnless { channel?.cipherUnknown == true } else null,
         )
         Facts(
             "Hopping", channel?.hopping?.let { if (it) "Yes" else "No" },
             "HSN", channel?.hsn?.takeIf { channel.hopping == true }?.toString(), "MAIO", channel?.maio?.takeIf { channel.hopping == true }?.toString(),
         )
-        Facts(
-            "RxLev Full/Sub", channel?.rxLevFull?.let { full -> "${-110 + full} / ${channel.rxLevSub?.let { -110 + it } ?: "–"}".replace('-', '−') },
-            "RxQual Full/Sub", channel?.rxQualFull?.let { full -> "$full / ${channel.rxQualSub ?: "–"}" },
-        )
+        FactCells {
+            Cell("RxLev Full/Sub", null, 1f) { BarPair({ RxLevBar(channel?.rxLevFull, it) }, { RxLevBar(channel?.rxLevSub, it) }) }
+            Cell("RxQual Full/Sub", null, 1f) { BarPair({ RxQualBar(channel?.rxQualFull, it) }, { RxQualBar(channel?.rxQualSub, it) }) }
+        }
         // Rates from the frames (0x5079); without them, the channel mode's codec.
         val speech = sim.sim.diag?.gsm?.speech
         val named = channel?.let { c -> c.mode?.let { codec(it, c.type) } }
@@ -477,16 +509,19 @@ private fun codec(mode: Int, type: Int?): String? {
  */
 @Composable
 internal fun GsmGraph(history: List<Sample>, ahead: List<Sample>) {
+    // The history has the other technologies' readings too: their RSSI and SINR are not RxLev and C/I.
+    fun line(name: String, color: Color, low: Double, high: Double, digits: Int = 0, value: (Sample) -> Double?) =
+        Series(name, color, low, high, digits = digits) { sample -> if (sample.rat == Rat.GSM) value(sample) else null }
     SeriesChart(
         history,
         listOf(
-            Series("RxLev", ChartColors.blue, -120.0, -30.0) { it.rssi },
-            Series("C/I", ChartColors.amber, 0.0, 36.0, digits = 1) { it.sinr },
-            Series("RxQual Sub", ChartColors.red, 0.0, 7.0) { it.rxQual },
-            Series("MS TxPower", ChartColors.violet, 0.0, 36.0) { it.pusch },
+            line("RxLev", ChartColors.blue, -120.0, -30.0) { it.rssi },
+            line("C/I", ChartColors.amber, 0.0, 36.0, digits = 1) { it.sinr },
+            line("RxQual Sub", ChartColors.red, 0.0, 7.0) { it.rxQual },
+            line("MS TxPower", ChartColors.violet, 0.0, 36.0) { it.pusch },
         ),
         left = listOf("−30", "−75", "−120"),
-        right = if ((history + ahead).any { it.pusch != null || it.sinr != null }) listOf("36", "18", "0") else null,
+        right = if ((history + ahead).any { it.rat == Rat.GSM && (it.pusch != null || it.sinr != null) }) listOf("36", "18", "0") else null,
         height = 230.dp,
         ahead = ahead,
     )

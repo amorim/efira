@@ -103,8 +103,8 @@ internal object RootLender : Lender {
         fun first(said: () -> String): String = runCatching { said().trim().lineSequence().firstOrNull().orEmpty().take(200).ifEmpty { "(nothing)" } }.getOrElse { "(${it.message})" }
         return buildString {
             append("Root: service call through su, ").append(if (root.asShellUser) "as the shell user" else "as root itself (su names no user here)")
-            append("\n  su 2000 -c id → ").append(first { RootGate.throughSu("2000", "id", PROBE_MS) })
-            append("\n  su -c id → ").append(first { RootGate.throughSu(null, "id", PROBE_MS) })
+            append("\n  su 2000 -c id → ").append(first { RootShell.runAs(RootShell.SHELL_USER, "id", PROBE_MS) })
+            append("\n  su -c id → ").append(first { RootShell.runAs(null, "id", PROBE_MS) })
             for (service in listOf("phone", "isub", "isemtelephony")) append("\n  service check $service → ").append(first { root.shell("service check $service", PROBE_MS) })
         }
     }

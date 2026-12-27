@@ -5,6 +5,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -14,6 +15,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,22 +64,28 @@ import kotlinx.coroutines.flow.distinctUntilChanged
  */
 
 /**
- * Whether the bar shows: a build is downloaded (or installing, or failed to) or waits for a tap, the bar wasn't
- * dismissed, and no speed test or script runs (a restart would end them).
+ * The build to offer: downloaded (or installing, or failed to) or waiting for a tap. None while a speed test or script runs:
+ * a restart would end them.
  */
 @Composable
-internal fun updateBarShown(services: EfiraApp.Services): Boolean {
+private fun offer(services: EfiraApp.Services): Release? {
     val updater = services.updater
-    if (!updater.enabled) return false
+    if (!updater.enabled) return null
     val status by updater.status.collectAsStateWithLifecycle()
     val restart by updater.restart.collectAsStateWithLifecycle()
     val waiting by updater.waiting.collectAsStateWithLifecycle()
-    val dismissed by updater.dismissed.collectAsStateWithLifecycle()
     val busy by remember(services) {
         combine(services.speedTests.state, services.scripts.state) { speed, script -> speed.running || script.running }.distinctUntilChanged()
     }.collectAsStateWithLifecycle(false)
-    val release = offered(status, restart, waiting) ?: return false
-    return release.code != dismissed && !busy
+    return offered(status, restart, waiting)?.takeIf { !busy }
+}
+
+/** Whether the bar shows: there is a build to offer, not dismissed. */
+@Composable
+internal fun updateBarShown(services: EfiraApp.Services): Boolean {
+    val dismissed by services.updater.dismissed.collectAsStateWithLifecycle()
+    val release = offer(services) ?: return false
+    return release.code != dismissed
 }
 
 /** True while an update waits for an action (downloaded, or to fetch by a tap); drives the dot on the settings gear. */
@@ -113,6 +121,32 @@ internal fun UpdateBar(services: EfiraApp.Services, stash: PopupStash, shown: Bo
         }
     }
 }
+
+/** The bar's offer as a card of Settings, where a dismissed bar leaves it. [modifier] comes and goes with the card. */
+@Composable
+internal fun UpdateCard(services: EfiraApp.Services, modifier: Modifier = Modifier) {
+    val updater = services.updater
+    val status by updater.status.collectAsStateWithLifecycle()
+    val restart by updater.restart.collectAsStateWithLifecycle()
+    val waiting by updater.waiting.collectAsStateWithLifecycle()
+    val now = offer(services)
+    // Kept while the card goes.
+    val last = remember { arrayOfNulls<Release>(1) }
+    if (now != null) last[0] = now
+    AnimatedVisibility(
+        now != null,
+        enter = expandVertically(tween(CARD_MS, easing = FastOutSlowInEasing)) + fadeIn(tween(CARD_MS)),
+        exit = shrinkVertically(tween(CARD_MS, easing = FastOutSlowInEasing)) + fadeOut(tween(CARD_MS - 60)),
+    ) {
+        (now ?: last[0])?.let { release ->
+            Box(modifier.border(1.dp, appColors.primary.copy(alpha = 0.35f), RoundedCornerShape(18.dp))) {
+                Card(18.dp) { UpdateBarContent(services, release, phaseOf(release, status, restart, waiting), compact = false, card = true) }
+            }
+        }
+    }
+}
+
+private const val CARD_MS = 240
 
 /** State of the offered build. */
 private sealed interface Phase {
@@ -154,7 +188,7 @@ private fun Phase.button(): Int = when (this) {
 }
 
 @Composable
-private fun UpdateBarContent(services: EfiraApp.Services, release: Release, phase: Phase, compact: Boolean) {
+private fun UpdateBarContent(services: EfiraApp.Services, release: Release, phase: Phase, compact: Boolean, card: Boolean = false) {
     val updater = services.updater
     val changes by updater.changes.collectAsStateWithLifecycle()
     // Notes of builds newer than this one up to the offered one, newest first; quiet builds have none. Notes under
@@ -177,19 +211,19 @@ private fun UpdateBarContent(services: EfiraApp.Services, release: Release, phas
                 Close(updater, release, phase)
             }
         } else {
-            Column(Modifier.fillMaxWidth().animateContentSize(tween(220)).padding(start = 14.dp, end = 12.dp, top = 10.dp, bottom = 10.dp)) {
+            Column(Modifier.fillMaxWidth().animateContentSize(tween(220)).padding(start = if (card) 16.dp else 14.dp, end = 12.dp, top = if (card) 13.dp else 10.dp, bottom = 10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Title(phase)
                     Version(release, Modifier.weight(1f).padding(start = 8.dp))
                 }
                 if (notes.isNotEmpty()) Notes(notes, Modifier.padding(top = 4.dp)) { changelog = true }
-                Hint(services, release, phase, Modifier.fillMaxWidth().padding(top = 8.dp))
+                Hint(services, release, phase, Modifier.fillMaxWidth().padding(top = 8.dp), later = !card)
                 Row(
                     Modifier.align(Alignment.End).padding(top = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Later(updater, release, phase)
+                    if (!card) Later(updater, release, phase)
                     Action(services, phase, compact = false)
                 }
             }
@@ -276,9 +310,9 @@ private fun Notes(notes: List<String>, modifier: Modifier = Modifier, onAll: () 
     }
 }
 
-/** Status line: why it waits, download progress, what a restart does, or the failure. */
+/** Status line: why it waits, download progress, what a restart does (and what [later] does), or the failure. */
 @Composable
-private fun Hint(services: EfiraApp.Services, release: Release, phase: Phase, modifier: Modifier) {
+private fun Hint(services: EfiraApp.Services, release: Release, phase: Phase, modifier: Modifier, later: Boolean) {
     val colors = appColors
     val updater = services.updater
     val recording by services.modem.recording.collectAsStateWithLifecycle()
@@ -306,7 +340,7 @@ private fun Hint(services: EfiraApp.Services, release: Release, phase: Phase, mo
                     recording -> R.string.update_bar_hint_log
                     else -> R.string.update_bar_hint
                 },
-            ) + "\n" + stringResource(if (updater.goesInQuietly) R.string.update_bar_later_hint else R.string.update_bar_later_hint_ask)
+            ) + if (later) "\n" + stringResource(if (updater.goesInQuietly) R.string.update_bar_later_hint else R.string.update_bar_later_hint_ask) else ""
         }
         Text(
             hint, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = if (failedHere) colors.destructive else colors.mutedForeground,

@@ -240,14 +240,19 @@ class RachTracker {
                     catM1 = log.catM1 || it.catM1, nbiot = log.nbiot || it.nbiot,
                 )
             }
-            is RachMsg2 -> attempt(list, log.at) { it.copy(answered = log.received, timingAdvance = log.timingAdvance, temporaryRnti = log.temporaryRnti) }
-            is RachMsg3 -> attempt(list, log.at) {
+            is RachMsg2 -> attempt(list, log.at, late = { it.answered == null }) {
                 it.copy(
-                    scheduled = log.sent, rbStart = log.rbStart, rbCount = log.rbCount, mcs = log.mcs,
+                    answered = onClock(log.received, it), timingAdvance = log.timingAdvance ?: it.timingAdvance,
+                    temporaryRnti = rnti(log.temporaryRnti) ?: it.temporaryRnti,
+                )
+            }
+            is RachMsg3 -> attempt(list, log.at, late = { it.scheduled == null }) {
+                it.copy(
+                    scheduled = onClock(log.sent, it), rbStart = log.rbStart, rbCount = log.rbCount, mcs = log.mcs,
                     msg3Repetitions = log.repetitions ?: it.msg3Repetitions, nbiot = log.nbiot || it.nbiot,
                 )
             }
-            is RachMsg4 -> attempt(list, log.at) {
+            is RachMsg4 -> attempt(list, log.at, late = { it.resolved == null }) {
                 if (it.nbiot) {
                     val outcome = when (log.passed) {
                         true -> RachResult.SUCCESS
@@ -256,7 +261,7 @@ class RachTracker {
                     }
                     it.copy(resolved = log.received, contentionPassed = log.passed, result = outcome, closed = true)
                 } else {
-                    it.copy(resolved = log.received, contentionPassed = log.passed)
+                    it.copy(resolved = onClock(log.received, it), contentionPassed = log.passed ?: it.contentionPassed)
                 }
             }
             is RachAttemptEnd -> {
@@ -273,7 +278,7 @@ class RachTracker {
                     it.copy(
                         txPower = it.txPower ?: log.txPower, actualTxPower = it.actualTxPower ?: log.actualTxPower, raRnti = it.raRnti ?: log.raRnti,
                         counter = log.counter, preamble = it.preamble ?: log.preamble, backoffMs = log.backoffMs,
-                        temporaryRnti = it.temporaryRnti ?: log.temporaryRnti, timingAdvance = it.timingAdvance ?: log.timingAdvance,
+                        temporaryRnti = it.temporaryRnti ?: rnti(log.temporaryRnti), timingAdvance = it.timingAdvance ?: log.timingAdvance,
                         grant = log.grant, grantBytes = log.grantBytes, mcs = it.mcs ?: log.grant?.mcs,
                         rbStart = it.rbStart ?: log.rbStart, rbCount = it.rbCount ?: log.rbCount,
                         // A contention-based access that stands has won it.
@@ -281,17 +286,41 @@ class RachTracker {
                         result = RachResult.of(log.result), closed = true, earfcn = log.earfcn ?: it.earfcn, pci = log.pci ?: it.pci,
                     )
                 }
-                // An access that began before the app listened has no trigger to give its kind.
+                // An access that began before the app listened has no trigger to give its kind; a Helio's trigger gives none.
                 val access = list.last()
+                val contention = access.contention ?: log.contention
                 list[list.lastIndex] = access.copy(
-                    contention = access.contention ?: log.contention, config = access.config ?: log.config, pathLoss = access.pathLoss ?: log.pathLoss,
+                    // A connection request always contends.
+                    reason = access.reason.takeUnless { it == RachReason.CONNECTION_REQUEST && contention == false },
+                    contention = contention, config = access.config ?: log.config, pathLoss = access.pathLoss ?: log.pathLoss,
                 )
             }
         }
     }
 
-    /** Updates the last access's open attempt; a closed one (or [opens] after Msg1 was sent) starts a new attempt. */
-    private fun attempt(list: ArrayDeque<RachAccess>, at: Long, opens: Boolean = false, change: (RachAttempt) -> RachAttempt) {
+    /** An RNTI the network gave; 0000 is none (TS 36.321 table 7.1-1): the modem writes it for a contention-free access. */
+    private fun rnti(value: Int?): Int? = value?.takeIf { it != 0 }
+
+    /**
+     * [tick] of a message of [attempt]. One told after the attempt's end may be on the clock of the cell left at a handover:
+     * null unless it follows the preamble.
+     */
+    private fun onClock(tick: RadioTick?, attempt: RachAttempt): RadioTick? =
+        tick?.takeIf { !attempt.closed || attempt.sent != null && it.since(attempt.sent) in 0..EXCHANGE_MS }
+
+    /**
+     * Updates the last access's open attempt; a closed one (or [opens] after Msg1 was sent) starts a new attempt, unless
+     * the closed attempt lacks this message ([late]) and is just over: the modem may log the end first, at a handover always.
+     */
+    private fun attempt(
+        list: ArrayDeque<RachAccess>, at: Long, opens: Boolean = false, late: (RachAttempt) -> Boolean = { false }, change: (RachAttempt) -> RachAttempt,
+    ) {
+        val done = list.lastOrNull()
+        val told = done?.last?.takeIf { it.closed && at - done.at in 0..LATE_MS && late(it) }
+        if (told != null) {
+            list[list.lastIndex] = done.copy(attempts = done.attempts.dropLast(1) + change(told))
+            return
+        }
         // A finished access takes no more attempts: this one's trigger was missed.
         val over = list.lastOrNull()?.attempts?.lastOrNull()?.let { it.closed && (it.result == RachResult.SUCCESS || it.result == RachResult.ABORTED) } ?: false
         if (list.isEmpty() || over) list.addLast(RachAccess(at, null, null, null, null, emptyList()))
@@ -445,6 +474,10 @@ class RachTracker {
         const val PRACH_MS = 1_000L
         /** Max time after an access starts for its PRACH record, C-RNTI and measured delay to be matched, ms. */
         const val ACCESS_MS = 10_000L
+        /** Max time after an access starts for the messages logged after its end, ms (up to 70 seen). */
+        const val LATE_MS = 1_000L
+        /** Max time from an attempt's preamble to its Msg4 on the cell's clock, ms (the contention timer runs up to 64). */
+        const val EXCHANGE_MS = 200
     }
 }
 

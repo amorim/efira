@@ -17,6 +17,7 @@ import com.efira.app.ui.settings.Text
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.efira.app.modem.Rat
 import com.efira.app.ui.statistics.Hairline
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -381,6 +383,29 @@ internal fun Plain(text: AnnotatedString, color: Color? = null) {
 internal fun Share(percent: Double?) {
     AmountBar(percent, 100.0, percent?.let { "${trim(it)} %" })
 }
+
+/** A line of [Cell]s with the padding of [Facts], for values some of which are bars. */
+@Composable
+internal fun FactCells(content: @Composable RowScope.() -> Unit) =
+    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), content = content)
+
+/** Two half-width bars in one cell. */
+@Composable
+internal fun BarPair(first: @Composable (Modifier) -> Unit, second: @Composable (Modifier) -> Unit) =
+    Row(Modifier.barLimit(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        first(Modifier.weight(1f))
+        second(Modifier.weight(1f))
+    }
+
+/** The RSSI of the two receive chains, dBm. */
+@Composable
+internal fun RssiPair(chains: List<Double?>?, rat: Rat) = BarPair(
+    { RssiBar(chains?.getOrNull(0), rat, it) },
+    { RssiBar(chains?.getOrNull(1), rat, it) },
+)
+
+@Composable
+private fun RssiBar(dbm: Double?, rat: Rat, modifier: Modifier) = LevelBar(Level.RSSI, dbm, dbm?.let { "${level(it)} dBm" }, modifier, rat)
 
 /**
  * A throughput figure; a dash where nothing was measured ([mbps] null), with the unit kept in place. [whole]: the source

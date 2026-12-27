@@ -66,6 +66,9 @@ class SatelliteTest {
     fun ntnBandsAreSatellitesWhateverTheNetwork() {
         assertTrue(Satellite.serves(RadioCell(Rat.NR, CellRole.PRIMARY, mcc = "262", mnc = "01", band = 256), null))
         assertTrue(Satellite.serves(lte("262", "01", band = 255), null))
+        // By its channel alone, as a session keeps it.
+        assertTrue(Satellite.serves(lte("262", "01", band = null).copy(arfcn = 229_362), null))
+        assertFalse(Satellite.serves(lte("262", "01", band = null).copy(arfcn = 1300), null))
         assertFalse(Satellite.serves(RadioCell(Rat.NR, CellRole.PRIMARY, mcc = "262", mnc = "01", band = 78), null))
         // A cell with neither network nor band says nothing.
         assertFalse(Satellite.serves(lte(null, null, band = null), null))
@@ -79,5 +82,25 @@ class SatelliteTest {
         assertFalse(Satellite.serves(null, null))
         val sent = AndroidNetwork(data = Registration("Home", "LTE", plmn = "310830"), satellite = true)
         assertEquals(sent, (ShellLogs.log(ShellLogs.network(3, 1_000, 1, sent)) as AndroidNetLog).network)
+    }
+
+    /** Each by its place and band, also as it sways: here on an orbit tilted by 6°. */
+    @Test
+    fun theNamedSatellites() {
+        fun at(east: Double, north: Double): SatelliteOrbit {
+            val lon = Math.toRadians(east)
+            val lat = Math.toRadians(north)
+            val far = 42_164_000.0
+            return SatelliteOrbit(far * Math.cos(lat) * Math.cos(lon), far * Math.cos(lat) * Math.sin(lon), far * Math.sin(lat), 0.0, 0.0, 320.0)
+        }
+        for ((band, east, name) in listOf(
+            Triple(256, 10.25, "EchoStar XXI"), Triple(255, -101.3, "SkyTerra-1"),
+            Triple(255, -98.0, "Inmarsat-4 F3"), Triple(255, 143.5, "Inmarsat-4 F2"),
+        )) {
+            for (north in listOf(-6.0, 0.0, 6.0)) assertEquals(name, Satellite.geostationary(band, at(east + 0.2, north)))
+            assertNull(Satellite.geostationary(if (band == 255) 256 else 255, at(east, 0.0)))
+        }
+        // One not listed has no name; its orbit is shown all the same.
+        assertNull(Satellite.geostationary(255, at(25.0, 0.0)))
     }
 }

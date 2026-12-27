@@ -116,6 +116,8 @@ data class NrFrame(
     val lteModes: Map<LteCellId, Int> = emptyMap(),
     /** The cell under each SCell index: a later change names the index alone (mode 4, then 9 in a message of its own). */
     val lteScells: Map<Int, LteCellId> = emptyMap(),
+    /** The LTE connection's ACK/NACK mode on a TDD PCell; null without a connection, or where it began before the log. */
+    val lteAckNack: TddAckNack? = null,
     /**
      * The cell group's limit on the phone's total transmit power, dBm: the smaller of physicalCellGroupConfig's p-NR-FR1
      * and p-UE-FR1 (vodafone.de: 23 in SA and on the NSA leg). Both are Need R: a physicalCellGroupConfig without them
@@ -226,7 +228,7 @@ data class NrFrame(
     /** Clears active dedicated connection state while retaining network and per-cell broadcast caches. */
     internal fun withoutDedicated(): NrFrame = copy(
         pci = null, ssbOffset = null, pcell = null, scells = emptyMap(), group = null, servCellIndex = null,
-        ssbArfcn = null, secondary = null, groupPMax = null,
+        ssbArfcn = null, secondary = null, groupPMax = null, lteAckNack = null,
     )
 }
 
@@ -273,6 +275,7 @@ data class NrCellId(val arfcn: Long, val pci: Int)
  * - LTE reconfigurations: the downlink width and transmit ports of each cell added as an SCell, whether it got an
  *   uplink ([NrFrame.lteWidths], [NrFrame.lteTxPorts], [NrFrame.lteUplinks]), and its transmission mode, also when
  *   changed later ([NrFrame.lteModes]).
+ * - LTE connections: the PCell's TDD ACK/NACK mode ([NrFrame.lteAckNack]).
  * - Power limits: each cell's p-Max with its band (SIB1, a sync, sCellConfigCommon; a sync without frequencyInfoUL
  *   inherits only from the active SpCell or the connection's source cell, as for the band), each group's p-NR-FR1 from
  *   its CellGroupConfig, ended by RRC Setup and Release.
@@ -303,7 +306,7 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         if (message.uplink == true) return false
         val lte = message.layer == L3Layer.LTE_RRC
         val slot = message.sim - 1
-        val learned = learn(message, slot) or learnLteScells(message, slot)
+        val learned = learn(message, slot) or learnLteScells(message, slot) or learnAckNack(message, slot)
         if (if (lte) message.name !in LTE_NAMES else message.layer != L3Layer.NR_RRC || message.name !in NAMES) return learned
         val before = sims[slot] ?: NrFrame()
         val after = when (message.name) {
@@ -489,6 +492,21 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         )
         if (after == before) return false
         sims[slot] = after
+        return true
+    }
+
+    /**
+     * [NrFrame.lteAckNack] after [message]; true if it changed. Only a reconfiguration builds on the settings before it:
+     * the others start from the default ones (36.331 5.3.3.2, 5.3.7.2), and so does a reconfiguration with fullConfig.
+     */
+    private fun learnAckNack(message: L3Message, slot: Int): Boolean {
+        if (message.layer != L3Layer.LTE_RRC || message.name !in LTE_CONNECTION) return false
+        val before = sims[slot] ?: NrFrame()
+        val tree = if (message.name == "RRC Connection Release") null else decode(message)
+        val kept = before.lteAckNack.takeIf { message.name == "RRC Connection Reconfiguration" && tree?.find("fullConfig-r9") == null }
+        val mode = TddAckNack.after(tree?.find("radioResourceConfigDedicated")?.child("physicalConfigDedicated"), kept)
+        if (mode == before.lteAckNack) return false
+        sims[slot] = before.copy(lteAckNack = mode)
         return true
     }
 
@@ -732,6 +750,9 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         val LTE_WIDTHS = mapOf("n6" to 1.4, "n15" to 3.0, "n25" to 5.0, "n50" to 10.0, "n75" to 15.0, "n100" to 20.0)
         /** LTE transmit antenna ports by antennaPortsCount value (36.331 AntennaInfoCommon). */
         val LTE_TX_PORTS = mapOf("an1" to 1, "an2" to 2, "an4" to 4)
+        val LTE_CONNECTION = setOf(
+            "RRC Connection Setup", "RRC Connection Reconfiguration", "RRC Connection Reestablishment", "RRC Connection Resume", "RRC Connection Release",
+        )
         val LTE_NAMES = setOf(
             "RRC Connection Reconfiguration", "RRC Connection Release", "RRC Connection Setup", "RRC Connection Reestablishment", "System Information",
         )

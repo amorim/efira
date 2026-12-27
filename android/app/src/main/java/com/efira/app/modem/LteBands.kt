@@ -6,7 +6,8 @@ import kotlin.math.roundToInt
 
 /**
  * Fills in the band, width, transmit antennas, transmission mode and uplink of LTE carriers that have a cell but lack them,
- * and fills the same RRC width on any serving or aggregated LTE cell whose own width is still missing. Qualcomm
+ * and fills the same RRC width on any serving or aggregated LTE cell whose own width is still missing, and with a width the RSSI
+ * ([rssiOf]) of one whose source gave none. Qualcomm
  * reports a carrier's band and width only in its CA list (B184), which can omit a carrier (seen on X52 and X55; on an
  * X85 the PCell in about half the rounds) or leave a configured SCell without a width until activated. The band follows
  * from the EARFCN (36.101); the width is the one RRC gave when adding the cell ([NrFrame.lteWidths] of [frame]), else
@@ -30,8 +31,9 @@ fun ResolvedSim.withLteBands(frame: NrFrame?): ResolvedSim {
             it.slot > 0 && (it.ulConfigured == null || it.transmissionMode == null && modes.isNotEmpty()) ||
             it.txAntennas == null && ports.isNotEmpty())
     }
-    val needsCells = widths.isNotEmpty() && sim.cells.any {
-        it.rat == Rat.LTE && it.role != CellRole.NEIGHBOUR && it.bandwidthKhz == null && it.arfcn != null && it.pci != null
+    val needsCells = sim.cells.any {
+        it.rat == Rat.LTE && it.role != CellRole.NEIGHBOUR && it.arfcn != null && it.pci != null &&
+            (it.bandwidthKhz == null && widths.isNotEmpty() || it.rssi == null && it.rsrp != null && it.rsrq != null)
     }
     if (!needsDiag && !needsCells) return this
     val uplinks = frame?.lteUplinks.orEmpty()
@@ -50,11 +52,14 @@ fun ResolvedSim.withLteBands(frame: NrFrame?): ResolvedSim {
     } else null
     val renamed = IdentityHashMap<RadioCell, RadioCell>()
     if (needsCells) for (cell in sim.cells) {
-        if (cell.rat != Rat.LTE || cell.role == CellRole.NEIGHBOUR || cell.bandwidthKhz != null) continue
+        if (cell.rat != Rat.LTE || cell.role == CellRole.NEIGHBOUR || cell.bandwidthKhz != null && cell.rssi != null) continue
         val earfcn = cell.arfcn?.toLong() ?: continue
         val pci = cell.pci ?: continue
-        val mhz = widths[LteCellId(earfcn, pci)] ?: continue
-        renamed[cell] = cell.copy(bandwidthKhz = (mhz * 1000).roundToInt())
+        val told = cell.bandwidthKhz?.let { it / 1000.0 } ?: widths[LteCellId(earfcn, pci)]
+        val mhz = told ?: (carriers ?: diag?.carriers)?.firstOrNull { it.earfcn == earfcn && it.pci == pci }?.bandwidthMhz
+        val width = cell.bandwidthKhz ?: told?.let { (it * 1000).roundToInt() }
+        val rssi = cell.rssi ?: rssiOf(cell.rsrp, cell.rsrq, mhz)
+        if (width != cell.bandwidthKhz || rssi != cell.rssi) renamed[cell] = cell.copy(bandwidthKhz = width, rssi = rssi)
     }
     val carriersSame = carriers == null || diag == null || carriers.indices.all { carriers[it] === diag.carriers[it] }
     if (carriersSame && renamed.isEmpty()) return this

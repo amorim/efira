@@ -9,7 +9,10 @@ import com.efira.app.modem.qc.gsmBandsForArfcn
 import com.efira.app.modem.qc.lteBandsForEarfcn
 import com.efira.app.modem.qc.nrBandsForArfcn
 import com.efira.app.modem.qc.wcdmaBandsForUarfcn
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Phone traits the locks depend on. */
 internal class Phone(
@@ -43,7 +46,8 @@ internal class Phone(
  *
  * [sight] gives a SIM's cells (fresh: read after the call); null when none came in time. [restartRadio] cycles a SIM's
  * radio and returns what went wrong, if anything. [remembered] gives the channels of a RAT seen on the SIM's network
- * before, for radios that lock bands only by their channels.
+ * before, for radios that lock bands only by their channels. [camped] gives the cell the SIM is registered on as Android
+ * names it at once, while cell lists come seconds apart; null without service or where it isn't said.
  */
 internal class SearchForcing(
     private val radio: PhoneRadio,
@@ -56,6 +60,12 @@ internal class SearchForcing(
     /** Android's boot count; null where unknown. */
     private val boot: () -> Int? = { null },
     private val remembered: (sim: Sim, rat: Rat) -> List<Int> = { _, _ -> emptyList() },
+    private val camped: (sim: Sim) -> RadioCell? = { null },
+    /**
+     * Has the modem search again, for a radio that looks at its locks only while it searches (UNISOC); null for the others. In
+     * standby such a phone may go back to a band the network prefers, whatever the lock.
+     */
+    private val searchAnew: (suspend (Sim) -> Boolean)? = null,
 ) {
     /** The radio rejected a request (as opposed to: couldn't be asked, didn't answer). */
     private class Rejected(remark: Remark) : Refusal(remark)
@@ -421,6 +431,15 @@ internal class SearchForcing(
         return null
     }
 
+    /** Whether the phone is on LTE: the NR cell beside it is then the network's choice, not where the phone camps. */
+    private fun List<RadioCell>.onLte() = any { it.role == CellRole.PRIMARY && it.rat == Rat.LTE }
+
+    /** What to say of a phone that is outside its band lock; null when it is not. */
+    fun strayRemark(kept: KeptSearches, cells: List<RadioCell>): Remark? = strayBand(kept, cells)?.let { stray ->
+        val leg = cells.onLte() && strayBand(kept, cells.filter { it.rat != Rat.NR }) == null
+        Remark(if (leg) R.string.shizuku_stray_leg else R.string.shizuku_stray_band, stray)
+    }
+
     /** A channel of [rats] the phone is registered on despite a channel lock that leaves it out ("EARFCN 75"). */
     fun strayChannel(kept: KeptSearches, cells: List<RadioCell>, rats: List<Rat> = listOf(Rat.LTE, Rat.NR)): String? {
         for (rat in rats) {
@@ -433,13 +452,33 @@ internal class SearchForcing(
 
     /**
      * The phone's cells after it has had time to move: read at 8 s, then every 6 s while [astray], up to [rechecks]
-     * times (a misread lock shows only seconds later). With [quick], the same time is spent in reads from 1.5 s, 2 s
-     * apart, ending at the first one not astray. Null when no list came at all.
+     * times (a misread lock shows only seconds later). With [quick], the same time is spent in reads from 0.4 s on,
+     * ending at the first one not astray, and with [rat], the locked technology, as soon as the SIM is registered on a cell
+     * of it that is not astray. Null when no list came at all.
      */
-    private suspend fun settled(sim: Sim, rechecks: Int, quick: Boolean, astray: (List<RadioCell>) -> Boolean): List<RadioCell>? {
+    private suspend fun settled(sim: Sim, rechecks: Int, quick: Boolean, rat: Rat, astray: (List<RadioCell>) -> Boolean): List<RadioCell>? {
+        suspend fun look(): List<RadioCell>? = if (!quick) sight(sim, true) else coroutineScope {
+            val list = async { sight(sim, true) }
+            while (!list.isCompleted) {
+                val cell = camped(sim)?.takeIf { it.rat == rat && !astray(listOf(it)) }
+                if (cell != null) {
+                    list.cancel()
+                    return@coroutineScope listOf(cell)
+                }
+                withTimeoutOrNull(CAMPED_STEP_MS) { list.join() }
+            }
+            list.await()
+        }
         suspend fun round(times: Int): List<RadioCell>? {
-            val step = if (quick) QUICK_STEP_MS else NEXT_LOOK_MS
-            val looks = if (quick) ((FIRST_LOOK_MS - QUICK_LOOK_MS + times * NEXT_LOOK_MS) / QUICK_STEP_MS).toInt() else times
+            val whole = FIRST_LOOK_MS + times * NEXT_LOOK_MS
+            // A phone moves to a cell in sight in under a second (X52): looked at often at first, then less so.
+            var waited = 0L
+            fun gap(): Long = if (!quick) { if (waited == 0L) FIRST_LOOK_MS else NEXT_LOOK_MS } else if (waited < QUICK_FOR_MS) QUICK_LOOK_MS else QUICK_STEP_MS
+            suspend fun wait() {
+                val step = gap()
+                pause(step)
+                waited += step
+            }
             // Each look is logged with its time, so a debug archive shows how long a phone takes to follow a lock.
             val began = System.currentTimeMillis()
             var number = 0
@@ -450,16 +489,24 @@ internal class SearchForcing(
                     else -> "nothing against the lock — ${whereabouts(cells)}"
                 },
             )
-            log("SIM ${sim.number}: the lock is out, watching where the phone goes — first look after ${(if (quick) QUICK_LOOK_MS else FIRST_LOOK_MS) / 1000.0} s, then every ${step / 1000} s, $looks more at most")
-            pause(if (quick) QUICK_LOOK_MS else FIRST_LOOK_MS)
-            var cells = sight(sim, true)
+            log("SIM ${sim.number}: the lock is out, watching where the phone goes — first look after ${gap() / 1000.0} s, for ${whole / 1000} s at most")
+            wait()
+            var cells = look()
             looked(cells)
             var missed = if (cells == null) 1 else 0
-            repeat(looks) {
+            // On 2G or 3G after an LTE or NR lock: the phone searched the bands and found nothing there.
+            var older = 0
+            // Beside LTE the network adds the NR cell it wants: an NR lock doesn't make it go, nor does waiting.
+            var leg = 0
+            while (waited + gap() <= whole) {
                 val now = cells
-                if (now != null && !astray(now) || missed >= 2) return cells
-                pause(step)
-                val next = sight(sim, true)
+                if (now != null && !astray(now) || missed >= 2 && waited >= MISSED_MS) return cells
+                older = if ((rat == Rat.LTE || rat == Rat.NR) && now != null && now.onCell() && !now.onModern()) older + 1 else 0
+                if (older > OLDER_LOOKS) return cells
+                leg = if (rat == Rat.NR && !phone.qualcomm && now != null && now.onLte()) leg + 1 else 0
+                if (leg >= LEG_LOOKS) return cells
+                wait()
+                val next = look()
                 looked(next)
                 if (next == null) missed++ else {
                     missed = 0
@@ -518,9 +565,16 @@ internal class SearchForcing(
         val was = kept(sim)
         val saved = memory[key(sim)]
         if (rat == Rat.NR && bands.size > FEW && silentQualcomm(sim)) throw Refusal(Remark(R.string.shizuku_nr_too_many, FEW))
-        val cells = sight(sim, false).orEmpty()
+        var cells = sight(sim, false).orEmpty()
+        // Right after a change Android's list is empty, though the SIM is registered.
+        if (cells.none { it.role == CellRole.PRIMARY }) camped(sim)?.let { cells = listOf(it) + cells }
         val registered = cells.any { it.role == CellRole.PRIMARY }
         val modern = rat == Rat.LTE || rat == Rat.NR
+        // A phone that has to change its cell shows it by itself once it is on a chosen band.
+        fun onChosen(now: List<RadioCell>) = now.any { it.role == CellRole.PRIMARY && it.rat == rat && bandsOf(it).any { band -> band in bands } }
+        fun hasToMove() = cells.any { it.role == CellRole.PRIMARY && it.rat == rat } && !onChosen(cells)
+        val lead = if (modern && !wantsChannels && !phone.qualcomm && searchAnew == null && hasToMove()) ledTo(sim, rat, bands, was, known, cells, ::onChosen) else null
+        if (lead != null) cells = lead.cells
         // No cell on the chosen bands in sight: the lock can only name bands, and the phone has to find one.
         val unseen = modern && channelsInSight(cells, rat, bands).isEmpty()
         val needsCell = Refusal(Remark(R.string.shizuku_needs_cell, rat.label))
@@ -559,25 +613,36 @@ internal class SearchForcing(
         }
 
         if (!modern && !phone.qualcomm) dropped(sim, rat, was, saved, known) { it.bands.isNotEmpty() }
+        if (searchAnew != null) notes += searched(sim, hasToMove())
         if (blind) {
             // Finding a cell on the chosen bands means the radio obeys: no need to wait longer.
-            val now = settled(sim, BLIND_RECHECKS, quick = true) { !it.onModern() || strayBand(kept, it) != null }
+            val now = settled(sim, BLIND_RECHECKS, quick = true, rat) { !it.onModern() || strayBand(kept, it) != null }
             if (now == null) {
                 log("no cell list came after the lock: it stays, unchecked")
                 return notes
             }
             if (!now.onModern()) revert(sim, was, saved, rat, known)
-            strayBand(kept, now)?.let { notes += ignored(rat, it) }
+            strayBand(kept, now)?.let { notes += ignored(rat, it, now) }
             return notes
         }
         // Bands alone to a radio not yet known: give it time to show how it handles them. A phone on no cell is still
         // searching, or was left without one.
         val unknown = modern && !wantsChannels && !bandsAloneHold
-        val now = settled(sim, DEFAULT_RECHECKS, quick = !unknown) { !it.onCell() || strayBand(kept, it) != null } ?: return notes
+        val moves = unknown && hasToMove()
+        var now = (if (lead != null && !unknown) rejoined(sim) { it.onCell() && strayBand(kept, it) == null } else null)
+            ?: settled(sim, if (lead != null) 0 else DEFAULT_RECHECKS, quick = !unknown || moves, rat) { if (moves) !onChosen(it) else !it.onCell() || strayBand(kept, it) != null } ?: return notes
+        if (lead != null && !now.onCell()) {
+            // By the bands alone the radio may search for a minute and a half: back to the channels, which it finds at once.
+            log("SIM ${sim.number}: not back by the bands alone, so held by the channels that led there")
+            send(sim, lead.lock, known)
+            kept = lead.lock
+            now = settled(sim, 0, quick = true, rat) { !onChosen(it) } ?: return notes
+            if (now.onCell()) return notes + Remark(R.string.shizuku_led_channels, channelName(rat), lead.channels)
+        }
         if (unknown && now.onModern()) bandsAloneHold = true
         // Never left without service: back to the bands of before.
         if (modern && registered && !now.onCell()) revert(sim, was, saved, rat, known)
-        if (modern && !wantsChannels && now.onCell() && !now.onModern()) {
+        if (modern && !wantsChannels && searchAnew == null && now.onCell() && !now.onModern()) {
             // Some Shannon radios read a bands-only lock as "no channel allowed" and fall back to 2G or 3G.
             if (unseen) revert(sim, was, saved, rat, known)
             wantsChannels = true
@@ -586,8 +651,66 @@ internal class SearchForcing(
             notes += Remark(R.string.shizuku_fell_back)
             return notes
         }
-        strayBand(kept, now)?.let { notes += ignored(rat, it) }
+        strayBand(kept, now)?.let { notes += ignored(rat, it, now) }
         return notes
+    }
+
+    /**
+     * Where the SIM registers after a request that sends the radio searching: it leaves its cell only up to half a second
+     * later, and is back once it has gone through the bands, the wider they are the later (Exynos 2200: 3 s for B20, 7 s for
+     * B3). Empty when it is not back; null when Android doesn't name the cell.
+     */
+    private suspend fun rejoined(sim: Sim, there: (List<RadioCell>) -> Boolean): List<RadioCell>? {
+        if (camped(sim) == null) return null
+        val began = System.currentTimeMillis()
+        var left = false
+        var waited = 0L
+        var last: RadioCell? = null
+        while (waited < REJOINED_IN_MS) {
+            pause(CAMPED_STEP_MS)
+            waited += CAMPED_STEP_MS
+            last = camped(sim)
+            if (last == null) left = true
+            else if ((left || waited >= LEAVES_IN_MS) && there(listOf(last))) break
+        }
+        log("SIM ${sim.number}: the bands alone, ${if (left) "a search" else "no search"}, ${whereabouts(listOfNotNull(last))} at +${seconds(began)}")
+        return listOfNotNull(last)
+    }
+
+    /** Has the phone search by the lock just sent where it [moves] by it, and says how such a modem holds one. */
+    private suspend fun searched(sim: Sim, moves: Boolean): Remark {
+        if (moves) searchAnew?.invoke(sim)
+        return Remark(R.string.shizuku_search_only)
+    }
+
+    /** The [cells] a phone was led to, and the [lock] of [channels] that did it. */
+    private class Lead(val cells: List<RadioCell>, val lock: KeptSearches, val channels: List<Int>)
+
+    /**
+     * Leads the phone to the chosen [bands] before they are locked alone: told only bands, a Shannon radio searches them
+     * whole (seconds, or it finds nothing in a minute and a half); told the channels too, those in sight and those seen on
+     * the SIM's network before, it is there in a second or so, and mostly finds the same cell again in 2 to 5 s once only
+     * the bands are named. Of two entries for one technology it takes the last alone, so they can't go together. Null when
+     * no channel is known or the phone did not get there.
+     */
+    private suspend fun ledTo(
+        sim: Sim, rat: Rat, bands: List<Int>, was: KeptSearches, known: Map<Rat, List<Int>>, cells: List<RadioCell>, there: (List<RadioCell>) -> Boolean,
+    ): Lead? {
+        val before = remembered(sim, rat).filter { channel -> bandsOfChannel(rat, channel).any { it in bands } }
+        val channels = (channelsInSight(cells, rat, bands) + before).distinct().take(MOST_CHANNELS)
+        if (channels.isEmpty()) return null
+        val lock = KeptSearches(withBands(was, mapOf(rat to bands), known, cells, channels = false).all.map { if (!it.pinned && it.rat == rat) it.copy(channels = channels) else it })
+        if (!trySend { send(sim, lock, known) }) return null
+        log("SIM ${sim.number}: led to ${bands.joinToString(" ") { label(rat, it) }} by ${channelName(rat)} ${channels.joinToString(" ")}")
+        val arrived = settled(sim, 0, quick = true, rat) { !there(it) }?.takeIf(there) ?: return null
+        // The next request in the middle of the registration may leave the SIM without a cell for long.
+        var waited = 0L
+        while (waited < REGISTERED_IN_MS && camped(sim)?.let { there(listOf(it)) } != true) {
+            pause(CAMPED_STEP_MS)
+            waited += CAMPED_STEP_MS
+        }
+        pause(LED_FOR_MS)
+        return Lead(arrived, lock, channels)
     }
 
     // ── MediaTek ──
@@ -620,7 +743,7 @@ internal class SearchForcing(
         log("SIM ${sim.number}: ${rat.label} ${bands.joinToString(" ") { label(rat, it) }} locked by ${channelName(rat)} ${channels.joinToString(" ")}")
         val held = Remark(R.string.shizuku_mtk_channels, channelName(rat), channels)
         // The phone moves only once it searches: a radio restart if it doesn't by itself.
-        val now = settled(sim, if (inSight.isEmpty()) BLIND_RECHECKS else DEFAULT_RECHECKS, quick = true) { !it.onModern() || strayBand(kept, it) != null }
+        val now = settled(sim, if (inSight.isEmpty()) BLIND_RECHECKS else DEFAULT_RECHECKS, quick = true, rat) { !it.onModern() || strayBand(kept, it) != null }
         if (now == null) {
             log("no cell list came after the lock: it stays, unchecked")
             return listOf(held)
@@ -645,7 +768,9 @@ internal class SearchForcing(
 
     private fun List<RadioCell>.onModern() = any { it.role == CellRole.PRIMARY && (it.rat == Rat.LTE || it.rat == Rat.NR) }
 
-    private fun ignored(rat: Rat, stray: String): Remark {
+    /** [stray]: the band of [rat] the phone is on outside its lock, with the [cells] seen. */
+    private fun ignored(rat: Rat, stray: String, cells: List<RadioCell>): Remark {
+        if (rat == Rat.NR && !phone.qualcomm && cells.onLte()) return Remark(R.string.shizuku_stray_leg, stray)
         val ignored = Remark(R.string.shizuku_band_lock_ignored, rat.label, stray)
         return if (phone.samsungMenu) Remark(R.string.shizuku_two_sentences, ignored, Remark(R.string.shizuku_samsung_hint)) else ignored
     }
@@ -705,6 +830,8 @@ internal class SearchForcing(
 
     private suspend fun channelTo(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
+        val before = sight(sim, false).orEmpty()
+        val registered = before.onCell()
         val forms = listOf(
             KeptSearches(listOf(Kept(rat, listOf(band), listOf(channel), pinned = true)) + was.bandLocks),
             KeptSearches(listOf(Kept(rat, emptyList(), listOf(channel), pinned = true)) + was.bandLocks),
@@ -715,7 +842,9 @@ internal class SearchForcing(
                 if (failures.last() is Unanswered) throw failures.last()
                 continue
             }
-            val now = settled(sim, DEFAULT_RECHECKS, quick = true) { strayChannel(form, it) != null }
+            val note = if (searchAnew == null) null else searched(sim, before.any { it.role == CellRole.PRIMARY && it.rat == rat && it.arfcn != channel })
+            // On its way to the channel the phone is on no cell for a moment.
+            val now = settled(sim, DEFAULT_RECHECKS, quick = true, rat) { registered && !it.onCell() || strayChannel(form, it) != null }
             val stray = now?.let { strayChannel(form, it) }
             return listOfNotNull(
                 when {
@@ -725,6 +854,7 @@ internal class SearchForcing(
                     pciAsked -> Remark(R.string.shizuku_cells_hint)
                     else -> null
                 },
+                note,
             )
         }
         // Fall back to a band lock, which replaces the RAT's own.
@@ -759,7 +889,7 @@ internal class SearchForcing(
                 continue
             }
             dropped(sim, rat, was, saved, known) { it.channels.containsAll(channels) }
-            val now = settled(sim, DEFAULT_RECHECKS, quick = true) { strayChannel(form, it, listOf(rat)) != null }
+            val now = settled(sim, DEFAULT_RECHECKS, quick = true, rat) { strayChannel(form, it, listOf(rat)) != null }
             val stray = now?.let { strayChannel(form, it, listOf(rat)) } ?: return emptyList()
             log("SIM ${sim.number}: still on $stray: the radio doesn't follow the lock; back to the locks of before")
             // With no locked cell in sight, staying put proves nothing about the radio.
@@ -821,6 +951,19 @@ internal class SearchForcing(
     fun letGo(sim: Sim) {
         trySend { deliver(sim, emptyList()) }
         keep(sim, KeptSearches.NONE.text())
+    }
+
+    /**
+     * Holds LTE to one whole [channel] in place of every lock of the SIM, or releases them all (null), without watching
+     * the phone: for a caller that sees to it itself. True when the radio took it.
+     */
+    fun wholeChannel(sim: Sim, channel: Int?): Boolean {
+        val lock = if (channel == null) KeptSearches.NONE else {
+            KeptSearches(listOf(Kept(Rat.LTE, lteBandsForEarfcn(channel).take(1).ifEmpty { return false }, listOf(channel), pinned = true)))
+        }
+        if (!trySend { deliver(sim, lock.request()) }) return false
+        keep(sim, lock.text())
+        return true
     }
 
     /** Sends the kept locks again (Samsung's radio stops following its locks when the RATs change). */
@@ -985,8 +1128,31 @@ internal class SearchForcing(
 
         private const val FIRST_LOOK_MS = 8_000L
         private const val NEXT_LOOK_MS = 6_000L
-        private const val QUICK_LOOK_MS = 1_500L
+        private const val QUICK_LOOK_MS = 400L
         private const val QUICK_STEP_MS = 2_000L
+
+        /** How long a quick watch looks every [QUICK_LOOK_MS], before every [QUICK_STEP_MS]. */
+        private const val QUICK_FOR_MS = 3_000L
+
+        /** How often the SIM's registration is asked for while a cell list is awaited ([camped]). */
+        private const val CAMPED_STEP_MS = 100L
+
+        /** How long a phone led to its bands gets to register there, and stays so before they are locked alone. */
+        private const val REGISTERED_IN_MS = 2_000L
+        private const val LED_FOR_MS = 500L
+
+        /** By when a radio that searches anew has left its cell (0.2–0.4 s on an Exynos 2200), and by when it is back or won't be soon. */
+        private const val LEAVES_IN_MS = 1_000L
+        private const val REJOINED_IN_MS = 12_000L
+
+        /** Looks in a row, some 3 s apart, at a phone on 2G or 3G that end the watch of an LTE or NR lock. */
+        private const val OLDER_LOOKS = 5
+
+        /** Looks in a row at an NR cell beside LTE outside the NR lock that end the watch. */
+        private const val LEG_LOOKS = 2
+
+        /** Readings that don't come end the watch only after this long. */
+        private const val MISSED_MS = 3_500L
         private const val DEFAULT_RECHECKS = 2
 
         /** A second read of what the radio holds, for a request whose answer wasn't awaited. */

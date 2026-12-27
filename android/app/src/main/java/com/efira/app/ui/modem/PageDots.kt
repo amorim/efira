@@ -61,6 +61,10 @@ internal data class PageDots(
     val span: Int = 1, val beside: PagerState? = null,
     /** Pages of the set the SIM's source can never fill. */
     val without: Set<ModemPage> = emptySet(),
+    /** True when a log reader supplies signalling, so the Signalling page is shown without root. */
+    val signalling: Boolean = false,
+    /** Random access was read, also without root. */
+    val accessed: Boolean = false,
 ) {
     /** The pager's pages; scrubbing the dots turns it alone. */
     val count get() = paged.size
@@ -74,7 +78,8 @@ private val DOT = 6.dp
 private val DOT_STEP = 12.dp
 
 /** The capsule of [count] dots, without its touch area: its width in px, and its height. */
-internal fun Density.dotsWidthPx(count: Int): Int = (DOT_STEP * count - (DOT_STEP - DOT) + CAPSULE_X * 2).roundToPx()
+internal fun Density.dotsWidthPx(count: Int): Int = dotsWidthPx(count.toFloat())
+private fun Density.dotsWidthPx(count: Float): Int = (DOT_STEP * count - (DOT_STEP - DOT) + CAPSULE_X * 2).roundToPx()
 internal val DOTS_HEIGHT get() = DOT + CAPSULE_Y * 2
 
 /** Capsule padding round the dots, and how much it grows on each side while scrubbing. */
@@ -83,6 +88,9 @@ private val CAPSULE_Y = 6.dp
 private val GROWN_X = 3.dp
 private val GROWN_Y = 2.5.dp
 private const val GROW_MS = 160
+
+/** Duration of a dot coming or going with its page. */
+private const val PLACE_MS = 220
 
 /** Finger travel from the first page to the last, and the per-page step's bounds. */
 private val SCRUB_WAY = 190.dp
@@ -94,6 +102,48 @@ private const val SCRUB_HOLD = 0.06f
 
 /** Fractional pager position while swiping. */
 private val PagerState.at: Float get() = currentPage + currentPageOffsetFraction
+
+/**
+ * The dots' places while pages come and go: a dot's step opens and closes with it, so the rest slide and the capsule grows
+ * instead of jumping. By the pages' contents ([contentOf]).
+ */
+@Stable
+internal class DotPlaces(pages: List<ModemPage>) {
+    class Place(val page: ModemPage, val from: Float, val to: Float)
+
+    /** The dots in order, those leaving among them. */
+    var row by mutableStateOf(pages.map { Place(it, 1f, 1f) })
+        private set
+
+    private var passed by mutableFloatStateOf(1f)
+
+    /** How far the dot is open, 0..1. */
+    fun share(place: Place): Float = place.from + (place.to - place.from) * passed
+
+    val count: Float get() = row.fold(0f) { sum, place -> sum + share(place) }
+
+    /** Sets off for [pages] from where the dots are now; false if they are on their way there. */
+    fun begin(pages: List<ModemPage>): Boolean {
+        if (row.filter { it.to == 1f }.map { it.page } == pages) return false
+        val shares = row.associate { it.page to share(it) }
+        val next = pages.mapTo(ArrayList()) { Place(it, shares[it] ?: 0f, 1f) }
+        // A leaving dot stays behind the one it stood behind.
+        for ((index, place) in row.withIndex()) {
+            if (place.page in pages) continue
+            val before = row.subList(0, index).lastOrNull()?.page
+            next.add(next.indexOfFirst { it.page == before } + 1, Place(place.page, shares.getValue(place.page), 0f))
+        }
+        passed = 0f
+        row = next
+        return true
+    }
+
+    /** [way] of the way there, 0..1. */
+    fun move(way: Float) {
+        passed = way
+        if (way >= 1f) row = row.filter { it.to == 1f }.map { Place(it.page, 1f, 1f) }
+    }
+}
 
 /** Position of the highlight: under the scrubbing finger, then landing on the page, else the pager's. */
 @Stable
@@ -176,6 +226,11 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
     val on = colors.primary
     val off = colors.foreground.copy(alpha = 0.2f)
     val contents = remember(dots.pages, dots.set) { dots.pages.map { contentOf(it, dots.set) } }
+    val row = remember { DotPlaces(contents) }
+    LaunchedEffect(contents) {
+        // One cut short by the next change goes on from where it got to.
+        if (row.begin(contents)) animate(0f, 1f, animationSpec = tween(PLACE_MS)) { value, _ -> row.move(value) }
+    }
     Spacer(
         modifier
             .then(touch)
@@ -185,7 +240,7 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
             .then(com.efira.app.ui.shot.shotHidden())
             // The capsule grows round its centre into the touch padding, so neighbours don't move.
             .layout { measurable, _ ->
-                val width = dotsWidthPx(dots.pages.size)
+                val width = dotsWidthPx(row.count)
                 val height = DOTS_HEIGHT.roundToPx()
                 val x = (GROWN_X * grown).roundToPx()
                 val y = (GROWN_Y * grown).roundToPx()
@@ -202,8 +257,13 @@ internal fun PageDotsRow(dots: PageDots, modifier: Modifier, onLongPress: () -> 
                 }
                 dots.beside?.let { lightShown(lit, it, contents) }
                 val step = DOT_STEP.toPx()
-                val left = size.width / 2 - step * (lit.size - 1) / 2
-                for (index in lit.indices) drawCircle(lerp(off, on, lit[index]), DOT.toPx() / 2, Offset(left + step * index, size.height / 2))
+                var left = size.width / 2 - step * row.count / 2
+                for (place in row.row) {
+                    val share = row.share(place)
+                    val light = lit.getOrElse(contents.indexOf(place.page)) { 0f }
+                    drawCircle(lerp(off, on, light), DOT.toPx() / 2 * share, Offset(left + step * share / 2, size.height / 2))
+                    left += step * share
+                }
             },
     )
 }

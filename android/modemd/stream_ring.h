@@ -19,6 +19,7 @@
 static uint8_t *stream_ring;
 static uint64_t stream_head, stream_tail;    /* next entry's position; oldest kept entry's (bytes, ever growing) */
 static uint32_t stream_seq, stream_first;    /* newest entry's number; oldest kept entry's */
+static int64_t stream_stamp;                 /* when set, the entries' time: a log read from files has its own */
 static uint32_t cursor_seq;                  /* last entry handed out, and the position of the next */
 static uint64_t cursor_pos;
 
@@ -51,7 +52,7 @@ static void stream_keep(int kind, int sim_number, const uint8_t *p, int n) {
     }
     struct timespec t;
     clock_gettime(CLOCK_REALTIME, &t);
-    int64_t wall = (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+    int64_t wall = stream_stamp ? stream_stamp : (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
     uint8_t head[STREAM_ENTRY];
     head[0] = (uint8_t)kind;
     head[1] = (uint8_t)sim_number;

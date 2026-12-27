@@ -964,21 +964,35 @@ static const int32_t B97F_ROWS[][B97F_COLUMNS] = {
 };
 
 /* B16E: LTE PUSCH Power Control */
-enum { B16E_VERSION, B16E_RECORDS, B16E_FIRST, B16E_SIZE, B16E_CARRIER, B16E_POWER, B16E_COLUMNS = 6 };
+enum { B16E_VERSION, B16E_RECORDS, B16E_FIRST, B16E_SIZE, B16E_CARRIER, B16E_POWER, B16E_SFN, B16E_SUBFRAME,
+       B16E_RBS, B16E_BYTES, B16E_TPC, B16E_COLUMNS = 11 };
 static const int32_t B16E_ROWS[][B16E_COLUMNS] = {
-    { 1, FLD(24, 8), 4, 8, 0, FLD(16, 7) },
-    { 2, FLD(24, 8), 4, 8, 0, FLD(14, 8) },
-    { 3, FLD(24, 8), 4, 12, 0, FLD(64, 8) },
-    { 4, FLD(24, 8), 4, 12, 0, FLD(69, 8) },
-    { 5, FLD(24, 8), 4, 12, 0, FLD(79, 8) },
-    { 24, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 25, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 26, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 40, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 48, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 49, FLD(24, 8), 4, 16, FLD(0, 3), FLD(79, 8) },
-    { 50, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8) },
-    { 51, FLD(24, 8), 4, 16, FLD(0, 3), FLD(79, 8) },
+    { 1, FLD(24, 8), 4, 8, 0, FLD(16, 7), 0, 0, 0, 0, 0 },
+    { 2, FLD(24, 8), 4, 8, 0, FLD(14, 8), 0, 0, 0, 0, 0 },
+    { 3, FLD(24, 8), 4, 12, 0, FLD(64, 8), 0, 0, 0, 0, 0 },
+    { 4, FLD(24, 8), 4, 12, 0, FLD(69, 8), 0, 0, 0, 0, 0 },
+    { 5, FLD(24, 8), 4, 12, 0, FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 24, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 25, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 26, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 40, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 48, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), FLD(3, 10), FLD(13, 4), FLD(23, 7), FLD(32, 14), FLD(66, 4) },
+    { 49, FLD(24, 8), 4, 16, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 50, FLD(24, 8), 4, 12, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+    { 51, FLD(24, 8), 4, 16, FLD(0, 3), FLD(79, 8), 0, 0, 0, 0, 0 },
+};
+
+/* B16F: LTE PUCCH Power Control */
+enum { B16F_VERSION, B16F_RECORDS, B16F_FIRST, B16F_SIZE, B16F_POWER, B16F_COLUMNS = 5 };
+static const int32_t B16F_ROWS[][B16F_COLUMNS] = {
+    { 49, FLD(24, 8), 4, 12, FLD(88, 8) },
+};
+
+/* B16C: LTE DCI Information Report */
+enum { B16C_VERSION, B16C_RECORDS, B16C_FIRST, B16C_HEAD, B16C_UPS, B16C_DOWNS, B16C_UP_SIZE, B16C_DOWN_SIZE,
+       B16C_INDEX, B16C_MCS, B16C_TBS, B16C_MOD, B16C_COLUMNS = 12 };
+static const int32_t B16C_ROWS[][B16C_COLUMNS] = {
+    { 49, FLD(14, 10), 4, 4, FLD(14, 3), FLD(17, 3), 16, 8, FLD(0, 3), FLD(21, 5), FLD(26, 6), FLD(32, 3) },
 };
 
 /* B16D: LTE GM TX Report */

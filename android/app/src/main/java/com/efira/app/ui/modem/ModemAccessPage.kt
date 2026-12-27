@@ -15,8 +15,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -49,7 +57,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -159,6 +169,10 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
     val granted = remember(reads, root) { listed.filter { it.granted(context) }.toSet() }
     val found = remember(reads, root) { listed.filter { it.found(context) }.toSet() }
     val askable = remember(reads, root) { listed.filter { it.askable(context) }.toSet() }
+    val way by services.modem.noRootWay.collectAsStateWithLifecycle()
+    // Root was looked for and is not to be had; until its answer nothing is offered in its place.
+    val rootless = root == RootAccess.DENIED || root == RootAccess.NO_SU
+    val offered = way != null && rootless && ModemAccess.SHIZUKU in granted
     // Requested here already: once Android stops asking, the row opens the app settings instead.
     var asked by remember { mutableStateOf(emptySet<ModemAccess>()) }
     // Requesting everything missing in turn, each after the previous answer.
@@ -227,6 +241,22 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
         access.permissions.isNotEmpty() && access in asked && access !in granted &&
             activity?.let { screen -> access.permissions.none { screen.shouldShowRequestPermissionRationale(it) } } == true
 
+    val scroll = rememberScrollState()
+    val unasked = listed.any { it !in granted && it !in asked && it in askable }
+    val last = offered && !unasked && !walking
+    LaunchedEffect(last) {
+        if (!last) return@LaunchedEffect
+        // With no question left, the way without root is brought above the buttons once unfolded.
+        delay(UNFOLD_MS.toLong())
+        scroll.animateScrollTo(scroll.maxValue, tween(SCROLL_MS))
+        // A page at its end stays there while the line grows, frame by frame with its unfolding.
+        var end = scroll.value
+        snapshotFlow { scroll.maxValue }.collect { now ->
+            if (now > end && scroll.value >= end && !scroll.isScrollInProgress) scroll.scrollTo(now)
+            end = now
+        }
+    }
+    val choosing by rememberUpdatedState(offered)
     LaunchedEffect(walking, answers) {
         if (!walking) return@LaunchedEffect
         val next = listed.firstOrNull { it !in asked && !it.granted(context) && it.askable(context) }
@@ -234,18 +264,17 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
             ask(next)
         } else {
             walking = false
-            // Everything granted: close shortly after.
+            // Everything granted: close shortly after, unless there is a way without root to choose.
             if (listed.all { it.granted(context) || !it.found(context) || !it.needed() }) scope.launch {
                 delay(DONE_PAUSE_MS)
-                leave()
+                if (!choosing) leave()
             }
         }
     }
     BackHandler { leave() }
 
-    val unasked = listed.any { it !in granted && it !in asked && it in askable }
     Column(Modifier.fillMaxSize().background(colors.background).clearOfSides().windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Vertical))) {
-        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(horizontal = 12.dp)) {
             Spacer(Modifier.height(50.dp))
             Text(stringResource(R.string.modem_access_title), style = AppType.xxl, color = colors.foreground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
             Text(
@@ -271,8 +300,19 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
                         refused(access) -> ::openSettings
                         else -> { { ask(access) } }
                     }
-                    AccessRow(access, status, tap)
+                    // How far the shell user gets on this phone is known before access is given.
+                    val text = when (way?.log.takeIf { access == ModemAccess.SHIZUKU && root != RootAccess.GRANTED }) {
+                        true -> R.string.modem_access_shizuku_log
+                        false -> R.string.modem_access_shizuku_service
+                        null -> access.text
+                    }
+                    AccessRow(access, text, status, tap)
                 }
+                AnimatedVisibility(
+                    offered,
+                    enter = expandVertically(tween(UNFOLD_MS), expandFrom = Alignment.Top) + fadeIn(tween(UNFOLD_MS)),
+                    exit = shrinkVertically(tween(UNFOLD_MS), shrinkTowards = Alignment.Top) + fadeOut(tween(UNFOLD_MS)),
+                ) { way?.let { NoRootWayRow(services, it) } }
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -292,43 +332,77 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
 private enum class AccessStatus { ALLOWED, WAITING, NOT_FOUND, NOT_RUNNING, NOT_NEEDED }
 
 @Composable
-private fun AccessRow(access: ModemAccess, status: AccessStatus, onClick: (() -> Unit)?) {
+private fun AccessRow(access: ModemAccess, @StringRes text: Int, status: AccessStatus, onClick: (() -> Unit)?) {
+    AccessLine(access.icon, stringResource(access.title), stringResource(text), lit = status == AccessStatus.ALLOWED, onClick) {
+        AnimatedContent(status, transitionSpec = { fadeIn(tween(UNFOLD_MS)) togetherWith fadeOut(tween(UNFOLD_MS)) }, contentAlignment = Alignment.CenterEnd, label = "status") { AccessMark(it) }
+    }
+}
+
+@Composable
+private fun AccessMark(status: AccessStatus) {
+    val colors = appColors
+    when (status) {
+        AccessStatus.ALLOWED -> AppIcon(R.drawable.ic_check_circle, tint = colors.emerald, size = 22.dp, description = stringResource(R.string.modem_access_granted))
+        AccessStatus.WAITING -> AppIcon(R.drawable.ic_dashed_circle, tint = colors.mutedForeground.copy(alpha = 0.6f), size = 22.dp)
+        AccessStatus.NOT_FOUND, AccessStatus.NOT_RUNNING, AccessStatus.NOT_NEEDED -> Text(
+            stringResource(
+                when (status) {
+                    AccessStatus.NOT_FOUND -> R.string.modem_access_not_found
+                    AccessStatus.NOT_RUNNING -> R.string.modem_access_not_running
+                    else -> R.string.modem_access_not_needed
+                },
+            ),
+            style = AppType.xsMedium, color = colors.mutedForeground, maxLines = 1,
+            modifier = Modifier.border(1.dp, colors.mutedForeground.copy(alpha = 0.45f), CircleShape).padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+/** A line of this page: an icon's tile, coloured once [lit], the text with [below] under it, and [end]. */
+@Composable
+internal fun AccessLine(
+    @DrawableRes icon: Int,
+    title: String,
+    text: String,
+    lit: Boolean,
+    onClick: (() -> Unit)?,
+    below: @Composable () -> Unit = {},
+    end: @Composable () -> Unit,
+) {
     val colors = appColors
     val shape = RoundedCornerShape(14.dp)
     Row(
         Modifier
             .fillMaxWidth()
             .then(if (onClick != null) Modifier.pressable(onClick, shape = shape, pressedScale = 0.98f) else Modifier)
-            .padding(horizontal = 8.dp, vertical = 12.dp),
+            .padding(horizontal = ACCESS_EDGE, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val allowed = status == AccessStatus.ALLOWED
-        val wash by animateColorAsState(if (allowed) colors.primary.copy(alpha = 0.15f) else colors.muted, tween(300), label = "tile")
-        val ink by animateColorAsState(if (allowed) colors.primary else colors.mutedForeground, tween(300), label = "ink")
-        Box(Modifier.size(44.dp).background(wash, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-            AppIcon(access.icon, tint = ink, size = 22.dp)
+        val wash by animateColorAsState(if (lit) colors.primary.copy(alpha = 0.15f) else colors.muted, tween(300), label = "tile")
+        val ink by animateColorAsState(if (lit) colors.primary else colors.mutedForeground, tween(300), label = "ink")
+        Box(Modifier.size(ACCESS_TILE).background(wash, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+            AppIcon(icon, tint = ink, size = 22.dp)
         }
-        Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
-            Text(stringResource(access.title), style = AppType.smSemibold, color = colors.foreground)
-            Text(stringResource(access.text), style = DescriptionStyle, color = colors.mutedForeground, modifier = Modifier.padding(top = 2.dp))
+        Column(Modifier.weight(1f).padding(horizontal = ACCESS_GAP)) {
+            Text(title, style = AppType.smSemibold, color = colors.foreground)
+            AnimatedContent(
+                text, Modifier.padding(top = 2.dp),
+                transitionSpec = { (fadeIn(tween(UNFOLD_MS)) togetherWith fadeOut(tween(UNFOLD_MS))).using(SizeTransform { _, _ -> tween(UNFOLD_MS) }) }, label = "text",
+            ) { Text(it, style = DescriptionStyle, color = colors.mutedForeground) }
+            below()
         }
-        when (status) {
-            AccessStatus.ALLOWED -> AppIcon(R.drawable.ic_check_circle, tint = colors.emerald, size = 22.dp, description = stringResource(R.string.modem_access_granted))
-            AccessStatus.WAITING -> AppIcon(R.drawable.ic_dashed_circle, tint = colors.mutedForeground.copy(alpha = 0.6f), size = 22.dp)
-            AccessStatus.NOT_FOUND, AccessStatus.NOT_RUNNING, AccessStatus.NOT_NEEDED -> Text(
-                stringResource(
-                    when (status) {
-                        AccessStatus.NOT_FOUND -> R.string.modem_access_not_found
-                        AccessStatus.NOT_RUNNING -> R.string.modem_access_not_running
-                        else -> R.string.modem_access_not_needed
-                    },
-                ),
-                style = AppType.xsMedium, color = colors.mutedForeground, maxLines = 1,
-                modifier = Modifier.border(1.dp, colors.mutedForeground.copy(alpha = 0.45f), CircleShape).padding(horizontal = 10.dp, vertical = 4.dp),
-            )
-        }
+        end()
     }
 }
+
+/** A line's sides, its tile and the gap beside the text; [ACCESS_TEXT] is where the text begins. */
+internal val ACCESS_EDGE = 8.dp
+private val ACCESS_TILE = 44.dp
+private val ACCESS_GAP = 16.dp
+internal val ACCESS_TEXT = ACCESS_EDGE + ACCESS_TILE + ACCESS_GAP
+
+private const val UNFOLD_MS = 260
+private const val SCROLL_MS = 260
 
 /** Pause after everything is granted before the page closes. */
 private const val DONE_PAUSE_MS = 700L

@@ -3,9 +3,9 @@ package com.efira.app.modem
 import android.content.Context
 import android.os.Build
 import android.telephony.SubscriptionManager
+import com.efira.app.modem.qc.RootShell
 import com.efira.app.modem.shizuku.Hidden
 import com.efira.app.modem.shizuku.NetworkTypes
-import java.util.concurrent.TimeUnit
 
 /**
  * Sets a SIM's technologies through Android: the allowed network types for the user reason (the system's preferred
@@ -125,18 +125,8 @@ internal class AndroidTypes(
          * the caller's packages and finds none for root. Falls back to root when `su` cannot switch user (no reply).
          */
         private fun asShell(command: String): String {
-            val out = run("su", "2000", "-c", command)
-            return if (SimControl.parcelWords(out) != null) out else run("su", "-c", command).ifEmpty { out }
+            val out = runCatching { RootShell.runAsShellUser(command, WAIT_MS) }.getOrDefault("")
+            return if (SimControl.parcelWords(out) != null) out else runCatching { RootShell.runAs(null, command, WAIT_MS) }.getOrDefault("").ifEmpty { out }
         }
-
-        private fun run(vararg words: String): String = runCatching {
-            val process = ProcessBuilder(*words).redirectErrorStream(true).start()
-            try {
-                process.outputStream.close()
-                if (!process.waitFor(WAIT_MS, TimeUnit.MILLISECONDS)) "" else process.inputStream.bufferedReader().readText()
-            } finally {
-                process.destroy()
-            }
-        }.getOrDefault("")
     }
 }

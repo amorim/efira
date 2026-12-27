@@ -26,9 +26,6 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len);
 struct modem_clock { int known, far; long long lag, least, before; long since; };
 #define CLOCK_NONE INT64_MAX
 
-/* A log's time in ms, by its modem's clock (its u64 counts 1.25 ms in the upper 48 bits). */
-static long long log_time_ms(const uint8_t *log) { return (long long)(le_bytes(log + 4, 8) >> 16) * 5 / 4; }
-
 /* A log of time [modem_ms] came at [now]. */
 static void clock_heard(struct modem_clock *c, long now, long long modem_ms) {
     const long long lag = now - modem_ms;
@@ -66,28 +63,40 @@ static struct {
 
 static const char *esoc_dir = "/sys/bus/esoc/devices";
 
-/* Whether the kernel lists an X50 beside the chip; its name goes to second_modem.name. EFIRA_DIAG_ESOC is another list, for
- * testing on a phone without one. */
-static int second_listed(void) {
+/* Whether the kernel lists a modem beside the chip that is an X50 ([x50]) or another one; its name goes into [name].
+ * EFIRA_DIAG_ESOC is another list, for testing on a phone without one. */
+static int esoc_listed(int x50, char name[24]) {
     const char *other = getenv("EFIRA_DIAG_ESOC");
     if (other) esoc_dir = other;
     DIR *d = opendir(esoc_dir);
     int found = 0;
     for (struct dirent *e; d && !found && (e = readdir(d)) != NULL;) {
-        char path[300], name[24];
+        char path[300];
         if (e->d_name[0] == '.' || snprintf(path, sizeof path, "%s/%s/esoc_name", esoc_dir, e->d_name) >= (int)sizeof path) continue;
         int fd = open(path, O_RDONLY | O_CLOEXEC);
-        ssize_t n = fd < 0 ? -1 : read(fd, name, sizeof name - 1);
+        ssize_t n = fd < 0 ? -1 : read(fd, name, 23);
         if (fd >= 0) close(fd);
         if (n <= 0) continue;
         name[n] = 0;
         name[strcspn(name, "\n\"\\")] = 0;
-        if (!strstr(name, "SDX50")) continue;
-        snprintf(second_modem.name, sizeof second_modem.name, "%s", name);
-        found = 1;
+        found = name[0] && (strstr(name, "SDX50") != NULL) == x50;
     }
     if (d) closedir(d);
     return found;
+}
+
+/* An X50, for NR alone beside the chip's own modem. */
+static int second_listed(void) {
+    char name[24];
+    if (!esoc_listed(1, name)) return 0;
+    snprintf(second_modem.name, sizeof second_modem.name, "%s", name);
+    return 1;
+}
+
+/* Any other one is the phone's only modem (an X55 with a Snapdragon 865). */
+static int external_listed(void) {
+    char name[24];
+    return esoc_listed(0, name);
 }
 
 /* A log of the chip's modem, while this phone has a second: its clock, and whether it measures NR itself. */

@@ -1,6 +1,7 @@
 package com.efira.app.ui.modem
 
 import androidx.compose.ui.graphics.Color
+import com.efira.app.core.TrackMetric
 import com.efira.app.modem.Rat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -36,6 +37,18 @@ class LegendsTest {
         assertEquals(LegendKey.LTE_RSRP, LegendKey.of(Level.RSRP, Rat.LTE))
         assertEquals(LegendKey.WCDMA_ECN0, LegendKey.of(Level.ECN0, Rat.LTE))
         assertEquals(LegendKey.GSM_RXLEV, LegendKey.of(Level.RXLEV, Rat.GSM))
+        assertEquals(LegendKey.WCDMA_RSSI, LegendKey.of(Level.RSSI, Rat.WCDMA))
+        assertEquals(LegendKey.WCDMA_BLER, LegendKey.of(Level.BLER, Rat.WCDMA))
+        assertEquals(LegendKey.WCDMA_TXPOWER, LegendKey.of(Level.TX_POWER, Rat.WCDMA))
+        assertEquals(LegendKey.GSM_BLER, LegendKey.of(Level.BLER, Rat.GSM))
+        // CDMA and EV-DO share theirs.
+        for (rat in listOf(Rat.CDMA, Rat.EVDO)) {
+            assertEquals(LegendKey.CDMA_RSSI, LegendKey.of(Level.RSSI, rat))
+            assertEquals(LegendKey.CDMA_ECIO, LegendKey.of(Level.ECN0, rat))
+            assertEquals(LegendKey.CDMA_SINR, LegendKey.of(Level.SINR, rat))
+            assertEquals(LegendKey.CDMA_FER, LegendKey.of(Level.BLER, rat))
+            assertEquals(LegendKey.CDMA_TXPOWER, LegendKey.of(Level.TX_POWER, rat))
+        }
         // Headroom is shown for NR only.
         assertEquals(LegendKey.NR_HEADROOM, LegendKey.of(Level.HEADROOM, Rat.LTE))
         // The map track's rates are not per RAT: one legend each.
@@ -46,6 +59,23 @@ class LegendsTest {
         val legends = Legends.DEFAULT.with(LegendKey.NR_RSRP, LegendKey.NR_RSRP.default.withColor(0, red))
         assertEquals(red, legends.of(LegendKey.NR_RSRP).color(-70.0, true))
         assertEquals(LevelSteps.excellent, legends.of(LegendKey.LTE_RSRP).color(-70.0, true))
+    }
+
+    @Test
+    fun theTrackTakesTheLegendOfItsTechnology() {
+        fun key(metric: TrackMetric, rat: Rat) = LegendKey.of(levelOf(metric, rat), rat)
+        assertEquals(LegendKey.WCDMA_RSCP, key(TrackMetric.RSRP, Rat.WCDMA))
+        assertEquals(LegendKey.WCDMA_ECN0, key(TrackMetric.RSRQ, Rat.WCDMA))
+        assertEquals(LegendKey.WCDMA_RSSI, key(TrackMetric.RSSI, Rat.WCDMA))
+        assertEquals(LegendKey.WCDMA_TXPOWER, key(TrackMetric.TX_POWER, Rat.WCDMA))
+        assertEquals(LegendKey.GSM_RXLEV, key(TrackMetric.RSSI, Rat.GSM))
+        assertEquals(LegendKey.GSM_C2I, key(TrackMetric.SINR, Rat.GSM))
+        assertEquals(LegendKey.GSM_TXPOWER, key(TrackMetric.TX_POWER, Rat.GSM))
+        assertEquals(LegendKey.CDMA_ECIO, key(TrackMetric.RSRQ, Rat.EVDO))
+        // Every metric has a legend on every technology.
+        for (metric in TrackMetric.entries) for (rat in Rat.entries) key(metric, rat)
+        assertEquals(LegendKey.NR_RSRP, key(TrackMetric.RSRP, Rat.NR))
+        assertEquals(LegendKey.LTE_SINR, key(TrackMetric.SINR, Rat.LTE))
     }
 
     @Test

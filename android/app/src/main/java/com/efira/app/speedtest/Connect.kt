@@ -29,6 +29,13 @@ internal fun connectFirst(sockets: SocketFactory, addresses: List<InetAddress>, 
     throw last!!
 }
 
+/**
+ * The most to ask a socket for at once. Up to this much the system reads by way of the stack; for more it allocates and
+ * frees a native buffer on every read. An allocator that maps such a block anew each time (hardened ones do) then holds
+ * up every thread that touches new memory, the screen's too.
+ */
+internal const val SOCKET_READ_BYTES = 64 * 1024
+
 /** Target of a UDP-only test: IPv4 first, since a datagram sent where nobody listens gets no answer. */
 internal fun udpAddress(addresses: List<InetAddress>, host: String): InetAddress =
     addresses.sortedBy { it is Inet6Address }.firstOrNull() ?: throw IOException("cannot resolve $host")

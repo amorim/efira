@@ -34,7 +34,7 @@ import java.util.stream.Collectors;
  *
  * In: raw logs of one modem — Qualcomm .qmdl, .qmdl2 and .qdss (a diag_mdlog folder's parts), .dlf, .hdf; Shannon
  * .sdmraw (with the .idx beside it, if there is one) and .sdm; MediaTek .muxz (an MDLog folder's parts, in name order),
- * .muxraw; a .trp of a phone with either modem ({@link Trp}) or, of any, what its recorder decoded ({@link TrpValues});
+ * .muxraw; UNISOC .smpraw and the phone's own md_*.log; a .trp of a phone with either modem ({@link Trp}) or, of any, what its recorder decoded ({@link TrpValues});
  * a .log (.log.gz) of a phone with any of the three ({@link FieldLog}) — files or folders, and GPX tracks for places. Out: the
  * log, written as the phone writes one. Given through {@link Request}, the inputs are planned here first
  * ({@link Inputs#planned}): a folder's raw log found below it, raw ZIPs and compressed parts unpacked.
@@ -264,6 +264,7 @@ public final class Open {
                 case "qualcomm" -> qualcomm(o, inputs, fixes, progress, work);
                 case "shannon" -> ShannonRaw.convert(o, inputs, fixes, progress, work);
                 case "mediatek" -> MediatekRaw.convert(o, inputs, fixes, progress, work);
+                case "unisoc" -> UnisocRaw.convert(o, inputs, fixes, progress);
                 case Trp.VALUES -> TrpValues.convert(o, inputs, fixes, progress);
                 default -> throw new Refused("no raw modem log among the files");
             };

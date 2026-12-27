@@ -62,6 +62,16 @@ class NasAnswersTest {
     }
 
     @Test
+    fun anEmptyGsmCellIsNone() {
+        // An X52 on its way from GSM to LTE: 19 bytes with nothing in them.
+        val empty = intArrayOf(0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0)
+        assertNull(NasLocation.of(reply(value(0x10, *empty))).gsm)
+        // On the real channel 0 the cell has its network.
+        val real = intArrayOf(0xFF, 0xFF, 0xFF, 0xFF, 0x62, 0xF2, 0x30, 0, 0, 0, 0, 0x1F, 0xFF, 0xFF, 0xFF, 0xFF, 0x1F, 0, 0)
+        assertEquals(0, NasLocation.of(reply(value(0x10, *real))).gsm?.cell?.arfcn)
+    }
+
+    @Test
     fun aFieldTheModemMarksEmptyIsNotKnown() {
         val camp = NasSystem.of(reply(value(0x19, *camp(3, 29_166_368, "262", "01", held = 0), 0, *le16(26768)))).camp(Rat.LTE)!!
         assertNull(camp.domain)

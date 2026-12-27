@@ -11,6 +11,7 @@ import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
 import com.efira.app.modem.SpeechCodecs
+import com.efira.app.modem.qc.DebugDrx
 import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.SourceTotals
 import com.efira.app.modem.qc.downMbps
@@ -23,6 +24,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -69,6 +71,152 @@ class SamsungServiceModeTest {
         // A fraction of any length is read as milliseconds.
         log.onLine("1797762387.5  1  1 I ModemServiceMode: Line 0 : BASIC INFORMATION")
         assertEquals(1_797_762_387_500L, log.settle(1_797_762_388_000L)!!.atMs)
+    }
+
+    /** An Exynos LTE page with these CA rows, merged into Android's [cells] of its serving cell. */
+    private fun merged(ca: List<String>, vararg cells: RadioCell): SimRadio {
+        val page = listOf(
+            "LTE-BASIC Info", "Band:7 BW: 15MHz", "DL & UL Frequency: 3025 / 21025", "MIMO Mode/MIMO RI: 4x4 / 2", "ServingCellID:0x1000001PCI:1", "Home PLMN: 001 01",
+            "Registered PLMN: 001 01", "RSRP:-98 RSRQ:-8 RSSI:-69", "TAC:1 SINR: 11", "RRC: CONNECTED", "PCell TM:4",
+        ) + ca + listOf("LTE TP ALL DL:42Mbps,UL:2Mbps")
+        val report = read(page).report!!
+        val sim = SimRadio(1, 0, "Test", NetworkMode.LTE, listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 1, arfcn = 3_025)) + cells)
+        return report.mergeInto(Reading.Cells(RadioSnapshot(SourceKind.SHIZUKU, at, listOf(sim)))).reading.snapshot.sims.single()
+    }
+
+    private fun scell(earfcn: Int, pci: Int, rsrp: Double? = null, rsrq: Double? = null) =
+        RadioCell(Rat.LTE, CellRole.SECONDARY, pci = pci, arfcn = earfcn, bandwidthKhz = 20_000, rsrp = rsrp, rsrq = rsrq)
+
+    private fun SimRadio.listed() = cells.filter { it.role == CellRole.SECONDARY }.map { it.arfcn!!.toLong() to it.pci!! }
+
+    private fun SimRadio.carried() = diag!!.carriers.filter { it.slot > 0 }.sortedBy { it.slot }.map { it.earfcn!! to it.pci!! }
+
+    @Test
+    fun cellsAndCarriersAreOneListInThePagesOrder() {
+        // Android lists the SCells in an order of its own.
+        val two = listOf(
+            "CA:ACTIVATED, SC_NUM:2", "ULCA:NONE, UL_SC_NUM:0",
+            "(S1)BAND:40,BW:20Mhz,DL:39300", "(S1)PCI:  0, TM:4", "(S1)RSRP:-107,RSRQ: -8,SINR: 12",
+            "(S2)BAND:3,BW:20Mhz,DL:1500", "(S2)PCI:  1, TM:4", "(S2)RSRP:-92,RSRQ: -9,SINR: 14",
+        )
+        val both = merged(two, scell(1_500, 1), scell(39_300, 0))
+        assertEquals(listOf(39_300L to 0, 1_500L to 1), both.listed())
+        assertEquals(both.listed(), both.carried())
+
+        // One activated: the page leaves the other out, Android has it, and so do both lists.
+        val one = listOf("CA:ACTIVATED, SC_NUM:1", "(S1)ULCA ACT, BAND:3", "(S1)BAND:3,BW:20Mhz,DL:1500", "(S1)PCI:  1, TM:4", "(S1)RSRP:-92,RSRQ: -9,SINR: 14")
+        val left = merged(one, scell(499, 257, rsrp = -101.0), scell(1_500, 1))
+        assertEquals(listOf(1_500L to 1, 499L to 257), left.listed())
+        assertEquals(left.listed(), left.carried())
+        val other = left.diag!!.carriers.single { it.earfcn == 499L }
+        assertEquals(1, other.state)
+        assertEquals(-101.0, other.rsrp!!, 0.0)
+        assertEquals(true, left.diag!!.ulCa)
+
+        // Before the page has any of them; without one in either list there is none.
+        assertEquals(listOf(1_500L to 1), merged(listOf("CA:NONE, SC_NUM:0"), scell(1_500, 1)).carried())
+        assertEquals(emptyList<Pair<Long, Int>>(), merged(listOf("CA:NONE, SC_NUM:0")).carried())
+    }
+
+    @Test
+    fun anScellsLevelsAreOnlyThoseMeasured() {
+        // Just activated: `0,0` for none. The last level Android has stands in; nothing else does.
+        val fresh = listOf(
+            "CA:ACTIVATED, SC_NUM:2", "(S1)BAND:40,BW:20Mhz,DL:39300", "(S1)PCI:  0, TM:4", "(S1)RSRP:  0,RSRQ:  0,SINR: 12",
+            "(S2)BAND:3,BW:20Mhz,DL:1500", "(S2)PCI:  1, TM:4", "(S2)RSRP:  0,RSRQ:  0,SINR:--",
+        )
+        val sim = merged(fresh, scell(1_500, 1, rsrp = -92.0, rsrq = -8.0), scell(39_300, 0))
+        val (first, second) = sim.cells.filter { it.role == CellRole.SECONDARY }
+        assertNull(first.rsrp)
+        assertNull(first.rsrq)
+        assertEquals(12.0, first.sinr!!, 0.0)
+        assertEquals(-92.0, second.rsrp!!, 0.0)
+        assertEquals(-8.0, second.rsrq!!, 0.0)
+        for (carrier in sim.diag!!.carriers.filter { it.slot > 0 }) {
+            val cell = sim.cells.single { it.arfcn!!.toLong() == carrier.earfcn && it.pci == carrier.pci }
+            assertEquals(cell.rsrp, carrier.rsrp)
+            assertEquals(cell.rsrq, carrier.rsrq)
+        }
+        // Configured only: a serving cell with the page's levels, whether Android has it or not.
+        val added = listOf("CA:ADDED, SC_NUM:1", "(S1)BAND:40,BW:20Mhz,DL:39300", "(S1)PCI:  0, TM:4", "(S1)RSRP:-108,RSRQ: -8,SINR:--")
+        assertEquals(-108.0, merged(added, scell(39_300, 0)).cells.single { it.role == CellRole.SECONDARY }.rsrp!!, 0.0)
+        val alone = merged(added)
+        assertEquals(listOf(39_300L to 0), alone.listed())
+        assertEquals(alone.listed(), alone.carried())
+        assertEquals(1, alone.diag!!.carriers.single { it.slot == 1 }.state)
+        assertEquals(NetworkMode.LTE_CA, alone.mode)
+    }
+
+    @Test
+    fun aChannelHasOneServingCell() {
+        // Android still has the SCell's cell before a change, and a neighbour on the PCell's channel taken for an SCell.
+        val page = listOf("CA:ADDED, SC_NUM:1", "(S1)BAND:3,BW:20Mhz,DL:1500", "(S1)PCI:  7, TM:4", "(S1)RSRP:-92,RSRQ: -9,SINR:--")
+        val sim = merged(page, scell(1_500, 1, rsrp = -95.0), scell(3_025, 62), scell(499, 257))
+        assertEquals(listOf(1_500L to 7, 499L to 257), sim.listed())
+        assertEquals(sim.listed(), sim.carried())
+        val before = sim.cells.single { it.arfcn == 1_500 && it.pci == 1 }
+        assertEquals(CellRole.NEIGHBOUR, before.role)
+        assertEquals(-95.0, before.rsrp!!, 0.0)
+        assertNull(before.bandwidthKhz)
+    }
+
+    @Test
+    fun snapdragonNsaListsTheScellsOfBothLegs() {
+        val r = read(ServiceModeScreens.S_LTE_NSA_CA)
+        val report = r.report!!
+        assertEquals(
+            listOf(ServiceModeNrScc(id = 1, active = null, arfcn = 517_210, pci = 215, band = 38, bandwidthKhz = 20_000)),
+            report.nrSecondaries,
+        )
+        assertTrue(r.unmatched.none { it.startsWith("S1>") || it.startsWith("Band/BW") })
+
+        // Beside an NR leg Android lists none of the SCells: the LTE ones are among the neighbours, n38 is nowhere.
+        fun heard(earfcn: Int, pci: Int, rsrp: Double) = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = pci, arfcn = earfcn, rsrp = rsrp, rsrq = -12.0)
+        val android = lteSim(215, 1_650, "222", "88").let { sim ->
+            sim.copy(
+                mode = NetworkMode.NR_NSA,
+                cells = sim.cells + RadioCell(Rat.NR, CellRole.SECONDARY) + heard(1_650, 241, -98.0) + heard(6_200, 162, -101.0) + heard(6_200, 122, -107.0) + heard(100, 215, -107.0),
+            )
+        }
+        val sim = report.mergeInto(readingOf(android)).reading.snapshot.sims.single()
+        assertEquals(NetworkMode.NR_NSA, sim.mode)
+        val lte = sim.secondary.filter { it.rat == Rat.LTE }
+        assertEquals(listOf(100 to 215, 6_200 to 162), lte.map { it.arfcn to it.pci })
+        assertEquals(listOf(20_000, 10_000), lte.map { it.bandwidthKhz })
+        assertEquals(listOf(-102.0, -103.0), lte.map { it.rsrp })
+        // The SNR of a configured SCell is the last activation's.
+        assertTrue(lte.all { it.sinr == null })
+        assertEquals(listOf(1_650 to 241, 6_200 to 122), sim.cells.filter { it.role == CellRole.NEIGHBOUR }.map { it.arfcn to it.pci })
+
+        val nr = sim.secondary.filter { it.rat == Rat.NR }
+        assertEquals(listOf(638_016 to 215, 517_210 to 215), nr.map { it.arfcn to it.pci })
+        assertEquals(listOf(78 to 60_000, 38 to 20_000), nr.map { it.band to it.bandwidthKhz })
+        assertEquals(listOf(-103.0, null), nr.map { it.rsrp })
+
+        val diag = sim.diag!!
+        assertEquals(listOf(2, 1, 1), diag.carriers.map { it.state })
+        assertEquals(listOf(9.4, null, null), diag.carriers.map { it.sinr })
+        assertEquals(listOf(true, false), diag.nr.map { it.pcell })
+        assertEquals(listOf(60, 20), diag.nr.map { it.bandwidthMhz })
+        // No leg on the page: nor its SCells.
+        val left = ServiceModeScreens.S_LTE_NSA_CA.map { if (it.startsWith("NR") && !it.startsWith("NR_Num")) it.substringBefore(":") + ": --" else it }
+        assertTrue(read(left).report!!.nrSecondaries.isEmpty())
+    }
+
+    @Test
+    fun nrNeighboursOfAConnection() {
+        val near = listOf("Neighbor Cell Info", "ARFCN/PCI/RSRP/RSRQ", "630624/6/-100/-13", "0/0/0/0", "0/0/0/0", "DSS Status:0")
+        fun neighbours(vararg cells: RadioCell) = merged(near, *cells).cells.filter { it.rat == Rat.NR }
+        val cell = neighbours().single()
+        assertEquals(CellRole.NEIGHBOUR, cell.role)
+        assertEquals(630_624 to 6, cell.arfcn to cell.pci)
+        assertEquals(-100.0 to -13.0, cell.rsrp to cell.rsrq)
+        // Android's own row of it takes the level; what serves is no neighbour.
+        assertEquals(-100.0, neighbours(RadioCell(Rat.NR, CellRole.NEIGHBOUR, pci = 6, arfcn = 630_624, rsrp = -90.0)).single().rsrp!!, 0.0)
+        assertEquals(-80.0, neighbours(RadioCell(Rat.NR, CellRole.SECONDARY, pci = 6, arfcn = 630_624, rsrp = -80.0)).single().rsrp!!, 0.0)
+        // In idle the rows are the last connection's.
+        val idle = ServiceModeScreens.E_LTE_CA.filterNot { it.startsWith("RRC:") } + listOf("RRC: IDLE") + near
+        assertEquals(emptyList<ServiceModeNrNeighbour>(), read(idle).report!!.nrNeighbours)
     }
 
     @Test
@@ -122,6 +270,26 @@ class SamsungServiceModeTest {
         val logged = DiagStats.parse(JSONObject(merged.stats.getValue(0)))!!
         assertEquals(diag.speech, logged.speech)
         assertEquals(diag.callLink, logged.callLink)
+    }
+
+    @Test
+    fun levelsOfASimNotMeasuredAreNotRead() {
+        // The other SIM is in a call: every level at the bottom of its scale, RSRP as it was.
+        val idle = ServiceModeScreens.E_LTE_CA_CONFIGURED.map {
+            when {
+                it.startsWith("RSRP:") -> "RSRP:-100 RSRQ:-20 RSSI:-113"
+                it.startsWith("TAC:") -> "TAC:4321 SINR: -30"
+                else -> it
+            }
+        }
+        val report = read(idle).report!!
+        val cell = report.primary!!
+        assertEquals(listOf(null, null, null, null), listOf(cell.rsrp, cell.rsrq, cell.rssi, cell.sinr))
+        assertEquals(4_321, report.tac)
+        assertEquals(39_248, cell.earfcn)
+        // A weak cell's RSSI may be as low, above its RSRP.
+        val weak = read(idle.map { if (it.startsWith("RSRP:")) "RSRP:-131 RSRQ:-20 RSSI:-113" else it }).report!!.primary!!
+        assertEquals(listOf(-131.0, -20.0, -113.0, -30.0), listOf(weak.rsrp, weak.rsrq, weak.rssi, weak.sinr))
     }
 
     @Test
@@ -316,6 +484,7 @@ class SamsungServiceModeTest {
         assertEquals(66_986, fr2.primary!!.earfcn)
         assertEquals(-94.0, fr2.primary!!.rsrp!!, 0.0)
         assertTrue(fr2.secondaries.values.none { it.active })
+        assertEquals(listOf(2_073_115 to 100_000, 2_074_843 to 100_000), fr2.nrSecondaries.map { it.arfcn to it.bandwidthKhz })
 
         val sat = read(ServiceModeScreens.S_LTE_SAT).report!!
         assertEquals(ServiceModeKind.SNAPDRAGON_LTE, sat.kind)
@@ -392,7 +561,7 @@ class SamsungServiceModeTest {
     }
 
     @Test
-    fun exynosConfiguredScellsAreNotServingCells() {
+    fun exynosConfiguredScellsAreNotActivated() {
         val r = read(ServiceModeScreens.E_LTE_CA_CONFIGURED)
         val report = r.report!!
         val p = report.primary!!
@@ -423,13 +592,13 @@ class SamsungServiceModeTest {
         assertEquals(78, nr.band)
         assertEquals(643_334, nr.arfcn)
         assertEquals(188, nr.pci)
-        // `NR-CHBW` is not read as the carrier's width.
+        // `NR-CHBW` is not read as the carrier's width, only the BWP beside it.
         assertNull(nr.bandwidthKhz)
-        assertTrue("NR-CHBW: 100, BWP: 1" in r.unmatched)
+        assertEquals(1, nr.bwp)
         assertEquals(30, nr.scsKhz)
         assertEquals(3, nr.ssbIndex)
-        assertEquals(-74.0, nr.rsrp!!, 0.0)
-        assertNull(nr.rsrq)
+        // `NR RSRP`, not `NR-SSB RSRP`.
+        assertEquals(listOf(-80.0, -12.0, -49.0), listOf(nr.rsrp, nr.rsrq, nr.rssi))
         assertNull(nr.sinr)
         assertNull(nr.puschDbm)
         assertNull(nr.pucchDbm)
@@ -449,8 +618,7 @@ class SamsungServiceModeTest {
         assertNull(nr.bandwidthKhz)
         assertEquals(30, nr.scsKhz)
         assertEquals(1, nr.ssbIndex)
-        assertEquals(-69.0, nr.rsrp!!, 0.0)
-        assertNull(nr.rsrq)
+        assertEquals(listOf(-70.0, -10.0, -40.0), listOf(nr.rsrp, nr.rsrq, nr.rssi))
         assertNull(nr.sinr)
         assertEquals("CONNECTED", nr.rrcState)
         assertTrue("NR Tx=-6 dBm" in r.fields)
@@ -465,7 +633,7 @@ class SamsungServiceModeTest {
         assertEquals(643_296, nr.arfcn)
         assertEquals(307, nr.pci)
         assertEquals(2, nr.ssbIndex)
-        assertEquals(-69.0, nr.rsrp!!, 0.0)
+        assertEquals(-73.0, nr.rsrp!!, 0.0)
         assertEquals(30, nr.scsKhz)
         assertNull(nr.bandwidthKhz)
         assertTrue("NR Tx=16 dBm" in r.fields)
@@ -483,9 +651,35 @@ class SamsungServiceModeTest {
         assertEquals(1800, g.bandMhz)
         assertEquals(-102.0, g.rssiDbm!!, 0.0)
         assertNull(g.timingAdvance)
-        // On a traffic channel the advance is the modem's.
-        val dedicated = ServiceModeScreens.E_GSM.map { if (it.startsWith("TCH Rx Lvl")) "TCH Rx Lvl:-80, Rx Q:0" else it }
-        assertEquals(0, read(dedicated).report!!.gsm!!.timingAdvance)
+        assertNull(g.txDbm)
+        // A dedicated channel's first screen still has the idle 0.
+        val dedicated = ServiceModeScreens.E_GSM.map { if (it.startsWith("TCH Rx Lvl")) "TCH Rx Lvl:-92, Rx Q:6" else it }
+        assertNull(read(dedicated).report!!.gsm!!.timingAdvance)
+        assertEquals(3, read(dedicated.map { if (it.startsWith("Timing Advance")) "Timing Advance : 3" else it }).report!!.gsm!!.timingAdvance)
+    }
+
+    @Test
+    fun exynosGsmTransferHasAdvanceAndPower() {
+        fun page(ta: Int, tx: Int) = read(
+            ServiceModeScreens.E_GSM_PGSM.map {
+                when {
+                    it.startsWith("Timing Advance") -> "Timing Advance : $ta"
+                    it.startsWith("Tx_Pwr_Lvl") -> "Tx_Pwr_Lvl: $tx"
+                    else -> it
+                }
+            },
+        ).report!!
+        // A transfer as its screens follow: idle, the advance first, then with the power, idle again.
+        val seen = listOf(page(0, 0), page(2, 0), page(2, 33), page(0, 0)).map { it.gsm!!.timingAdvance to it.gsm!!.txDbm }
+        assertEquals(listOf(null to null, 2 to null, 2 to 33, null to null), seen)
+        // Next to the mast the advance is a real 0.
+        assertEquals(0 to 33, page(0, 33).gsm!!.let { it.timingAdvance to it.txDbm })
+        val sim = SimRadio(2, 1, "Test", NetworkMode.GSM, listOf(RadioCell(Rat.GSM, CellRole.PRIMARY, mcc = "520", mnc = "05", arfcn = 22)))
+        val merged = page(2, 33).mergeInto(readingOf(sim)).reading.snapshot.sims.single()
+        assertEquals(2 to 33, merged.diag!!.gsm!!.let { it.timingAdvance to it.txDbm })
+        // The graph takes the power from there.
+        assertEquals(33.0, com.efira.app.modem.sampleOf(1_000L, merged)!!.pusch!!, 0.0)
+        assertNull(page(0, 0).mergeInto(readingOf(sim)).reading.snapshot.sims.single().diag)
     }
 
     @Test
@@ -500,7 +694,7 @@ class SamsungServiceModeTest {
         assertEquals(15, nr.scsKhz)
         // `NR CHBW` is the active BWP's width, not the carrier's.
         assertNull(nr.bandwidthKhz)
-        assertTrue("NR CHBW: 25, BWP ID: 1" in read(ServiceModeScreens.M_NR_SA).unmatched)
+        assertEquals(1, nr.bwp)
         assertEquals(3, nr.ssbIndex)
         assertEquals(-102.0, nr.rsrp!!, 0.0)
         assertEquals(-10.0, nr.rsrq!!, 0.0)
@@ -546,7 +740,7 @@ class SamsungServiceModeTest {
         val r = read(idle)
         assertNull(r.report!!.nr!!.bandwidthKhz)
         assertTrue(r.fields.none { it.startsWith("NR width") })
-        assertTrue("NR CHBW: 10, BWP ID: 0" in r.unmatched)
+        assertEquals(0, r.report!!.nr!!.bwp)
     }
 
     @Test
@@ -626,8 +820,8 @@ class SamsungServiceModeTest {
         assertEquals(211, report.nr!!.pci)
 
         val sim = report.mergeInto(readingOf(nrSaSim(1, pci = 211))).reading.snapshot.sims.single()
-        // Configured only: not a serving cell.
-        assertTrue(sim.secondary.isEmpty())
+        // Configured only: a serving cell without levels.
+        assertEquals(RadioCell(Rat.NR, CellRole.SECONDARY, pci = 395, arfcn = 156_510, band = 28, bandwidthKhz = 10_000), sim.secondary.single())
         val (pcell, s1) = sim.diag!!.nr
         assertEquals(2, sim.diag!!.nr.size)
         assertEquals(true, pcell.pcell)
@@ -659,7 +853,7 @@ class SamsungServiceModeTest {
         assertEquals(listOf(41 to 40_000, 25 to 10_000), add.nrSecondaries.map { it.band to it.bandwidthKhz })
         assertEquals(listOf(507_870 to 307, 389_090 to 844), add.nrSecondaries.map { it.arfcn to it.pci })
         val addSim = add.mergeInto(readingOf(nrSaSim(0, pci = 77, arfcn = 520_110, mcc = "310", mnc = "260"))).reading.snapshot.sims.single()
-        assertTrue(addSim.secondary.isEmpty())
+        assertEquals(listOf(507_870 to 307, 389_090 to 844), addSim.secondary.map { it.arfcn to it.pci })
         assertEquals(3, addSim.diag!!.nr.size)
         assertTrue(addSim.diag!!.nr.drop(1).none { it.goesUp || it.rsrp != null })
 
@@ -682,7 +876,7 @@ class SamsungServiceModeTest {
         // An activated SCell printing the fillers: active, no levels.
         val filler = ServiceModeScreens.S_NR_SA_N41.map { if (it.startsWith("RSRP : -96")) "RSRP : -140  RSRQ: -43" else it }
         val f = read(filler).report!!.nrSecondaries.single()
-        assertTrue(f.active)
+        assertEquals(true, f.active)
         assertNull(f.rsrp)
         assertNull(f.rsrq)
         assertEquals(511_710 to 15, f.arfcn to f.pci)
@@ -893,8 +1087,9 @@ class SamsungServiceModeTest {
         assertEquals(900, pgsm.bandMhz)
         assertEquals(22, pgsm.arfcn)
         assertEquals(-98.0, pgsm.rssiDbm!!, 0.0)
-        // No traffic channel shown: the advance is not the modem's now.
-        assertNull(pgsm.timingAdvance)
+        // Transmitting: the advance is of now.
+        assertEquals(18, pgsm.timingAdvance)
+        assertEquals(33, pgsm.txDbm)
     }
 
     // ── Scheduling rows: read only where the page proves them ───────────────────────────────────────────────────
@@ -983,8 +1178,7 @@ class SamsungServiceModeTest {
         assertEquals(listOf(-81.0, -84.0), scells.map { it.rsrp })
         assertEquals(listOf<Double?>(null, null), scells.map { it.sinr })
         assertEquals(listOf(false, false), scells.map { it.ulConfigured })
-        // No serving cell for a configured SCell, and no LTE CA.
-        assertTrue(sim.secondary.none { it.rat == Rat.LTE })
+        assertEquals(listOf(2850, 3048), sim.secondary.filter { it.rat == Rat.LTE }.map { it.arfcn })
         assertEquals(NetworkMode.NR_NSA, sim.mode)
     }
 
@@ -1006,16 +1200,213 @@ class SamsungServiceModeTest {
         assertEquals(listOf(156_510L, 372_750L), s.map { it.arfcn })
         assertEquals(listOf(649, 905), s.map { it.pci })
         assertEquals(listOf(28, 3), s.map { it.band })
-        assertEquals(listOf<Int?>(null, null), s.map { it.bandwidthMhz })
-        assertEquals(listOf<Double?>(null, null), s.map { it.rsrp })
+        assertEquals(listOf(10, 20), s.map { it.bandwidthMhz })
+        assertEquals(listOf(-94.0 to -14.0, -93.0 to -12.0), s.map { it.rsrp to it.rsrq })
         assertEquals(listOf(false, true), s.map { it.ulConfigured })
         // Its uplink rows name another PCI: the channel is not taken.
         assertEquals(listOf<Long?>(null, null), s.map { it.ulArfcn })
-        assertTrue(sim.secondary.isEmpty())
-        // Activated: a serving cell too.
+        assertEquals(listOf(156_510, 372_750), sim.secondary.map { it.arfcn })
+        // Activated: the same.
         val activated = ServiceModeScreens.E_NR_SA_CA.map { if (it == "[S1]SCellStatus: Deactivated") "[S1]SCellStatus: Activated" else it }
         val withScell = diagOf(activated, nrSaSim(0, pci = 47, arfcn = 628_800))
-        assertEquals(listOf(156_510), withScell.secondary.map { it.arfcn })
+        assertEquals(listOf(156_510, 372_750), withScell.secondary.map { it.arfcn })
+    }
+
+    @Test
+    fun blerAndDrxOnlyWhereTheirUnitsAreKnown() {
+        fun page(vararg changes: Pair<String, String>) = ServiceModeScreens.E_NR_SA_N3_N78.map { row -> changes.firstOrNull { row.startsWith(it.first) }?.second ?: row }
+        fun diag(rows: List<String>, model: String = "SM-S926B") =
+            ServiceModeParser.read(ServiceModeScreen(at, rows), ServiceModeParser.printsKnownUnits(model)).report!!.mergeInto(readingOf(nrSaSim(0, pci = 242))).reading.snapshot.sims.single().diag!!
+        val told = diag(page())
+        assertEquals(listOf(2, null), told.nr.map { it.blerTens })
+        assertNull(told.nr[0].bler)
+        assertEquals(DebugDrx(onDurationMs = 10.0), told.drx)
+        // Kept with the reading.
+        val kept = DiagStats.parse(JSONObject(told.toJson().toString()))
+        assertEquals(told.nr, kept.nr)
+        assertEquals(told.drx, kept.drx)
+        for (model in listOf("SM-S901B", "SM-S721B", "SM-A546B", "")) {
+            val other = diag(page(), model)
+            assertNull(other.nr[0].blerTens)
+            assertNull(other.drx)
+        }
+        for (model in listOf("SM-S921B", "SM-A556B", "SM-A356B")) assertEquals(2, diag(page(), model).nr[0].blerTens)
+        // Without traffic, or a block's layers, the 0 is nobody's.
+        assertNull(diag(page("TP DL" to "TP DL: 0Mbps")).nr[0].blerTens)
+        assertNull(diag(page("numLayer" to "numLayer : 0, DL BLER: 0")).nr[0].blerTens)
+        assertEquals(0, diag(page("numLayer" to "numLayer : 1, DL BLER: 0")).nr[0].blerTens)
+        assertEquals(listOf("< 10 %", "20–29 %", "100 %", "0.4 %"), listOf(0, 2, 10).map { com.efira.app.ui.modem.blerText(told.nr[0].copy(blerTens = it)) } + com.efira.app.ui.modem.blerText(told.nr[0].copy(bler = 0.4)))
+        // No DRX; one that may be 1/32 ms; a long one.
+        fun on(row: String) = diag(page("CDRX" to row)).drx?.onDurationMs
+        assertNull(on("CDRX ON Duration:0/Inactivity:0"))
+        assertNull(on("CDRX OFF"))
+        assertNull(on("CDRX ON Duration:20/Inactivity:"))
+        assertEquals(40.0, on("CDRX ON Duration:40/Inactivity:")!!, 0.0)
+        // Beside LTE.
+        val nsa = ServiceModeParser.read(ServiceModeScreen(at, ServiceModeScreens.E_LTE_NSA_NR_CA.map { if (it.startsWith("numLayer")) "numLayer : 1, DL BLER: 1" else it }), true).report!!
+        assertEquals(1, nsa.nr!!.blerTens)
+    }
+
+    @Test
+    fun exynosNrSaPageUnderLoad() {
+        val r = read(ServiceModeScreens.E_NR_SA_N3_N78)
+        val sim = r.report!!.mergeInto(readingOf(nrSaSim(0, pci = 242))).reading.snapshot.sims.single()
+        val cell = sim.primary!!
+        // The serving levels, not the `SSB RSRP` row's; its SINR is no SS-SINR.
+        assertEquals(listOf(-98.0, -13.0, -70.0, null), listOf(cell.rsrp, cell.rsrq, cell.rssi, cell.sinr))
+        assertTrue("SSB RSRP:-94" in r.unmatched)
+        val (pcell, s1) = sim.diag!!.nr
+        assertEquals(1, pcell.bwp)
+        assertEquals(listOf(11.0, 25.0, 7.0, 14.0), pcell.pdschSinrRx)
+        assertEquals(2.0, pcell.layers!!, 0.0)
+        // `Tx Pwr: 255`: none.
+        assertNull(sim.diag!!.totals!!.nrTxPower)
+        assertEquals(listOf(-122.0, -18.0), listOf(s1.rsrp, s1.rsrq))
+        assertEquals(80, s1.bandwidthMhz)
+        assertEquals(listOf(null, true), listOf(pcell.activated, s1.activated))
+        val scell = sim.secondary.single()
+        assertEquals(RadioCell(Rat.NR, CellRole.SECONDARY, pci = 183, arfcn = 628_800, band = 78, bandwidthKhz = 80_000, rsrp = -122.0, rsrq = -18.0), scell)
+        // Kept with the reading.
+        assertEquals(sim.diag!!.nr, DiagStats.parse(JSONObject(sim.diag!!.toJson().toString())).nr)
+
+        // Two antennas in use; none without data in the second; the levels stay in idle.
+        fun page(vararg changes: Pair<String, String>) = ServiceModeScreens.E_NR_SA_N3_N78.map { row -> changes.firstOrNull { row.startsWith(it.first) }?.second ?: row }
+        fun pcell(vararg changes: Pair<String, String>) = diagOf(page(*changes), nrSaSim(0, pci = 242)).diag!!.nr.first()
+        assertEquals(listOf(7.0, 7.0, null, null), pcell("PDSCH" to "PDSCH_SINR : 7/7/-30/-30").pdschSinrRx)
+        val rest = pcell("TP DL" to "TP DL: 0Mbps", "RRC" to "RRC: IDLE", "CHBW" to "CHBW: 20, BWP: 0, CHUlBW: 20")
+        assertNull(rest.pdschSinrRx)
+        assertEquals(0, rest.bwp)
+        assertEquals(-98.0, rest.rsrp!!, 0.0)
+        // An SCell not measured.
+        val unmeasured = diagOf(page("[S1]SecCellRsRsp" to "[S1]SecCellRsRsp: 0", "[S1]SecCellRsRsq" to "[S1]SecCellRsRsq: 0"), nrSaSim(0, pci = 242))
+        assertEquals(listOf(null, null), unmeasured.secondary.single().let { listOf(it.rsrp, it.rsrq) })
+    }
+
+    @Test
+    fun exynosNsaLegStandsOnce() {
+        // Android has the leg's levels without its cell; the radio lists n3 by the middle of its carrier and n78 by its PCI alone.
+        val carriers = listOf(
+            ShellCarrier(true, Rat.LTE, 154, 100, 1, 20_000), ShellCarrier(false, Rat.LTE, 73, 2_850, 7, 20_000), ShellCarrier(false, Rat.LTE, 137, 6_300, 20, 10_000),
+            ShellCarrier(false, Rat.NR, 242, 373_020, 3, 20_000), ShellCarrier(false, Rat.NR, 183, null, null, null),
+        )
+        val android = lteSim(154, 100, "262", "02").let { sim ->
+            sim.copy(mode = NetworkMode.NR_NSA, cells = sim.cells + RadioCell(Rat.NR, CellRole.SECONDARY, rsrp = -97.0, rsrq = -12.0, sinr = 2.0))
+        }.withCarriers(carriers)
+        val read = read(ServiceModeScreens.E_LTE_NSA_NR_CA).report!!.mergeInto(readingOf(android)).reading.withNrChannels(mapOf(0 to carriers))
+        val sim = read.snapshot.sims.single()
+        val nr = sim.secondary.filter { it.rat == Rat.NR }
+        assertEquals(listOf(372_750 to 242, 628_800 to 183), nr.map { it.arfcn to it.pci })
+        assertEquals(listOf(20_000, 80_000), nr.map { it.bandwidthKhz })
+        assertEquals(listOf(-98.0 to -13.0, -124.0 to -18.0), nr.map { it.rsrp to it.rsrq })
+        assertEquals(2.0, nr[0].sinr!!, 0.0)
+        assertEquals(listOf(2_850, 6_300), sim.secondary.filter { it.rat == Rat.LTE }.map { it.arfcn })
+        val diag = sim.diag!!
+        assertEquals(2, diag.nr.size)
+        assertEquals(listOf(20, 80), diag.nr.map { it.bandwidthMhz })
+        assertEquals(listOf(373_020L, null), diag.nr.map { it.dlArfcn })
+        assertEquals(2.0, diag.nr[0].sinr!!, 0.0)
+        assertEquals("Connected", diag.lteRrcState)
+        assertEquals(listOf(372_750 to 814), sim.cells.filter { it.role == CellRole.NEIGHBOUR && it.rat == Rat.NR }.map { it.arfcn to it.pci })
+        // Known by the page's channel already, and as a neighbour of Android's: still once.
+        val twice = android.copy(cells = android.cells + RadioCell(Rat.NR, CellRole.NEIGHBOUR, pci = 242, arfcn = 372_750, rsrp = -99.0))
+        val once = read(ServiceModeScreens.E_LTE_NSA_NR_CA).report!!.mergeInto(readingOf(twice)).reading.snapshot.sims.single()
+        assertEquals(1, once.cells.count { it.rat == Rat.NR && it.pci == 242 })
+    }
+
+    @Test
+    fun exynosNrCarrierChannelFromTheRadio() {
+        val page = ServiceModeScreens.E_NR_SA_N3_N78
+        fun carrier(arfcn: Int?, pci: Int = 242, primary: Boolean = true) = ShellCarrier(primary, Rat.NR, pci, arfcn, 3, 20_000)
+        fun channel(vararg carriers: ShellCarrier, widthKhz: Int? = 20_000): Pair<Long?, Long?> {
+            val android = nrSaSim(0, pci = 242).let { it.copy(cells = it.cells.map { cell -> cell.copy(bandwidthKhz = widthKhz) }) }
+            val read = read(page).report!!.mergeInto(readingOf(android)).reading.withNrChannels(mapOf(0 to carriers.toList()))
+            val nr = read.snapshot.sims.single().diag!!.nr
+            assertEquals(nr, DiagStats.parse(JSONObject(read.stats.getValue(0))).nr)
+            return nr.first().let { it.dlArfcn to it.uplinkArfcn }
+        }
+        assertEquals(373_020L to 354_020L, channel(carrier(373_020)))
+        // The SSB's own number, another cell's, another carrier's, one outside the width, none.
+        for (other in listOf(carrier(372_750), carrier(373_020, pci = 1), carrier(373_020, primary = false), carrier(375_000), carrier(null))) assertEquals(null to null, channel(other))
+        assertEquals(null to null, channel())
+        // The page has no width of its own: without Android's there is nothing to check the channel by.
+        assertEquals(null to null, channel(carrier(373_020), widthKhz = null))
+    }
+
+    @Test
+    fun lteRrcStateOfEveryLayout() {
+        fun state(rows: List<String>, from: String = "", to: String = "") = read(rows.map { it.replace(from, to) }).report!!.lteRrcState
+        assertEquals("Connected", state(ServiceModeScreens.S_LTE_CA))
+        assertEquals("Idle", state(ServiceModeScreens.S_LTE_CA, "LTE RRC:CONN", "LTE RRC:IDLE"))
+        assertNull(state(ServiceModeScreens.S_LTE_CA, "LTE RRC:CONN", "LTE RRC:--"))
+        assertEquals("Connected", state(ServiceModeScreens.E_LTE_NSA))
+        assertEquals("Idle", state(ServiceModeScreens.E_LTE_NSA, "RRC: CONNECTED", "RRC: IDLE"))
+        // An NR page's own state stays the NR cell's.
+        assertNull(read(ServiceModeScreens.E_NR_SA_N3_N78).report!!.lteRrcState)
+    }
+
+    @Test
+    fun rrcStateFromTheRadioLog() {
+        val log = SamsungRrcLog()
+        fun line(rat: String, state: Int, phone: Int = 0) = "         1798234519.405  1878  1948 D SEM_RILJ: [UNSL]< UNSOL_OEM_RRC_STATE_CHANGED {.rat = $rat, .state = $state} [PHONE$phone]"
+        val sim = nrSaSim(0, pci = 242)
+        fun shown(of: SimRadio = sim) = log.apply(readingOf(of))
+        assertSame(sim, shown().snapshot.sims.single())
+        assertFalse(log.onLine("         1798234519.405  1878  1948 D SEM_RILJ: [UNSL]< UNSOL_OEM_EXECUTE [PHONE0]"))
+        assertTrue(log.onLine(line("NR", 1)))
+        assertEquals("CONNECTED", shown().snapshot.sims.single().diag!!.nrRrcState)
+        assertTrue(shown().stats.getValue(0).contains("CONNECTED"))
+        // Ahead of the menu's page, whose other figures stay.
+        log.onLine(line("NR", 0))
+        val page = diagOf(ServiceModeScreens.E_NR_SA_N3_N78, sim)
+        val told = shown(page).snapshot.sims.single()
+        assertEquals("IDLE", told.diag!!.nrRrcState)
+        assertEquals(page.diag!!.nr, told.diag!!.nr)
+        // Another SIM's, another technology's: not this cell's.
+        log.onLine(line("NR", 1, phone = 1))
+        assertEquals("IDLE", shown().snapshot.sims.single().diag!!.nrRrcState)
+        log.onLine(line("LTE", 1))
+        assertSame(sim, shown().snapshot.sims.single())
+        assertEquals("Connected", shown(lteSim(242, 1_300, "262", "02")).snapshot.sims.single().diag!!.lteRrcState)
+        log.clear()
+        assertFalse(log.known)
+    }
+
+    @Test
+    fun callFromTheImsLog() {
+        val log = SamsungCallLog()
+        fun line(state: String, codec: String, session: Int = 7) = log.onLine(
+            "         1798237493.671  2218  2621 I ImsCallSessionEventHandler: onImsCallEventHandler, CallStateEvent [sessionId=$session, state=$state, peer=xxxxx, " +
+                "mSipErrorCode=0 - , Params=CallParams [mPLettering=null, mModifySupported=null, mAudioCodec=$codec, mNumberPlus=null, mCallState=8, mVcrtLocalTone=false]]",
+        )
+        val sim = nrSaSim(0, pci = 242)
+        fun shown(of: SimRadio = sim, calling: Set<Int> = setOf(0)) = log.apply(readingOf(of), calling)
+        fun codecs() = shown().snapshot.sims.single().diag?.speech
+        assertFalse(log.onLine("         1798237493.671  2218  2621 I ImsCallSessionEventHandler: onImsCallEventHandler, ModifyCallEvent [sessionId=7]"))
+        // Before there is sound the codec is only offered.
+        for (state in listOf("CALLING", "TRYING", "SESSIONPROGRESS")) assertTrue(line(state, "EVS-SWB"))
+        assertFalse(log.known)
+        assertSame(sim, shown().snapshot.sims.single())
+        line("EARLY_MEDIA_START", "AMR-NB")
+        assertEquals(SpeechCodecs("AMR", "AMR"), codecs())
+        line("ESTABLISHED", "AMR-WB")
+        assertEquals(SpeechCodecs("AMR-WB", "AMR-WB"), codecs())
+        assertEquals(true, shown().snapshot.sims.single().diag!!.callLink!!.outgoing)
+        assertTrue(shown().stats.getValue(0).contains("AMR-WB"))
+        // A codec of no known name is left out, the call stays.
+        line("ESTABLISHED", "")
+        assertEquals(SpeechCodecs(null, null), codecs())
+        // The menu has the rate too, and no direction; the other SIM has no call.
+        val menu = sim.copy(diag = com.efira.app.modem.qc.DiagStats(1_000L, emptyList(), speech = SpeechCodecs("AMR 12.2", "AMR 12.2"), ratesMeasured = false))
+        assertEquals(menu.diag!!.copy(callLink = com.efira.app.modem.CallLink(null, null, null, outgoing = true)), shown(menu).snapshot.sims.single().diag)
+        assertSame(sim, shown(calling = setOf(1)).snapshot.sims.single())
+        // A second call with another codec.
+        line("ESTABLISHED", "EVS-SWB")
+        line("ESTABLISHED", "AMR-WB", session = 8)
+        assertEquals(SpeechCodecs(null, null), codecs())
+        line("ENDED", "AMR-WB", session = 8)
+        assertEquals(SpeechCodecs("EVS-SWB", "EVS-SWB"), codecs())
+        line("ENDED", "EVS-SWB")
+        assertFalse(log.known)
     }
 
     @Test
@@ -1060,9 +1451,9 @@ class SamsungServiceModeTest {
         // -44 / -3 together is no measurement; an RSRQ of 655386 none either: nothing of those rows.
         assertEquals(listOf(-121.0, -125.0, null, null, null), scells.map { it.rsrp })
         assertEquals(listOf(-20.0, -12.0, null, null, null), scells.map { it.rsrq })
-        assertEquals(listOf(13.1, 12.9, null, null, null), scells.map { it.sinr })
+        assertTrue(scells.all { it.sinr == null })
         assertEquals(listOf(false, false, false, false, false), scells.map { it.ulConfigured })
-        assertTrue(sim.secondary.none { it.rat == Rat.LTE })
+        assertEquals(scells.map { it.earfcn!!.toInt() }, sim.secondary.filter { it.rat == Rat.LTE }.map { it.arfcn })
         // Neither BLER nor scheduling is read; both stay in the capture.
         assertNull(sim.diag!!.nr.single().bler)
         assertTrue("NR_BLER: 9.05" in r.unmatched && "NR_DL Scheduling: 70.95" in r.unmatched)
@@ -1076,7 +1467,7 @@ class SamsungServiceModeTest {
         assertEquals(true, s1.ulConfigured)
         assertEquals(18_497L, s1.ulEarfcn)
         assertEquals(-115.0, s1.rsrp!!, 0.0)
-        // SNR 0.0 under `CA-Add` is no measurement.
+        // The SNR under `CA-Add` is no measurement.
         assertNull(s1.sinr)
         // The PCell's own uplink channel is not on the page.
         assertNull(sim.diag!!.carriers.single { it.slot == 0 }.ulEarfcn)

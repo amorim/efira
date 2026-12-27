@@ -51,16 +51,18 @@ internal fun pageSetOf(source: SourceKind?, sim: ResolvedSim, l1: Boolean = fals
 }
 
 /** Returns the default pages and order for [set]. Pages fed by modem diagnostics need root (or [l1]). */
-internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false): List<ModemPage> {
+internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false, signalling: Boolean = false): List<ModemPage> {
     val rooted = source?.rooted == true
-    // Carrier figures without root ([l1]) come without signalling or Dedicated Mode data, and without random accesses:
-    // their page holds the call alone, while one is up ([ShownRows.missing]). Without root, sessions and data metrics
-    // come from Android's APIs (more via Shizuku).
-    if (!rooted && l1) return defaultPages(SourceKind.MEDIATEK, set) - setOf(ModemPage.SIGNALLING, ModemPage.DEDICATED)
+    // Carrier figures without root ([l1]) come mostly without Dedicated Mode data and without random accesses: their page then
+    // holds the call alone, while one is up ([ShownRows.missing]). Signalling shows when a log reader supplies its messages.
+    // Without root, sessions and data metrics come from Android's APIs (more via Shizuku).
+    if (!rooted && l1) return defaultPages(SourceKind.MEDIATEK, set) - setOfNotNull(ModemPage.SIGNALLING.takeUnless { signalling })
     if (!rooted) {
         val linked = source == SourceKind.SHIZUKU || source == SourceKind.ANDROID
         return listOfNotNull(
-            ModemPage.SESSIONS.takeIf { linked }, ModemPage.GRAPH, ModemPage.CELLS, ModemPage.GNSS, ModemPage.CONFIG, ModemPage.DATA.takeIf { linked }, ModemPage.EVENTS,
+            // A call's codec may come through Shizuku without carrier figures.
+            ModemPage.RACH.takeIf { source == SourceKind.SHIZUKU }, ModemPage.SESSIONS.takeIf { linked }, ModemPage.GRAPH, ModemPage.CELLS, ModemPage.GNSS, ModemPage.CONFIG, ModemPage.DATA.takeIf { linked },
+            ModemPage.SIGNALLING.takeIf { signalling }, ModemPage.EVENTS,
         ) - HIDDEN_PAGES
     }
     val all = when (set) {
@@ -97,13 +99,17 @@ internal fun defaultPages(source: SourceKind?, set: PageSet, l1: Boolean = false
 /** Pages kept in the code but left out of the pager. */
 private val HIDDEN_PAGES = setOf(ModemPage.CARRIERS, ModemPage.GNSS)
 
-/** Pages that need no serving cell: all the pager shows while there is none and none kept. */
-internal val UNSERVED_PAGES = setOf(ModemPage.CELLS, ModemPage.SIGNALLING, ModemPage.EVENTS)
+/** Pages that need no serving cell. */
+private val UNSERVED_PAGES = setOf(ModemPage.CELLS, ModemPage.SIGNALLING, ModemPage.EVENTS)
+
+/** Those of [pages] the pager shows without a serving cell, now or kept; the call's too while one is up ([calling]): over Wi-Fi it needs no cell. */
+internal fun unservedPages(pages: List<ModemPage>, calling: Boolean): List<ModemPage> =
+    pages.filter { it in UNSERVED_PAGES || calling && it == ModemPage.RACH }
 
 /** Returns the pages for the SIM's mode, in the saved order for that mode or the default; none of [without]. */
-internal fun pagesFor(source: SourceKind?, sim: ResolvedSim, l1: Boolean, orders: PageOrders, without: Set<ModemPage> = emptySet()): List<ModemPage> {
+internal fun pagesFor(source: SourceKind?, sim: ResolvedSim, l1: Boolean, orders: PageOrders, without: Set<ModemPage> = emptySet(), signalling: Boolean = false): List<ModemPage> {
     val set = pageSetOf(source, sim, l1)
-    return ordered(defaultPages(source, set, l1) - without, orders.of(set))
+    return ordered(defaultPages(source, set, l1, signalling) - without, orders.of(set))
 }
 
 /**
@@ -172,7 +178,7 @@ internal class PageOrders private constructor(private val orders: Map<PageSet, L
     }
 }
 
-internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): String {
+internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?, accessed: Boolean = false): String {
     val plain = set == PageSet.PLAIN
     // Without root (MediaTek L1 included), sessions and traffic come from Android and carry no mode.
     val android = source == SourceKind.ANDROID || source == SourceKind.SHIZUKU
@@ -187,8 +193,8 @@ internal fun pageTitle(page: ModemPage, set: PageSet, source: SourceKind?): Stri
     }
     return when (page) {
         ModemPage.GRAPH -> if (plain) "Cell Graphing" else "$mode Cell Graphing"
-        // Without root it holds the call alone.
-        ModemPage.RACH -> if (android) (if (set == PageSet.SA) "VoNR Analysis" else "VxLTE Analysis") else when (set) {
+        // Without root it holds the call alone, unless random access was read ([accessed]).
+        ModemPage.RACH -> if (android && !accessed) (if (set == PageSet.SA) "VoNR Analysis" else "VxLTE Analysis") else when (set) {
             PageSet.SA -> "SA Access Channel"
             PageSet.NSA -> "NSA Access Channel"
             PageSet.GSM -> "GSM RACH Analysis"

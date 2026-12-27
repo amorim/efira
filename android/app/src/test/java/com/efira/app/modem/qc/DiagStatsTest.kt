@@ -7,6 +7,40 @@ import org.junit.Test
 
 /** The helper's `stats` reply as the app reads it: the Efira-specific fields. */
 class DiagStatsTest {
+    private fun legs(lte: String, nr: String) = DiagStats.parse(
+        JSONObject("""{"ms":1000,"carriers":[],"nr":[{"cc":0,"pcell":true,"arfcn":650688,"pci":305}],"layers":{"lte":$lte,"nr":$nr}}"""),
+    ).let { it.ltePdcpDown to it.nrPdcpDown }
+
+    @Test
+    fun splitBearerPdcpByLeg() {
+        // MAC, RLC, PDCP, each DL and UL. The split bearer's PDCP is NR's figure and carries both legs' RLC.
+        val (lte, nr) = legs("[179.19,null,174.49,null,0.0,null]", "[1367.21,null,1362.49,null,1537.77,null]")
+        assertEquals(174.58, lte!!, 0.01)
+        assertEquals(1363.19, nr!!, 0.01)
+        // Nearly all of it over LTE.
+        val (most, rest) = legs("[260.0,null,258.71,null,0.0,null]", "[29.0,null,28.33,null,286.75,null]")
+        assertEquals(258.45, most!!, 0.01)
+        assertEquals(28.30, rest!!, 0.01)
+        assertEquals(0.0 to 0.0, legs("[0.0,null,0.0,null,0.0,null]", "[0.0,null,0.0,null,0.0,null]"))
+        assertEquals(0.0 to 537.0, legs("[0.0,null,0.0,null,0.0,null]", "[546.38,null,538.12,null,537.0,null]"))
+        // LTE's own bearer (a call) beside an idle NR leg.
+        assertEquals(0.03 to 0.0, legs("[0.04,null,0.035,null,0.03,null]", "[0.0,null,0.0,null,0.0,null]"))
+        // MediaTek's LTE figure is the IP rate of both legs.
+        val (part, other) = legs("[90.0,null,84.97,null,371.22,null]", "[290.0,null,282.53,null,371.22,null]")
+        assertEquals(85.83, part!!, 0.01)
+        assertEquals(285.39, other!!, 0.01)
+    }
+
+    @Test
+    fun pdcpByLegWithoutOneOfTheCounters() {
+        assertEquals(86.0 to 644.0, legs("[90.0,null,86.0,null,0.0,null]", "[650.0,null,null,null,730.0,null]"))
+        assertEquals(30.0 to 200.0, legs("[31.0,null,null,null,0.0,null]", "[210.0,null,200.0,null,230.0,null]"))
+        assertEquals(null to null, legs("[31.0,null,null,null,0.0,null]", "[210.0,null,null,null,230.0,null]"))
+        assertEquals(null to null, legs("[110.0,null,108.0,null,0.0,null]", "[210.0,null,200.0,null,null,null]"))
+        // PDCP counted a window in which neither RLC was logged.
+        assertEquals(null to null, legs("[0.0,null,0.0,null,0.0,null]", "[0.0,null,0.0,null,28.0,null]"))
+    }
+
     @Test
     fun whatThePhoneReportedOfTheChannel() {
         val stats = DiagStats.parse(

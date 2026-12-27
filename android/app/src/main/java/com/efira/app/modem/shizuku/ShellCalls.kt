@@ -38,6 +38,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.lang.reflect.Method
 
+/** The phone's own identifiers for a SIM's radio, read as the shell user through telephony. */
+data class DeviceIdentity(val imei: String? = null, val imeisv: String? = null)
+
 /**
  * Telephony methods apps may not call (network scan, SIM files, modem activity), called as the shell user through
  * Shizuku's binder. Android checks the caller's package against its user, which for Shizuku is the shell (or root).
@@ -112,6 +115,30 @@ internal object ShellCalls {
         val answer = transmit.callOn(telephony(gate), subId, channel, cla, instruction, p1, p2, p3, data) as? String ?: return null
         if (answer.length % 2 != 0) return null
         return runCatching { ByteArray(answer.length / 2) { answer.substring(it * 2, it * 2 + 2).toInt(16).toByte() } }.getOrNull()
+    }
+
+    /**
+     * The phone's IMEI and IMEISV for the SIM in [slot] ([subId]); nulls where this Android refuses or lacks the call.
+     * The shell user's carrier privileges let telephony answer; a normal app gets neither.
+     */
+    fun deviceIdentity(subId: Int, slot: Int, gate: Gate = ShizukuGate): DeviceIdentity {
+        if (gate === ShizukuGate && !available) throw IOException("Shizuku is not running or has not allowed the app")
+        val subtitle = "com.android.internal.telephony.IPhoneSubInfo"
+        val service = gate.binder("iphonesubinfo")?.asHidden(subtitle) ?: throw IOException("the phone has no iphonesubinfo service")
+        val remote = Remote(service, gate::caller)
+        fun text(name: String, vararg args: Any?): String? = runCatching {
+            (remote.call(name, *args) as? String)?.trim()?.takeIf { it.isNotEmpty() && it != "null" && it.any(Char::isDigit) }
+        }.getOrNull()
+        val imei = text("getImeiForSubscriber", subId) ?: text("getDeviceIdForPhone", slot) ?: text("getDeviceId") ?: text("getDeviceIdForPhone", subId)
+        val svn = text("getDeviceSvnUsingSubId", subId) ?: text("getDeviceSvn")
+        // Some radios answer the SVN alone ("21"): IMEISV is the IMEI's first 14 digits and those two.
+        val imeisv = when {
+            svn == null -> null
+            svn.length >= 15 -> svn
+            imei != null && svn.length <= 3 -> imei.take(14) + svn.padStart(2, '0')
+            else -> null
+        }
+        return DeviceIdentity(imei, imeisv)
     }
 
     // ── IMS ─────────────────────────────────────────────────────────────
@@ -197,6 +224,25 @@ internal object ShellCalls {
         withContext(Dispatchers.IO) { request.callOn(telephony(), receiver) }
         return withTimeoutOrNull(ACTIVITY_TIMEOUT_MS) { answer.await() }
     }
+
+    // ── Cells at an interval ────────────────────────────────────────────
+
+    /** Whether telephony takes the SIM along with the interval; before, only the default SIM's modem could be told. */
+    val cellRateBySim: Boolean get() = method(CELL_RATE, 2) != null
+
+    /** Tells the modem of [subId] to send its cells every [ms] by itself; Int.MAX_VALUE ends that. */
+    fun cellRate(subId: Int, ms: Int) {
+        val service = telephony()
+        val bySim = method(CELL_RATE, 2)
+        if (bySim != null) bySim.callOn(service, ms, subId)
+        else (method(CELL_RATE, 1) ?: throw NoSuchCall("$INTERFACE.$CELL_RATE")).callOn(service, ms)
+    }
+
+    /** [cellRate] as a shell command, for when this app is gone. */
+    fun cellRateCommand(subId: Int, ms: Int): String =
+        "service call phone ${Hidden.number(INTERFACE, CELL_RATE)} i32 $ms" + if (cellRateBySim) " i32 $subId" else ""
+
+    private const val CELL_RATE = "setCellInfoListRate"
 
     // ── A network scan ──────────────────────────────────────────────────
 

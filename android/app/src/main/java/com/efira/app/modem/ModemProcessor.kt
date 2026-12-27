@@ -45,6 +45,12 @@ class ModemProcessor(
         val frames: Map<Int, NrFrame>? = null,
         /** Each SIM's 3G RRC state, last connection request and cell uplink parameters. */
         val umts: Map<Int, UmtsCellInfo>? = null,
+        /** What each SIM's NB-IoT cell broadcasts, its satellite included. */
+        val nbiot: Map<Int, NbiotCellInfo>? = null,
+        /** What LTE and NR cells broadcast about using them (by CellRulesTracker.keyOf): only the cells with news. */
+        val rules: Map<String, CellRules>? = null,
+        /** Each SIM's registration and protection by technology. */
+        val terms: Map<Int, Map<CoreDomain, NetworkTerms>>? = null,
     )
 
     /**
@@ -70,6 +76,9 @@ class ModemProcessor(
     private val frames = NrFrameTracker(::decodeOnce)
     private val gsm = GsmBroadcastTracker()
     private val umts = UmtsCellTracker(::decodeOnce)
+    private val cellRules = CellRulesTracker(::decodeOnce)
+    private val terms = NetworkTermsTracker(::decodeOnce)
+    private val nbiot = NbiotCellTracker(::decodeOnce)
     /**
      * Broadcast and site-carrier messages whose log doesn't name their cell (Shannon). They wait for the SIM's next reading and take
      * its serving LTE cell: the reading after them, not before, since a cell's broadcast is read right after the phone
@@ -120,14 +129,18 @@ class ModemProcessor(
         var configured = portsMoved.also { portsMoved = false }
         var heard = false
         var umtsTold = false
+        var nbiotTold = false
         var asked = false
         var made = false
         var framed = false
+        var ruled = false
+        var termed = false
         turns.ahead(fresh)
         val marked = fresh.flatMap { log ->
             if (log is L3Message && broadcast.on(log)) told = true
             if (log is L3Message && gsm.on(log)) heard = true
             if (log is L3Message && umts.on(log)) umtsTold = true
+            if (log is L3Message && nbiot.on(log)) nbiotTold = true
             if (log is L3Message && csi.on(log)) configured = true
             if (log is L3Message && capabilities.on(log)) asked = true
             if (log is L3Message && vendors.on(log)) made = true
@@ -150,6 +163,8 @@ class ModemProcessor(
             // A block that ends in this message says its facts here.
             val whole = if (joined.isEmpty()) message else message.with(null, null, emptyList(), joined)
             val found = runCatching { facts.of(whole, ::decodeOnce) }.getOrDefault(emptyList())
+            if (cellRules.on(message, found)) ruled = true
+            if (terms.on(message)) termed = true
             if (summary == null && found.isEmpty() && joined.isEmpty()) message else message.with(summary?.inside, summary?.detail, found, joined)
         }
         val linkStats = fresh.filterIsInstance<com.efira.app.modem.qc.ShellStatsLog>()
@@ -173,8 +188,16 @@ class ModemProcessor(
             if (configured) csi.snapshot() else null, if (heard) gsm.snapshot() else null, if (linkStats.isNotEmpty()) HashMap(shell) else null,
             if (fromAndroid) HashMap(androidSides) else null, if (asked) capabilities.snapshot() else null,
             if (made) vendors.snapshot() else null, if (framed) frames.snapshot() else null, if (umtsTold) umts.snapshot() else null,
+            if (nbiotTold) nbiot.snapshot() else null,
+            rules = if (ruled) cellRules.changes() else null, terms = if (termed) terms.snapshot() else null,
         )
     }
+
+    /** A log begins on a processor already in use, after [known]. */
+    fun logBegan() = sessions.logBegan()
+
+    /** Of one NB-IoT cell's broadcasts, in order, those its [NbiotCellInfo] comes from. */
+    fun nbiotTold(messages: List<L3Message>): List<L3Message> = NbiotCellTracker.telling(messages, decoder::decode)
 
     /**
      * What earlier logs told of cells (each under its own key) and of each SIM's bands, for a session starting on a
@@ -188,6 +211,8 @@ class ModemProcessor(
             emptyList(), emptyList(), rach = null, sessions = null, prefixes = broadcast.uplinkPrefixes().told(), carriers = siteCarriers.carriers().told(),
             bands = capabilities.snapshot().told(), vendors = vendors.snapshot().told(),
             frames = frames.snapshot().mapValues { (_, frame) -> frame.withoutDedicated().copy(upperLayer = null) }.told(),
+            rules = cellRules.snapshot().told(),
+            nbiot = nbiot.snapshot().told(),
         )
     }
 
@@ -201,6 +226,11 @@ class ModemProcessor(
 
     private fun reading(snapshot: RadioSnapshot): List<ModemEvent> = snapshot.sims.flatMap { sim ->
         if (gnbLengths != null) learnNcis(sim, gnbLengths)
+        when (sim.mode) {
+            NetworkMode.NR_SA -> turns.serving(sim.slot, nr = true)
+            NetworkMode.LTE, NetworkMode.LTE_CA, NetworkMode.NR_NSA -> turns.serving(sim.slot, nr = false)
+            else -> Unit
+        }
         sim.diag?.let { diag ->
             val pcell = diag.nr.firstOrNull { it.pcell != false }
             if (csi.serving(sim.slot, sim.mode, pcell?.let { it.pci to it.arfcn })) portsMoved = true
@@ -217,9 +247,10 @@ class ModemProcessor(
                 }
             }
         }
-        // Only signalling tells idle from connected, and only root can read it.
-        val connected = if (snapshot.source.rooted) turns.connected(sim.slot) else null
-        ModemEvents.between(before.put(sim.subscriptionId, sim), sim, snapshot.takenAt, connected, snapshot.source.rooted, turns.reported(sim.slot)) {
+        // Only signalling tells idle from connected: read with root, or as the shell user where the modem's log is.
+        val signalled = snapshot.source.shownAs?.rooted == true || turns.signalled(sim.slot, snapshot.takenAt)
+        val connected = if (signalled) turns.connected(sim.slot) else null
+        ModemEvents.between(before.put(sim.subscriptionId, sim), sim, snapshot.takenAt, connected, signalled, turns.reported(sim.slot)) {
             turns.named(sim.slot, it, snapshot.takenAt)
         }
     }

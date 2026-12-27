@@ -7,6 +7,7 @@ import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.nrArfcnMhz
+import com.efira.app.modem.nrGscn
 import com.efira.app.modem.ordered
 
 /*
@@ -46,6 +47,9 @@ internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?): SimRadio {
         cells[cells.indexOf(serving)] = serving.copy(bandwidthKhz = serving.bandwidthKhz ?: own.bandwidthKhz, band = serving.band ?: own.band, arfcn = serving.arfcn ?: own.arfcn)
     }
     val listsLte = serving.rat == Rat.LTE && cells.any { it.role == CellRole.SECONDARY && it.rat == Rat.LTE }
+    // Beside LTE Android can have the leg's levels alone, without its cell. Of several NR carriers nothing tells the leg's
+    // primary: it is not always the first (Exynos 5400).
+    val leg = if (serving.rat == Rat.LTE) carriers.singleOrNull { !it.primary && it.rat == Rat.NR }?.takeIf { it.pci != null } else null
     val taken = HashSet<Int>()
     for (carrier in carriers) {
         if (carrier.primary) continue
@@ -58,9 +62,15 @@ internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?): SimRadio {
         }
             // A carrier with only a width: match an unclaimed secondary cell from Android's list.
             ?: if (carrier.pci == null) cells.indices.firstOrNull { it !in taken && cells[it].role == CellRole.SECONDARY && cells[it].rat == rat } else null
+            ?: if (carrier === leg) cells.indices.firstOrNull { it !in taken && cells[it].role == CellRole.SECONDARY && cells[it].rat == Rat.NR && cells[it].pci == null && cells[it].arfcn == null } else null
         if (known != null) {
             val cell = cells[known]
-            cells[known] = cell.copy(role = CellRole.SECONDARY, arfcn = cell.arfcn ?: carrier.arfcn, band = cell.band ?: carrier.band, bandwidthKhz = cell.bandwidthKhz ?: carrier.bandwidthKhz)
+            // A cell goes by its SSB's channel: the carrier's middle is off the SSB raster (TS 38.104 5.4.3.1).
+            val channel = carrier.arfcn?.takeIf { cell.rat != Rat.NR || cell.pci != null || carrier.pci == null || nrGscn(it) != null }
+            cells[known] = cell.copy(
+                role = CellRole.SECONDARY, pci = cell.pci ?: carrier.pci, arfcn = cell.arfcn ?: channel, band = cell.band ?: carrier.band,
+                bandwidthKhz = cell.bandwidthKhz ?: carrier.bandwidthKhz,
+            )
             taken += known
         } else if (!listed) {
             cells += RadioCell(rat = rat, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn, band = carrier.band, bandwidthKhz = carrier.bandwidthKhz)
@@ -335,8 +345,13 @@ object RegistryDump {
                     .copy(apn = apn.trim().takeIf { it.isNotEmpty() && it != "null" }, types = types.split('|', ',').map { it.trim() }.filter { it in KNOWN_TYPES })
             }.toList()
         }
+        // A connection moved to Wi-Fi stays listed on the cellular side too, for as long as it is there: one id and interface,
+        // connected on one side and in handover on the other.
+        val held = found.filter { it.state == "CONNECTED" && it.id >= 0 && it.iface != null }.map { it.id to it.iface }.toSet()
         // Android 11 lists a connection once per APN type.
-        return found.filter { it.state != "DISCONNECTED" || it.failCause != null }.distinctBy { listOf(it.apn, it.iface, it.state, it.failCause) }
+        return found.filter { it.state != "DISCONNECTED" || it.failCause != null }
+            .filterNot { it.state.startsWith("HANDOVER") && (it.id to it.iface) in held }
+            .distinctBy { listOf(it.apn, it.iface, it.state, it.failCause) }
     }
 
     private val KNOWN_TYPES = setOf("default", "mms", "supl", "dun", "hipri", "fota", "ims", "cbs", "ia", "emergency", "mcx", "xcap", "vsim", "bip", "enterprise", "rcs")
@@ -494,6 +509,12 @@ object RadioLog {
 
     /** The same plus MediaTek rild's AT-tagged lines: AT commands and the modem's answers. */
     val COMMAND_WITH_AT = arrayOf("logcat", "-b", "radio", "-v", "epoch", "-T", "1", "RILJ:D", "AT:I", "*:S")
+
+    /** The same plus Samsung telephony's own lines ([SamsungRrcLog]) and, in the main log, its IMS service's and sound engine's ([SamsungCallLog]). */
+    val COMMAND_WITH_SAMSUNG = arrayOf(
+        "logcat", "-b", "radio", "-b", "main", "-v", "epoch", "-T", "1", "RILJ:D", "SEM_RILJ:D", "${SamsungCallLog.NAME}:I",
+        *SamsungCallLog.ENGINE.map { "$it:I" }.toTypedArray(), "*:S",
+    )
 
     // "         1794955750.744  3011  3159 D RILJ    :  [0][1800]< GET_CELL_INFO_LIST […] [SUB0]": the leading phone
     // index is Qualcomm's addition; the trailing tag is [PHONE0] in AOSP and [SUB0] in Qualcomm's code.

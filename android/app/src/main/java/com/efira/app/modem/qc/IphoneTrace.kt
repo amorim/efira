@@ -166,8 +166,7 @@ object IphoneTrace {
     private const val SIP_NUMBERS = 1L shl 41
 
     /**
-     * Turns a line `T <sim> <ms> <1 from the phone, 0 to it> <text in hex>` into the modem's IMS SIP log (0x156E,
-     * version 1, as L3.imsSip reads it: direction at 1, no Call-ID, text length at 4 and 6, text from 16).
+     * Turns a line `T <sim> <ms> <1 from the phone, 0 to it> <text in hex>` into the modem's IMS SIP log ([L3.sipLog]).
      */
     internal fun sip(line: String, number: Long): QcLogRaw? {
         val parts = line.split(' ', limit = 5)
@@ -175,14 +174,7 @@ object IphoneTrace {
         val sim = parts[1].toIntOrNull()?.takeIf { it in 1..2 } ?: return null
         val at = parts[2].toLongOrNull()?.takeIf { it > 0 } ?: return null
         val text = runCatching { hexToBytes(parts[4]) }.getOrNull()?.takeIf { it.isNotEmpty() && it.size <= 0xFFFF } ?: return null
-        val head = ByteArray(16)
-        head[0] = 1
-        head[1] = if (parts[3] == "1") 1 else 0
-        for (at2 in intArrayOf(4, 6)) {
-            head[at2] = (text.size and 0xFF).toByte()
-            head[at2 + 1] = (text.size shr 8).toByte()
-        }
-        return QcLogRaw(number, at, sim, L3.IMS_SIP, head + text)
+        return L3.sipLog(number, at, sim, parts[3] == "1", text)
     }
 
     /** Oldest fix before the first reading that still places it, the same limit as the map's. */
@@ -370,10 +362,15 @@ object IphoneTrace {
         val message = QcDecode.log(log, stream) as? L3Message ?: return null
         if (message.channel != "BCCH-DL-SCH" || message.line?.startsWith("SIB1") != true) return null
         val cell = NrCellId((message.arfcn ?: return null).toLong(), message.pci ?: return null)
+        cell to (nrSib1(message, decoder) ?: return null)
+    }.getOrNull()
+
+    /** The same of a [message] already told apart, of any modem; null for one that is no SIB1 or does not decode. */
+    fun nrSib1(message: L3Message, decoder: MessageDecoder): Named? = runCatching {
         val tree = decoder.decode(message) ?: return null
         val id = NciSplit.ofSib1(tree).firstOrNull() ?: return null
         val tac = tree.find("plmn-IdentityInfoList")?.children?.firstOrNull()?.children?.lastOrNull { it.name == "trackingAreaCode" }?.value
-        cell to Named(id.nci, tac?.let(::bitString), NasPlmn(id.mcc, id.mnc), null)
+        Named(id.nci, tac?.let(::bitString), NasPlmn(id.mcc, id.mnc), null)
     }.getOrNull()
 
     /** A BIT STRING as the decoder writes it — '0101…'B, or hex and «(n bits)» — as a number; null when neither. */
@@ -389,11 +386,13 @@ object IphoneTrace {
      * ones. Where it doesn't, SA is NR with a primary cell of its own and no LTE carrier with a level (in NSA the anchor
      * is measured; an NR leg named by its serving cell info there must not lose it). LTE's carriers none of which is in use
      * (no level, nothing sent or received, no channel report) go in SA with no NR carrier heard, and by [lteLeft].
+     * An NSA leg by the configuration alone goes too ([legWithoutLte]).
      */
     fun served(json: String): String {
-        if ("\"carriers\":[]" in json) return json
+        if ("\"carriers\":[]" in json && "\"nr_mode\":\"NSA\"" !in json) return json
         val stats = runCatching { JSONObject(json) }.getOrNull() ?: return json
         val nr = stats.optJSONArray("nr") ?: JSONArray()
+        if (legWithoutLte(stats, nr)) return stats.put("nr", JSONArray()).toString()
         val carriers = stats.optJSONArray("carriers")?.takeIf { it.length() > 0 } ?: return json
         val measured = carriers.objects().any { it.opt("rsrp") is Number }
         val used = measured || carriers.objects().any { it.optInt("tb") > 0 || it.has("ul_mbps") || it.has("ul_rbs") || it.has("rank") }
@@ -405,6 +404,18 @@ object IphoneTrace {
         } ?: "carriers".takeIf { !used && nr.length() == 0 && lteLeft(stats) } ?: return json
         return stats.put(gone, JSONArray()).toString()
     }
+
+    /**
+     * Whether NR is an NSA leg known by its configuration alone, with no LTE carrier to stand beside: what a modem kept from
+     * before the recording has the signalling and no measurements, and alone the leg would pass for SA. With a level it
+     * stays: the phone went on to NR alone and the configuration that says so has not come yet.
+     */
+    private fun legWithoutLte(stats: JSONObject, nr: JSONArray): Boolean =
+        stats.optString("nr_mode") == "NSA" && nr.length() > 0 &&
+            stats.optJSONArray("carriers")?.objects().orEmpty().none { it.has("earfcn") && it.has("pci") } &&
+            nr.objects().none { leg -> LEVELS.any { leg.opt(it) is Number } }
+
+    private val LEVELS = listOf("rsrp", "rsrq", "sinr")
 
     /**
      * Whether the phone is off LTE though the helper still has its carriers, which it keeps as last configured: the modem is
@@ -470,12 +481,13 @@ object IphoneTrace {
             val earfcn = carrier.earfcn!!.toInt()
             val primary = carrier.slot == 0
             val known = named[LteCellId(carrier.earfcn!!, carrier.pci!!)]
+            val mhz = carrier.bandwidthMhz ?: known?.bandwidthMhz
             cells += RadioCell(
                 rat = Rat.LTE, role = if (primary) CellRole.PRIMARY else CellRole.SECONDARY,
                 mcc = known?.network?.mcc, mnc = known?.network?.mnc, tac = known?.tac, cellId = known?.cellId,
                 pci = carrier.pci, arfcn = earfcn, band = carrier.band ?: lteBandForEarfcn(earfcn),
-                bandwidthKhz = (carrier.bandwidthMhz ?: known?.bandwidthMhz)?.let { (it * 1000).roundToInt() },
-                rsrp = carrier.rsrp, rsrq = carrier.rsrq, sinr = carrier.sinr,
+                bandwidthKhz = mhz?.let { (it * 1000).roundToInt() },
+                rsrp = carrier.rsrp, rsrq = carrier.rsrq, rssi = com.efira.app.modem.rssiOf(carrier.rsrp, carrier.rsrq, mhz), sinr = carrier.sinr,
                 cqi = carrier.cqi0?.roundToInt(),
                 timingAdvance = stats.lteTimingAdvance.takeIf { primary },
             )

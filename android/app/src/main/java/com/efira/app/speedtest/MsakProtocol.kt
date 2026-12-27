@@ -343,7 +343,7 @@ internal class ServerTally {
  */
 internal class WebSocketStream private constructor(private val socket: Socket, private val input: InputStream, private val output: OutputStream) : Closeable {
     private val writing = Any()
-    private val scratch = ByteArray(READ_BYTES)
+    private val scratch = ByteArray(SOCKET_READ_BYTES)
     private val key = ByteArray(4)
 
     /** The server sent its close (or the connection ended). */
@@ -498,8 +498,7 @@ internal class WebSocketStream private constructor(private val socket: Socket, p
         private const val CONNECT_MS = 10_000
         private const val READ_MS = 15_000
 
-        /** Binary data is read in pieces of this many bytes at most, and written in pieces of [PIECE]. */
-        private const val READ_BYTES = 256 * 1024
+        /** Binary data is written in pieces of this many bytes, and read in pieces of [SOCKET_READ_BYTES] at most. */
         private const val PIECE = 64 * 1024
         private const val BUFFER = 64 * 1024
 

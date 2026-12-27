@@ -92,6 +92,10 @@ object QcDecode {
             if (stream?.repeated(raw) == true) return null
             return com.efira.app.modem.sec.SdmDecode.log(raw, shannon ?: com.efira.app.modem.sec.SdmState())?.takeUnless { stream?.twinned(it) == true }
         }
+        if (raw.code == com.efira.app.modem.sec.SdmRaw.CLOCK) {
+            shannon?.let { com.efira.app.modem.sec.SdmDecode.clock(raw, it) }
+            return null
+        }
         val whole = if (stream != null) stream.next(raw) ?: return null else raw
         return (L3.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload) ?: RachLogs.parse(whole.number, whole.at, whole.sim, whole.code, whole.payload))
             ?.takeUnless { stream?.twinned(it) == true }

@@ -946,7 +946,7 @@ final class FieldLog {
                 updatedCells.set(i, new RadioCell(
                         c.getRat(), c.getRole(), mcc, mnc, tac, cellId, c.getPci(), c.getArfcn(), c.getBand(), bw,
                         c.getRsrp(), c.getRsrq(), c.getRssi(), c.getSinr(), c.getCqi(), c.getTimingAdvance(), c.getBeam(),
-                        c.getCsiRsrp(), c.getCsiRsrq(), c.getCsiSinr(), c.getTimingAdvanceUs(), c.getSinrReported()));
+                        c.getCsiRsrp(), c.getCsiRsrq(), c.getCsiSinr(), c.getTimingAdvanceUs(), c.getSinrReported(), c.getNetworks()));
             }
             break;
         }

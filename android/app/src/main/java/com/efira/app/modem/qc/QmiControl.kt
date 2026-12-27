@@ -17,6 +17,8 @@ internal class QmiControl(
     known: QmiNrLists? = null,
     /** Saves an NR band list answer that is permanent for this modem ([QmiForcing.lasting]). */
     private val keep: (QmiNrLists) -> Unit = {},
+    /** The LTE cell locks of a modem that doesn't tell its own. */
+    private val lteLocks: LteLocksKept,
 ) {
     /** The modem hardware's bands, in the modem's naming (read once). */
     @Volatile
@@ -40,14 +42,15 @@ internal class QmiControl(
         runCatching { readHardware() }
         val selection = answers[0].reply?.let(QmiSelection::of)
         return QmiHeld(
-            selection, hardware, answers[1].reply?.let(QmiForcing::lteCells), answers[2].reply?.let(QmiNrLock::of), nrLists,
+            selection, hardware, if (QmiForcing.unknown(answers[1])) lteLocks.get(sim) else answers[1].reply?.let(QmiForcing::lteCells),
+            answers[2].reply?.let(QmiNrLock::of), nrLists,
             failure = if (selection == null) "the modem does not tell what it holds: " + (QmiForcing.failure(answers[0]) ?: "an answer that does not read") else null,
         )
     }
 
     /**
      * Asks whether the modem keeps separate NSA and SA band lists ([QmiForcing.probe]) and takes an NR mode, with
-     * no-op writes. A permanent answer goes to [keep], so the next app start does not ask again.
+     * no-op writes. A permanent answer goes to [keep], so no later app start asks again.
      */
     private fun probe(sim: Int, selection: QmiSelection) {
         fun ask(request: QmiRequest?) = request?.let { pipe.ask(QmiService.NAS, it, simClient(sim), write = true, waitMs = CONTROL_WAIT_MS) }
@@ -69,8 +72,8 @@ internal class QmiControl(
      * (none for a plain read), then reads until the modem shows them ([settled]), as it may acknowledge a change before
      * applying it.
      * A [change] this modem cannot take (throws IllegalArgumentException) is reported as the failure. The second value
-     * is the error, null if none. A read writes nothing, except the first read on a modem whose NR band lists are not
-     * known yet ([probe]), which writes each back unchanged.
+     * is the error, null if none. A read writes nothing. The first change on a modem whose NR band lists are not known
+     * yet is preceded by [probe], which writes each back unchanged; until then a read leaves them unknown.
      *
      * The requests are separate changes: one the modem refuses is reported (by name when there are several) and the
      * rest still go. "No effect" counts as taken; a request refused for what it is is not retried. With no answer at
@@ -79,8 +82,9 @@ internal class QmiControl(
     fun control(sim: Int, change: ((QmiHeld) -> List<QmiRequest>)? = null): Pair<QmiHeld, String?> {
         var before = held(sim, sure = true)
         before.failure?.let { return before to it }
-        // On the first read, probe which NR band lists the modem keeps; restoring all bands relies on it.
-        if (before.unprobed) {
+        // Never on a read, which the page makes by itself: any write of the selection preference may have the modem look
+        // for a network anew. Restoring all bands relies on the answer.
+        if (change != null && before.unprobed) {
             before.selection?.let { probe(sim, it) }
             before = QmiHeld(before.selection, before.hardware, before.lteCells, before.nrLock, nrLists)
         }
@@ -108,7 +112,12 @@ internal class QmiControl(
                 if (failure == null) break
                 // Refused with the radio on: retrying won't help, turning the radio off does.
                 if (QmiForcing.notNow(got)) {
-                    off = radioOff(sim, request, got)
+                    off = radioOff(sim, request, QmiForcing.failure(got) ?: "refused", "QMI error ${got.reply?.error} with the radio on; sent with the radio off for a moment")
+                    failure = off.failure
+                    break
+                }
+                if (request.message == LTE_LOCK && QmiForcing.unknown(got)) {
+                    off = olderLteLock(sim, request)
                     failure = off.failure
                     break
                 }
@@ -166,16 +175,33 @@ internal class QmiControl(
     }
 
     /**
-     * Resends [request], refused with the radio on ([refused]: "incompatible state"), with the radio off: modem to low
-     * power, a pause, the request (retried while the modem settles), then the modem back online, always, even if the
-     * request failed. This is airplane mode for the modem alone (Wi-Fi stays): both SIMs' radios are off for about two
-     * seconds and the SIMs re-register. The X52 takes the LTE cell lock with the radio on; an SM8150
-     * refused it every time. A modem that is not online (airplane mode, starting up) is left alone and the refusal
-     * stands. The failure is null if the modem took the request, else the error; silent: the modem stopped answering
-     * (the mode read, low power, the last resend or the last online request got no reply at all).
+     * An LTE cell lock or release ([request]) for a modem that doesn't know that message (a Snapdragon 845): in the
+     * older form ([QmiForcing.olderLteLock]), with the radio off, as that lock is meant to be set. The bare message goes
+     * first, so the radio isn't turned off for a modem without either. What was taken is kept in [lteLocks].
      */
-    private fun radioOff(sim: Int, request: QmiRequest, refused: QmiPipe.Answer): RadioOff {
-        val refusal = QmiForcing.failure(refused) ?: "refused"
+    private fun olderLteLock(sim: Int, request: QmiRequest): RadioOff {
+        val older = try {
+            QmiForcing.olderLteLock(request)
+        } catch (unfit: IllegalArgumentException) {
+            return RadioOff(unfit.message, silent = false)
+        }
+        val known = pipe.ask(QmiService.NAS, QmiForcing.OLDER_LTE_LOCK, simClient(sim), write = true, waitMs = CONTROL_WAIT_MS)
+        if (known.reply == null) return RadioOff(QmiForcing.failure(known), silent = true)
+        if (QmiForcing.unknown(known)) return RadioOff("this modem has no LTE cell lock the app knows (QMI error $QMI_UNKNOWN_MESSAGE)", silent = false)
+        return radioOff(sim, older, "this modem takes an LTE cell lock only with the radio off", "an older modem's form; sent with the radio off for a moment")
+            .also { if (it.taken) lteLocks.set(sim, QmiForcing.lteLockCells(request)) }
+    }
+
+    /**
+     * Sends [request], which the modem doesn't take with the radio on ([refusal]: why, for the error; [how]: for the
+     * journal), with the radio off: modem to low power, a pause, the request (retried while the modem settles), then the
+     * modem back online, always, even if the request failed. This is airplane mode for the modem alone (Wi-Fi stays):
+     * both SIMs' radios are off for about two seconds and the SIMs re-register. The X52 takes the LTE cell lock with the
+     * radio on; an SM8150 refused it every time. A modem that is not online (airplane mode, starting up) is left alone
+     * and the refusal stands. The failure is null if the modem took the request, else the error; silent: the modem
+     * stopped answering (the mode read, low power, the last resend or the last online request got no reply at all).
+     */
+    private fun radioOff(sim: Int, request: QmiRequest, refusal: String, how: String): RadioOff {
         fun mode(mode: Int) = pipe.ask(QmiService.DMS, QmiModemMode.set(mode), write = true, waitMs = CONTROL_WAIT_MS, close = true)
         val read = pipe.ask(QmiService.DMS, QmiModemMode.READ, waitMs = CONTROL_WAIT_MS, close = true)
         val was = read.reply?.let(QmiModemMode::of)
@@ -210,7 +236,7 @@ internal class QmiControl(
             }
         }
         val what = QmiForcing.name(request)
-        journal(sim, "$what: QMI error ${refused.reply?.error} with the radio on; sent with the radio off for a moment — " + (failure ?: "taken") + (online?.let { "; online again: $it" } ?: ""))
+        journal(sim, "$what: $how — " + (failure ?: "taken") + (online?.let { "; online again: $it" } ?: ""))
         val stranded = online?.let { "the modem did not go online again ($it): airplane mode on and off brings the radio back" }
         return RadioOff(
             when {
@@ -219,10 +245,12 @@ internal class QmiControl(
                 else -> stranded
             },
             silent || onlineSilent,
+            taken = failure == null,
         )
     }
 
-    private class RadioOff(val failure: String?, val silent: Boolean)
+    /** [taken]: the modem took the request, even if it did not go online again. */
+    private class RadioOff(val failure: String?, val silent: Boolean, val taken: Boolean = false)
 
     /**
      * Detaches the SIM from the packet network and reattaches: detach, two seconds, attach. Null if the modem took both
@@ -268,6 +296,8 @@ internal class QmiControl(
     }
 
     companion object {
+        private const val LTE_LOCK = 0x00D8
+
         /**
          * A SIM's own NAS client (SIM 1 or 2). Every client starts bound to SIM 1, so it is bound when the helper opens
          * it, and again every few seconds or before any write ([sure]): a restarted modem forgets its clients and keeps

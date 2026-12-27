@@ -347,7 +347,8 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
 
     /* The helper as main() sets it up without a DCI client. */
-    check(session_alone(NULL), "no DCI client: the session of its own is had (the router)");
+    session_allowed = 1;
+    check(session_alone(), "no DCI client: the session of its own is had (the router)");
     check(md_only && !qrtr.on, "md_only, not QRTR");
     md_want = DIAG_PROC_MSM;
     md_start(md_want);
@@ -656,6 +657,26 @@ int main(void) {
     pthread_mutex_lock(&lock);
     md_only = 1;
     pthread_mutex_unlock(&lock);
+
+    /* An external modem by the session alone (diag_start: external_alone): logs, events and commands of processor 1. */
+    {
+        int efs_then = efs_seen, off_then4 = events_off;
+        event_mask_bits = 0;
+        md_start(DIAG_PROC_MDM);
+        check(state_is("on: processor 1", 3000) && switch_devices == 2, "an external modem alone: the session on processor 1");
+        check(wait_until(&event_mask_bits, 1, 2000), "... its events asked for there");
+        send_log(2, 0xB0C0);
+        send_event(2, 2568, 0x12, 0x34);
+        usleep(300 * 1000);
+        uint32_t seq;
+        const struct l3 *e = kept_event(&seq, 2, 2568);
+        check(e && e->len == 4 && e->data[2] == 0x12 && e->data[3] == 0x34, "... a log and an event of SIM 2 kept as SIM 2's");
+        n = efs_cmd(efs, sizeof efs);
+        check(n == 8 && efs_seen == efs_then + 1 && !memcmp(efs_rsp, "\x4B\x13\x0C\x00\x11\x22\x33\x44", 8),
+              "... a command answered through the same session");
+        md_finish();
+        check(state_is("off: stopped", 3000) && events_off == off_then4 + 1, "... and ended as any");
+    }
 
     /* The router refuses the switch: the errno is reported and the helper falls back to commands over QRTR. */
     holder_pid = 0;

@@ -295,14 +295,14 @@ private fun cellLine(cell: FileCell): String = listOfNotNull(
     cell.name.takeIf { it.isNotEmpty() },
 ).joinToString(" · ")
 
-private fun nodeTitle(tech: CellTech): String = when (tech) {
+internal fun nodeTitle(tech: CellTech): String = when (tech) {
     CellTech.LTE -> "eNB"
     CellTech.NR -> "gNB"
     else -> "RNC"
 }
 
 @Composable
-private fun distanceText(metres: Double): String = when {
+internal fun distanceText(metres: Double): String = when {
     metres < 1_000 -> stringResource(R.string.modem_map_m, metres.toInt())
     else -> stringResource(R.string.modem_map_km, String.format(Locale.getDefault(), if (metres < 100_000) "%.1f" else "%.0f", metres / 1_000))
 }

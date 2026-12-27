@@ -67,6 +67,15 @@ class MtkTraceTest {
         assertEquals("UL-DCCH", channel("ERRC_RCM_UE_CAP_INF_PEER"))
         assertEquals("DL-DCCH", channel("ERRC_RCM_UE_CAP_ENQ_PEER"))
         assertEquals("DL-DCCH", channel("ERRC_MSG_RRC_REL"))
+        assertEquals("UL-DCCH", channel("MOB_PEER_TRC_MEAS_REPORT_PCELL"))
+        assertEquals("UL-DCCH", channel("MOB_PEER_TRC_MEAS_REPORT_NCELL_PCELL"))
+        assertEquals("UL-DCCH", channel("MOB_PEER_TRC_INTERFREQ_RSTD_MEAS_IND"))
+        assertEquals("DL-DCCH", channel("MOB_PEER_TRC_LOG_MEAS_CONFIG"))
+        // As a modem of the 5G generation names them.
+        assertEquals("UL-DCCH", channel("MOB_PEER_TRC_MEAS_REPORT_NCELL_PCELL_USIROTA"))
+        assertEquals("DL-CCCH", channel("MOB_PEER_TRC_CONN_REJ"))
+        assertEquals("PCCH", channel("ERRC_LCEL_PEER_TRC_PAGING_PCELL_USIROTA"))
+        assertEquals(MtkSignal.EMM_UP, MtkSignal.code("EMM_NASMSG_PEER_ATTACH_REQUEST_USIROTA"))
         assertEquals(MtkSignal.EMM_UP, MtkSignal.code("EMM_NASMSG_PEER_ATTACH_REQUEST"))
         assertEquals(MtkSignal.EMM_DOWN, MtkSignal.code("EMM_NASMSG_PEER_ATTACH_ACCEPT"))
         assertEquals(MtkSignal.EMM_UP, MtkSignal.code("EMM_NASMSG_PEER_UL_NAS_TRANSPORT"))
@@ -83,6 +92,27 @@ class MtkTraceTest {
         assertEquals("RRC Connection Setup", name("ERRC_MSG_RRC_CONN_SETUP", "68129808fdce0183b0ba083b83ff44ae618531c3824108508b5fa0103600"))
         assertEquals("RRC Connection Release", name("ERRC_MSG_RRC_REL", "2802"))
         assertEquals("RRC Connection Reconfiguration Complete", name("ERRC_MSG_RRC_CONN_RECONF_CMP", "1200"))
+        assertEquals("Measurement Report", name("MOB_PEER_TRC_MEAS_REPORT_PCELL", "0802b330"))
+        assertEquals("Measurement Report", name("MOB_PEER_TRC_MEAS_REPORT_NCELL", "0814333007752e"))
+        assertEquals("Measurement Report", name("MOB_PEER_TRC_MEAS_REPORT_EARFCN", "0813305c03fda508"))
+    }
+
+    @Test
+    fun equalMessagesInARowAreTheirOwn() {
+        val repeats = MtkSignal.Repeats()
+        val complete = hex("1200")
+        fun again(trace: String, pdu: ByteArray, at: Long) = repeats.again(trace, MtkSignal.code(trace)!!, pdu, at)
+        // The same trace: the network's next reconfiguration, answered with the same two bytes.
+        assertEquals(false, again("ERRC_MSG_RRC_CONN_RECONF_CMP", complete, 1_000))
+        assertEquals(false, again("ERRC_MSG_RRC_CONN_RECONF_CMP", complete, 1_200))
+        // Another trace of it: the same message.
+        assertEquals(true, again("ERRC_RRC_CONN_RECONF_CMP", complete, 1_201))
+        assertEquals(false, again("ERRC_MSG_RRC_CONN_RECONF_CMP", complete, 1_300))
+        // Broadcast read again.
+        val mib = hex("a86c00")
+        assertEquals(false, again("ERRC_SYS_MIB_PEER", mib, 1_000))
+        assertEquals(true, again("ERRC_SYS_MIB_PEER", mib, 1_100))
+        assertEquals(false, again("ERRC_SYS_MIB_PEER", mib, 2_700))
     }
 
     @Test
@@ -100,7 +130,24 @@ class MtkTraceTest {
         assertEquals(2, pcell.rsrpRx.size)
     }
 
+    /** The same cell a moment after the modem moved to it: nothing measured, the MIB not read. */
+    @Test
+    fun aCellNotMeasuredYetHasNoLevels() {
+        val pcell = MtkEm.el1Status(layout.message(16370)!!, hex(EL1_EMPTY)).single()
+        assertEquals(listOf(1, 477, 100), listOf(pcell.band, pcell.pci, pcell.earfcn))
+        assertNull(pcell.bandwidthKhz)
+        assertNull(pcell.rsrp)
+        assertNull(pcell.rsrq)
+        assertNull(pcell.sinr)
+        assertEquals(emptyList<Double>(), pcell.rsrpRx)
+        // A weak cell that is measured keeps its −140.
+        val weak = hex(EL1_EMPTY).also { it[148] = 0; it[149] = 0 }
+        assertEquals(-140.0, MtkEm.el1Status(layout.message(16370)!!, weak).single().rsrp!!, 0.0)
+    }
+
     private companion object {
         const val EL1 = "f0020b004000f23f84030000306f52620000000001008403f9000000010100000302c800ffff0000ad01000014050000e64600000004000000000000ffff00ffffff0000000000000000000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000abffa9ffa4ffa1fff9fff9ff13001000a4fff9ff110000000000ffffffff0000000000000000000000000000ffff000000000000ffff000000000000000000000000000000000000000000ffffffff000000000000000000000000000000000000000000000000000000000000001300a6fffcff1600010074ff74ff74ff74ffecffecffecffecff74ffecffecff00000000ffffffff00000000000000000000000000000000000000000000ffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000074ffecffecff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ceffceffceffceff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ceffceffceffceffceffceff0000a4ffa1ff01ffceffffff00000000ceff000000000000000000000000000000000000000000000000000000000000000000000000ceffceffceffceff00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000ceffceffceffceffceffceffff0001ff01ff01ff0000000000000000ceff000000000000000000000000000000000000000000000000000000000000000000000000010000000600c80300000400fdff0000f0ff0000c30100007d04740440fc40fc00000000000000000100000000000000160000000000000000000000e2ff0000ddfd00001a000000"
+
+        const val EL1_EMPTY = "f1020b004000f23f84030000187b52620000000001008403f90000000101000001000e00ffff0000dd01000064000000d05200000000000000000000ffff00ffffff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000074ff74ff74ff74ffecffecffecffecff74ffecffecff00000000ffffffff0000000000000000000000000000ffff000000000000ffff0000"
     }
 }

@@ -122,6 +122,8 @@ class SessionTracker(private val decode: (L3Message) -> AsnNode? = { null }) {
         val pdu = java.util.TreeMap<Int, PduSession>()
         val pdp = java.util.TreeMap<Int, PdpContext>()
         var links: List<DataLink> = emptyList()
+        /** [links] were told of in the log going on. */
+        var linksTold = false
         val radio = NrRadioSessions()
         var sentGuti: NrGuti? = null
         /** RRC messages with 5G NAS inside, and when the first came (Qualcomm). */
@@ -144,12 +146,17 @@ class SessionTracker(private val decode: (L3Message) -> AsnNode? = { null }) {
         )
     }
 
-    /** Updates the SIM's data connections from Android's telephony (no root); true if they changed. */
+    /** A log begins: connections told of again are news to it, changed or not. */
+    @Synchronized
+    fun logBegan() = sims.values.forEach { it.linksTold = false }
+
+    /** Updates the SIM's data connections from Android's telephony (no root); true if they changed or the log had none. */
     @Synchronized
     fun on(links: com.efira.app.modem.qc.ShellLinks): Boolean {
         val state = sims.getOrPut(links.sim - 1) { State() }
-        if (state.links == links.links) return false
+        if (state.linksTold && state.links == links.links) return false
         state.links = links.links
+        state.linksTold = true
         return true
     }
 

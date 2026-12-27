@@ -18,6 +18,8 @@ import org.json.JSONObject
  * - EM_EMAC_DL_TBS_REPORT_IND: the MAC's last downlink transport blocks, sizes in bytes.
  * Checked on a Helio A22 (MT6761, LR12A) against Android's reading of the same cells (B3 1300 / 429 at −95 dBm, B7
  * 2850 / 494 on the second SIM). The modem writes −1, 255, 65535, −140 or −255 where it has nothing; those are dropped.
+ * A cell the L1 has just moved to stands with −140 / −20 / −20 (RSRP, RSRQ, SINR, the same per antenna) until its first
+ * measurement, and with 1.4 MHz until its MIB is read ([Carrier.EMPTY]).
  * L1 rates are bytes a second (verified in a speed test against the blocks and the user data rate). md_monitor
  * delivered L1 status for one SIM only (the second, on a Helio A22); the other's comes through the RIL (+EINFO,
  * which the helper reads from rild's log): the same message, truncated after its downlink part.
@@ -78,7 +80,12 @@ object MtkEm {
         val bytesCw: List<Long?> = emptyList(),
         /** The uplink, when the carrier has one (the PCell's always). */
         val up: Uplink? = null,
-    )
+    ) {
+        internal companion object {
+            /** RSRP, RSRQ and SINR of a cell not measured yet. */
+            val EMPTY = listOf(-140, -20, -20)
+        }
+    }
 
     data class Uplink(
         /** Bytes a second, like the downlink. */
@@ -123,17 +130,18 @@ object MtkEm {
             fun level(field: String, range: IntRange) = layout.int(bytes, field)?.takeIf { it in range }?.toDouble()
             fun byte(field: String, range: IntRange) = layout.unsigned(bytes, field)?.toInt()?.takeIf { it in range }
             fun short(field: String, range: IntRange) = layout.int(bytes, field)?.takeIf { it in range }
-            fun rx(name: String, range: IntRange) = (0 until 4).mapNotNull { level("$dl.$name[$it]", range) }
+            val empty = listOf("rsrp", "rsrq", "sinr").map { layout.int(bytes, "$dl.$it") } == Carrier.EMPTY
+            fun rx(name: String, range: IntRange) = if (empty) emptyList() else (0 until 4).mapNotNull { level("$dl.$name[$it]", range) }
             val sinrRx = rx("dl_sinr", -30..60)
             val mods = listOf(byte("$dl.DL_Mod0", 1..5), byte("$dl.DL_Mod1", 1..5)).map { it?.let(MODULATIONS::get) }
             Carrier(
                 band = byte("$cell.band", 1..255),
                 pci = pci,
                 earfcn = earfcn,
-                bandwidthKhz = byte("$cell.dl_bw", 14..200)?.let { it * 100 },
-                rsrp = level("$dl.rsrp", -156..-30),
-                rsrq = level("$dl.rsrq", -40..0),
-                sinr = level("$dl.sinr", -30..60),
+                bandwidthKhz = byte("$cell.dl_bw", 14..200)?.takeUnless { empty && it == 14 }?.let { it * 100 },
+                rsrp = level("$dl.rsrp", -156..-30).takeUnless { empty },
+                rsrq = level("$dl.rsrq", -40..0).takeUnless { empty },
+                sinr = level("$dl.sinr", -30..60).takeUnless { empty },
                 cqi = short("$dl.cqi_cw0", 0..15),
                 rank = short("$dl.ri", 1..8),
                 mcs = short("$dl.DL_Imcs", 0..31),

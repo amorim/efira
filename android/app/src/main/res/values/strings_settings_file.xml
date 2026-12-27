@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Settings backup (SettingsFile). -->
 <resources>
-    <string name="settings_file_title">Backup</string>
+    <string name="settings_file_title">Backup and reset</string>
+    <string name="settings_file_hint">Export, import or reset all settings.</string>
     <string name="settings_file_export">Export settings</string>
     <string name="settings_file_export_hint">Customization, settings, forcing templates, speed test servers and scripts in one file.</string>
     <string name="settings_file_export_line">As a backup, or to set up another phone the same way.</string>

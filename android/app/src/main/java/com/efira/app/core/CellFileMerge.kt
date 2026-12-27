@@ -6,8 +6,8 @@ import java.io.OutputStream
 import java.nio.charset.Charset
 
 /**
- * Writes collected cells into a CSV cell file: a changed cell's PCI, channel and TAC into its row, a new cell as a row
- * after the first of its eNB or gNB, those of a site the file lacks at its end. Every other line stays as it is, byte for
+ * Writes collected cells into a CSV cell file: a changed cell's PCI, channel and TAC into its row, and the azimuth the person set where the row has none; a new cell as a row
+ * after the first of its eNB or gNB, those of a site the file lacks at its end, and the width and ports of each. Every other line stays as it is, byte for
  * byte, with the file's columns, their order, its separator, encoding and line ends.
  */
 internal object CellFileMerge {
@@ -15,12 +15,12 @@ internal object CellFileMerge {
     class Result(val changed: Int, val added: Int, val cells: Set<CellKey>)
 
     /**
-     * [changes]: cells the file has, [news]: cells it lacks. [open] is called twice. [network]: the file's, if its rows name
+     * [changes]: cells the file has, [news]: cells it lacks, [details]: of these and of others the file has. [open] is called twice. [network]: the file's, if its rows name
      * none. [bandOf]: how the file writes the band of a channel. [progress] gets the share read, 0–1, and may throw to stop.
      */
     fun merge(
         open: () -> InputStream, out: OutputStream, network: CellFileParser.Network?, changes: Collection<CollectedCell>, news: Collection<CollectedCell>,
-        bandOf: (CellTech, Int) -> String?, progress: (Float) -> Unit = {},
+        bandOf: (CellTech, Int) -> String?, details: Map<CellKey, CellDetails> = emptyMap(), progress: (Float) -> Unit = {},
     ): Result {
         val survey = open().use { CellFileSurvey(it) }
         val charset = if (survey.utf8) Charsets.UTF_8 else Charset.forName("windows-1251")
@@ -59,6 +59,9 @@ internal object CellFileMerge {
                         CellField.AREA.takeIf { it !in named && cells.any { cell -> cell.area >= 0 } },
                         CellField.CODE.takeIf { it !in named && cells.any { cell -> cell.code >= 0 } },
                         CellField.CHANNEL.takeIf { it !in named && cells.any { cell -> cell.channel >= 0 } },
+                        CellField.AZIMUTH.takeIf { it !in named && cells.any { cell -> cell.turned } },
+                        CellField.BANDWIDTH.takeIf { it !in named && details.values.any { cell -> cell.widthKhz >= 0 } },
+                        CellField.PORTS.takeIf { it !in named && details.values.any { cell -> cell.portCount >= 0 } },
                     )
                     if (extra.isEmpty()) lines.writeTo(out) else {
                         lines.writeText(out)
@@ -71,22 +74,27 @@ internal object CellFileMerge {
                 row.key?.let { key -> if (key.network in networks) (key.network to key.tech).let { if (it !in likes) likes[it] = Like(lines.text(charset), row.cidIsCell) } }
                 val here = byKey[row.key]
                 val beside = row.node?.let(byNode::remove).orEmpty()
-                if (here == null && beside.isEmpty() && extra.isEmpty()) {
+                val more = details[row.key]
+                if (here == null && more == null && beside.isEmpty() && extra.isEmpty()) {
                     lines.writeTo(out)
                     continue
                 }
                 val fields = rawFields(lines.text(charset), layout.separator)
                 val line = Line(fields, layout, extra)
                 if (here != null) {
-                    line.change(here, row.channel, bandOf)
+                    line.change(here, row.channel, row.azimuth, bandOf)
                     if (written.add(here.key)) changed++
+                }
+                if (more != null) {
+                    line.detail(more)
+                    if (written.add(more.key)) changed++
                 }
                 out.write(line.text().toByteArray(charset))
                 lines.writeEnd(out)
                 for (cell in beside) {
                     // A last line without an end gets one before the next row.
                     if (!lines.ended) out.write(lines.usualEnd)
-                    out.write(Line(rawFields(lines.text(charset), layout.separator), layout, extra).turnInto(cell, row, bandOf).toByteArray(charset))
+                    out.write(Line(rawFields(lines.text(charset), layout.separator), layout, extra).turnInto(cell, details[cell.key], row, bandOf).toByteArray(charset))
                     lines.writeEnd(out)
                     if (written.add(cell.key)) added++
                 }
@@ -99,7 +107,7 @@ internal object CellFileMerge {
                 if (!cell.exact || like == null) continue
                 if (!lastEnded) out.write(lines.usualEnd)
                 lastEnded = true
-                out.write(Line(rawFields(like.text, named.separator), named, extra).turnIntoNew(cell, like.cidIsCell, bandOf).toByteArray(charset))
+                out.write(Line(rawFields(like.text, named.separator), named, extra).turnIntoNew(cell, details[cell.key], like.cidIsCell, bandOf).toByteArray(charset))
                 out.write(lines.usualEnd)
                 if (written.add(cell.key)) added++
             }
@@ -114,12 +122,17 @@ internal object CellFileMerge {
         private val fields = CellFileFields(layout.index.values.max() + 1)
         private val channelColumn = layout.columnOf(CellField.CHANNEL)
         private val cidColumn = layout.columnOf(CellField.CID)
+        private val azimuthColumn = layout.columnOf(CellField.AZIMUTH)
         var key: CellKey? = null
             private set
         var node: NodeKey? = null
             private set
         private var cid = -1L
         var channel = -1
+            private set
+
+        /** −1 for none, as the file is read. */
+        var azimuth = -1
             private set
 
         /** Its `cid` is the cell within the eNB, not the whole identity. */
@@ -139,6 +152,7 @@ internal object CellFileMerge {
             key = CellKey(network, tech, (layout.node shl if (tech == CellTech.NR) 36 - bits else 8) or layout.cell)
             channel = fields.long(channelColumn).toInt()
             cid = fields.long(cidColumn)
+            azimuth = CellFileParser.azimuthOf(fields.double(azimuthColumn, layout.decimalComma))
         }
     }
 
@@ -148,10 +162,14 @@ internal object CellFileMerge {
             if (extra.isNotEmpty()) while (fields.size < layout.headers.size + extra.size) fields += ""
         }
 
+        /** The file writes its numbers with a decimal comma. */
+        private val comma = layout.index[CellField.LAT]?.let(fields::getOrNull)?.contains(',') == true
+
         private fun set(field: CellField, value: String) {
             val at = layout.index[field] ?: extra.indexOf(field).takeIf { it >= 0 }?.let { layout.headers.size + it } ?: return
             while (fields.size <= at) fields += ""
-            fields[at] = if (fields[at].trimStart().startsWith('"')) "\"$value\"" else value
+            val quoted = fields[at].trimStart().startsWith('"') || value.any { it == layout.separator || it == '"' }
+            fields[at] = if (quoted) "\"${value.replace("\"", "\"\"")}\"" else value
         }
 
         private fun radio(cell: CollectedCell, bandOf: (CellTech, Int) -> String?, carrier: Boolean) {
@@ -162,25 +180,38 @@ internal object CellFileMerge {
             set(CellField.BAND, (bandOf(cell.tech, cell.channel) ?: CellFileParser.bandOf(cell.tech, cell.channel)).orEmpty())
         }
 
-        /** The same cell with its PCI and TAC of now, and its channel unless the file has another number of the same carrier. */
-        fun change(cell: CollectedCell, channel: Int, bandOf: (CellTech, Int) -> String?) = radio(cell, bandOf, carrier = !CollectedCells.sameCarrier(cell.tech, channel, cell.channel))
+        /**
+         * The same cell with its PCI and TAC of now, its channel unless the file has another number of the same carrier, and
+         * its azimuth if the file has none.
+         */
+        fun change(cell: CollectedCell, channel: Int, azimuth: Int, bandOf: (CellTech, Int) -> String?) {
+            radio(cell, bandOf, carrier = !CollectedCells.sameCarrier(cell.tech, channel, cell.channel))
+            if (azimuth < 0 && cell.turned) set(CellField.AZIMUTH, cell.azimuth.toString())
+        }
+
+        fun detail(of: CellDetails) {
+            if (of.widthKhz >= 0) set(CellField.BANDWIDTH, CellDetails.megahertz(of.widthKhz).let { if (comma) it.replace('.', ',') else it })
+            if (of.portCount >= 0) set(CellField.PORTS, of.portCount.toString())
+        }
 
         /** The row of another cell of the same eNB or gNB: what is the site's stays, what was the first cell's alone goes. */
-        fun turnInto(cell: CollectedCell, row: Row, bandOf: (CellTech, Int) -> String?): String {
+        fun turnInto(cell: CollectedCell, more: CellDetails?, row: Row, bandOf: (CellTech, Int) -> String?): String {
             val known = layout.index.values
             for (at in fields.indices) if (at < layout.headers.size && at !in known) fields[at] = ""
-            set(CellField.AZIMUTH, "")
+            set(CellField.AZIMUTH, if (cell.turned) cell.azimuth.toString() else "")
             set(CellField.NAME, "")
+            set(CellField.BANDWIDTH, "")
+            set(CellField.PORTS, "")
             set(CellField.CELL, cell.cell.toString())
             set(CellField.CID, (if (row.cidIsCell) cell.cell else cell.id).toString())
             radio(cell, bandOf, carrier = true)
+            more?.let(::detail)
             return text()
         }
 
         /** The row of a cell of a site the file lacks, in a row of the same network: of that the network alone stays. */
-        fun turnIntoNew(cell: CollectedCell, cidIsCell: Boolean, bandOf: (CellTech, Int) -> String?): String {
+        fun turnIntoNew(cell: CollectedCell, more: CellDetails?, cidIsCell: Boolean, bandOf: (CellTech, Int) -> String?): String {
             val kept = listOf(CellField.MCC, CellField.MNC, CellField.PLMN, CellField.OPERATOR).mapNotNull { layout.index[it] }
-            val comma = layout.index[CellField.LAT]?.let(fields::getOrNull)?.contains(',') == true
             fun degrees(value: Double) = CollectedCell.degrees(value).let { if (comma) it.replace('.', ',') else it }
             for (at in fields.indices) if (at !in kept) fields[at] = if (fields[at].trimStart().startsWith('"')) "\"\"" else ""
             // Without the column for it a file's gNB is as long as usual.
@@ -197,7 +228,9 @@ internal object CellFileMerge {
             set(CellField.CELL, number.toString())
             set(CellField.CID, (if (cidIsCell) number else cell.id).toString())
             if (cell.tech == CellTech.NR) set(CellField.GNB_BITS, bits.toString())
+            if (cell.turned) set(CellField.AZIMUTH, cell.azimuth.toString())
             radio(cell, bandOf, carrier = true)
+            more?.let(::detail)
             return text()
         }
 

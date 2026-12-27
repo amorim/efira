@@ -28,6 +28,17 @@ class SiteLabelsTest {
     }
 
     @Test
+    fun aMastWithSomeOfAnEnbsCellsKeepsTheNumber() {
+        assertEquals("~242269 (19–24)", SiteLabels.short(listOf("~eNB 242269 (19–24)")))
+        assertEquals("242269 (1–6)", SiteLabels.short(listOf("eNB 242269 (1–6)")))
+        assertEquals("~1048575 (19–24)", SiteLabels.short(listOf("~eNB 1048575 (19–24)")))
+        assertEquals("~242269 (7–12)\n~eNB 60717", SiteLabels.short(listOf("~eNB 242269 (7–12)", "~eNB 60717")))
+        assertEquals("~eNB 60717", SiteLabels.short(listOf("~eNB 60717")))
+        // Close up there is room for all of it.
+        assertEquals("~eNB 242269\n(19–24)", SiteLabels.whole(listOf("~eNB 242269 (19–24)")))
+    }
+
+    @Test
     fun closeUpTheWholeNameInLines() {
         assertEquals("Berlin\nAlexanderplatz\nFernsehturm Süd 2", SiteLabels.whole(listOf("Berlin Alexanderplatz Fernsehturm Süd 2")))
         assertEquals("North Hill\nCommunications", SiteLabels.whole(listOf("North Hill Communications")))

@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -44,6 +45,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
@@ -66,18 +68,20 @@ fun GlassModalSheet(
     gripOverContent: Boolean = false,
     /** Extend up to the status bar instead of 85 %, for long text. */
     tall: Boolean = false,
+    /** For a control that changes the screen under the sheet. */
+    peek: SheetPeek? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val host = LocalModalHost.current
     if (host == null) {
-        GlassModalSheetBody(visible, onDismiss, cornerRadius, gripOverContent, tall, content)
+        GlassModalSheetBody(visible, onDismiss, cornerRadius, gripOverContent, tall, peek, content)
         return
     }
     // Drawn by the main screen's [ModalHostLayer] above everything, not inside whatever opened it.
-    val body = rememberUpdatedState<@Composable (Boolean) -> Unit> { open -> GlassModalSheetBody(open, onDismiss, cornerRadius, gripOverContent, tall, content) }
+    val body = rememberUpdatedState<@Composable (Boolean) -> Unit> { open -> GlassModalSheetBody(open, onDismiss, cornerRadius, gripOverContent, tall, peek, content) }
     val shown = rememberUpdatedState(visible)
-    DisposableEffect(host) {
-        val entry = ModalEntry(body, shown)
+    DisposableEffect(host, peek) {
+        val entry = ModalEntry(body, shown, peek)
         host.entries.add(entry)
         onDispose { host.entries.remove(entry) }
     }
@@ -88,11 +92,17 @@ fun GlassModalSheet(
 class ModalHost {
     internal val entries = mutableStateListOf<ModalEntry>()
 
-    /** True while a sheet is open, so the screen under it blurs. */
+    /** True while a sheet is open. */
     val anyVisible: Boolean get() = entries.any { it.visible.value }
+
+    /** True while an open sheet covers the screen, which then blurs; not while it lets it be seen ([SheetPeek]). */
+    val covering: Boolean get() = entries.any { it.visible.value && it.peek?.on != true }
 }
 
-internal class ModalEntry(val body: State<@Composable (Boolean) -> Unit>, val visible: State<Boolean>)
+internal class ModalEntry(val body: State<@Composable (Boolean) -> Unit>, val visible: State<Boolean>, val peek: SheetPeek?)
+
+/** Shadow of a sheet. */
+internal val SHEET_SHADOW = 8.dp
 
 /** Opacity of the black over the screen under an open sheet. */
 internal const val MODAL_SHADE = 0.10f
@@ -108,13 +118,16 @@ fun ModalHostLayer(host: ModalHost) {
 }
 
 @Composable
-private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerRadius: Dp, gripOverContent: Boolean, tall: Boolean, content: @Composable ColumnScope.() -> Unit) {
+private fun GlassModalSheetBody(
+    visible: Boolean, onDismiss: () -> Unit, cornerRadius: Dp, gripOverContent: Boolean, tall: Boolean, peek: SheetPeek?, content: @Composable ColumnScope.() -> Unit,
+) {
     val colors = appColors
     val density = LocalDensity.current
     // Registered when the sheet opens, not just enabled: Back goes to the last registered handler, and a sheet composed
     // from the start (e.g. a settings file's) would otherwise lose it to the page beneath. Handlers its content
     // registers (a step back inside it) still come later.
     if (visible) BackHandler(onBack = onDismiss)
+    if (peek != null) PeekMotion(peek, visible)
     Box(Modifier.fillMaxSize()) {
         // The scrim fades over 100 ms; the sheet rises 40 dp while fading in over 200 ms.
         AnimatedVisibility(visible, enter = fadeIn(tween(100)), exit = fadeOut(tween(100))) {
@@ -122,7 +135,7 @@ private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerR
                 Modifier
                     .fillMaxSize()
                     // 10 % black over the blurred screen (the main screen applies the blur).
-                    .background(Color.Black.copy(alpha = MODAL_SHADE))
+                    .drawBehind { drawRect(Color.Black, alpha = MODAL_SHADE * (1f - (peek?.part ?: 0f))) }
                     .clickable(remember { MutableInteractionSource() }, null, onClick = onDismiss),
             )
         }
@@ -137,28 +150,30 @@ private fun GlassModalSheetBody(visible: Boolean, onDismiss: () -> Unit, cornerR
                 val scope = rememberCoroutineScope()
                 val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-                GlassBox(
-                    colors.glassSheet,
-                    RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius),
-                    Modifier
-                        .offset { IntOffset(0, drag.value.roundToInt()) }
-                        .fillMaxWidth()
-                        .heightIn(max = if (tall) maxHeight - topInset - 12.dp else maxHeight * 0.85f)
-                        .draggable(
-                            rememberDraggableState { delta -> scope.launch { drag.snapTo((drag.value + delta).coerceAtLeast(0f)) } },
-                            Orientation.Vertical,
-                            onDragStopped = { velocity ->
-                                if (drag.value > 140f || velocity > 1200f) onDismiss() else drag.animateTo(0f, spring(dampingRatio = 0.8f))
-                            },
-                        ),
-                    shadow = 8.dp,
-                ) {
+                val frame = Modifier
+                    .offset { IntOffset(0, drag.value.roundToInt()) }
+                    .fillMaxWidth()
+                    .heightIn(max = if (tall) maxHeight - topInset - 12.dp else maxHeight * 0.85f)
+                    .draggable(
+                        // Not while the row stands alone: then this is the screen's room.
+                        rememberDraggableState { delta -> if (peek?.on != true) scope.launch { drag.snapTo((drag.value + delta).coerceAtLeast(0f)) } },
+                        Orientation.Vertical,
+                        onDragStopped = { velocity ->
+                            if (peek?.on != true && (drag.value > 140f || velocity > 1200f)) onDismiss() else drag.animateTo(0f, spring(dampingRatio = 0.8f))
+                        },
+                    )
+                val inside: @Composable BoxScope.() -> Unit = {
                     Box {
                         Column(Modifier.clearOfSides().padding(top = if (gripOverContent) 0.dp else 14.dp, bottom = bottomInset)) { content() }
                         // Grip handle over the top edge, without pushing content down.
-                        Box(Modifier.align(Alignment.TopCenter).padding(top = 4.dp).width(36.dp).height(4.dp).background(colors.mutedForeground.copy(alpha = 0.3f), RoundedCornerShape(2.dp)))
+                        Box(
+                            Modifier.align(Alignment.TopCenter).padding(top = 4.dp).then(if (peek != null) Modifier.leavesInPeek(peek) else Modifier)
+                                .width(36.dp).height(4.dp).background(colors.mutedForeground.copy(alpha = 0.3f), RoundedCornerShape(2.dp)),
+                        )
                     }
                 }
+                if (peek == null) GlassBox(colors.glassSheet, RoundedCornerShape(topStart = cornerRadius, topEnd = cornerRadius), frame, shadow = SHEET_SHADOW, content = inside)
+                else PeekBox(peek, colors.glassSheet, cornerRadius, onDismiss, frame, inside)
             }
         }
     }

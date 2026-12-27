@@ -4,11 +4,15 @@ import com.efira.app.modem.log.ModemSession
 
 /**
  * What a whole [ModemSession] says of the cells the phone was on, as the live collecting would take it bit by bit: [met],
- * those that became certain, each as it was last, and [seen], where the phone was on them.
+ * those that became certain, each as it was last, [seen], where the phone was on them, and [told], what else the modem said
+ * of them.
  */
-class SessionCells private constructor(val met: List<Met>, val seen: List<SightCollector.Seen>) {
+class SessionCells private constructor(val met: List<Met>, val seen: List<SightCollector.Seen>, val told: List<Told>) {
     /** [cell] was certain at [at]. */
     class Met(val cell: RadioCell, val at: Long)
+
+    /** [details] by [at]. */
+    class Told(val details: DetailCollector.Told, val at: Long)
 
     companion object {
         /** Between two reports of the progress. */
@@ -18,6 +22,9 @@ class SessionCells private constructor(val met: List<Met>, val seen: List<SightC
         fun of(session: ModemSession, stepM: Double, progress: (Float) -> Unit = {}): SessionCells {
             val cells = CellCollector(session, session.firstAt)
             val sights = SightCollector(session, cells)
+            val details = DetailCollector(session, cells)
+            val told = ArrayList<Told>()
+            var last = session.firstAt
             val met = LinkedHashMap<Triple<Int?, Rat, Long?>, Met>()
             val seen = LinkedHashMap<Triple<Int?, Rat, Long?>, SightCollector.Seen>()
             fun key(cell: RadioCell) = Triple(FileCellIndex.networkOf(cell.mcc, cell.mnc), cell.rat, cell.cellId)
@@ -32,10 +39,13 @@ class SessionCells private constructor(val met: List<Met>, val seen: List<SightC
                     at[slot]++
                     if (++done % STEPS == 0) progress(done.toFloat() / all)
                 }
+                last = next
                 for (cell in cells.upTo(next)) met[key(cell)] = Met(cell, next)
                 for (each in sights.upTo(next, stepM)) seen[key(each.cell)] = each.after(seen[key(each.cell)])
+                for (each in details.upTo(next)) told += Told(each, next)
             }
-            return SessionCells(met.values.toList(), seen.values.toList())
+            for (each in details.rest()) told += Told(each, last)
+            return SessionCells(met.values.toList(), seen.values.toList(), told)
         }
 
         private fun SightCollector.Seen.after(before: SightCollector.Seen?) = SightCollector.Seen(cell, sights.fold(before?.sights.orEmpty(), SitePlacer::add))

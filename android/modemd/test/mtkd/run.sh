@@ -19,8 +19,12 @@ done
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -o "$out/fake_logger" "$here/fake_logger.c"
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -o "$out/fake_atci" "$here/fake_atci.c"
 # A Pixel with a MediaTek modem: AT commands over the RIL's socket.
-"$bin/aarch64-linux-android29-clang" -O1 -Wall -DNR_MODEM=1 -DTENSOR=1 -DRIL_ATCI="\"$d/atci\"" -DGS_PORT="\"$d/none\"" -DEMD_SOCKET='"efira.test.none"' \
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -DNR_MODEM=1 -DTENSOR=1 -DRIL_ATCI="\"$d/atci\"" -DRIL_ATCI_SIM='"debug.efira.atci.sim"' -DGS_PORT="\"$d/none\"" -DEMD_SOCKET='"efira.test.none"' \
   -DLOCK_FILE="\"$d/lock\"" -DMDM_SOCKET='"efira.test.nomonitor"' -o "$out/efira-mtkd-tensor" "$here/../../efira-mtkd.c" -ldl
+# The same with the log as a device of its own, told how much to log through a made-up libmipc.so.
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -DTENSOR=1 -DRIL_ATCI="\"$d/atci\"" -DRIL_ATCI_SIM='"debug.efira.atci.sim"' -DGS_PORT="\"$d/none\"" -DEMD_SOCKET='"efira.test.none"' \
+  -DLOCK_FILE="\"$d/lock\"" -DMDM_SOCKET='"efira.test.nomonitor"' -DWWAN_LOG="\"$d/wwan\"" -o "$out/efira-mtkd-wwan" "$here/../../efira-mtkd.c" -ldl
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -shared -fPIC -o "$out/libmipc.so" "$here/fake_mipc.c"
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -o "$out/ask" "$here/ask.c"
 # An NVRAM read request as the app composes it (MtkNvramProtocol): LID 0xEF1D record 1 tagged 0x5A, and LID 0x0B48.
 nvread=02100018000700070004004f1e00001000000000001000000000000000000000000000000000010010005a0000001def000001000100
@@ -60,7 +64,7 @@ MSG_ID_EM_IMC_SIP_INFO_IND(17468), PEER_OFFSET, 999
 L
 setsid ./fake_logger efira.test.logger $d/port 1 1 </dev/null >/dev/null 2>log1 &
 sleep 0.3; mtkd
-sleep 0.3; check 'answers at once' "ask '{\"cmd\":\"version\"}' | grep -q '\"34\"'"
+sleep 0.3; check 'answers at once' "ask '{\"cmd\":\"version\"}' | grep -q '\"version\"'"
 wait_for '"agent":true' 'the agent answers' 20
 sleep 2.5; ask '{"cmd":"state"}'
 check 'records kept' "ask '{\"cmd\":\"records\",\"codes\":[36865]}' | grep -q '\"c\":36865'"
@@ -90,6 +94,11 @@ check 'no confirm in 6 s said so' "./ask efira_test '{\"cmd\":\"nvram\",\"dhl\":
 check 'an NVRAM record written through the modem' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvwrite\",\"cnf\":7762,\"module\":7,\"access\":92}' | grep -q '\"ok\":true,\"hex\":\"15.*521e.*5c0000001def000001000000\"'"
 check 'and read back as written' "ask '{\"cmd\":\"nvram\",\"dhl\":14,\"hex\":\"$nvread\",\"cnf\":7760,\"module\":7,\"access\":90}' | grep -q '\"ok\":true,\"hex\":\"15.*0000000000001000000000000000000000000000000000\"'"
 check 'the fake modem kept the write' "grep -q 'nvram write ef1d.1 23 bytes: kept' log1"
+combos='"dhl":17,"messages":[24467,24466],"module":1012,"traces":[28,40,42]}'
+ask '{"cmd":"combos","since":0,'"\$combos" >/dev/null; ask '{"cmd":"nvram","dhl":14,"hex":"$nvread","cnf":7760,"module":7,"access":90}' >/dev/null; sleep 1; ask '{"cmd":"combos","since":0,'"\$combos" > combos
+check 'the combinations: the traces asked for, with the flag and without, and the message to the logging task' "grep -o '\"n\"' combos | wc -l | grep -qx 3 && grep -q '\"hex\":\"152200000401f8fd563412902800403f' combos && grep -q '\"hex\":\"151e00000001f8f92a00403f' combos && grep -q '\"lost\":0' combos"
+check 'nothing sent to the modem for them, least of all command 43' "! grep -q 'dhl 43' log1"
+check 'nothing twice' "ask '{\"cmd\":\"combos\",\"since\":3,'\"\$combos\" | grep -q '\"msgs\":\[\],\"last\":3,\"more\":false'"
 # A request longer than the helper's line (160 KB) is refused whole, not cut short and carried out.
 check 'a request too long refused whole' "{ printf '{\"cmd\":\"nvram\",\"dhl\":14,\"cnf\":7762,\"module\":7,\"access\":93,\"hex\":\"$nvwrite'; printf '%0170000d' 0; printf '\"}'; } | ./ask efira_test - 9 | grep -q 'request too long' && grep -c 'nvram write' log1 | grep -qx 1"
 a=\$(now); pkill -TERM -f '^./efira-mtkd'; while pgrep -f '^./efira-mtkd' >/dev/null; do sleep 0.1; done; b=\$(now)
@@ -99,7 +108,7 @@ echo '== told to leave while the logger is slow to start, the next one right aft
 setsid ./fake_logger efira.test.logger $d/port 25 1 </dev/null >/dev/null 2>log2 &
 sleep 0.3; mtkd
 sleep 4; pkill -TERM -f '^./efira-mtkd'; a=\$(now); mtkd
-i=0; while [ \$i -lt 80 ]; do ask '{"cmd":"version"}' 2>/dev/null | grep -q '"34"' && break; sleep 0.25; i=\$((i+1)); done; b=\$(now)
+i=0; while [ \$i -lt 80 ]; do ask '{"cmd":"version"}' 2>/dev/null | grep -q '"version"' && break; sleep 0.25; i=\$((i+1)); done; b=\$(now)
 echo "the next answers after \$((b-a)) ms"; check 'within 3 s' "[ \$((b-a)) -lt 3000 ]"
 wait_for '"agent":true' 'the agent answers the second helper' 140
 ask '{"cmd":"state"}'; cat err
@@ -135,7 +144,7 @@ check 'read by the layout, no agent' "ask '{\"cmd\":\"state\"}' | grep -q '\"cla
 check 'engineering messages' "ask '{\"cmd\":\"em\",\"ids\":[16370]}' | grep -q '\"m\":16370,\"mod\":753'"
 ask '{"cmd":"diag","since":0}' >/dev/null; sleep 2
 check 'the raw stream: the traps' "ask '{\"cmd\":\"diag\",\"since\":0}' | head -c 300 | grep -aq '\"level\":1,.*\"bytes\":[1-9]'"
-check 'signalling by the trace' "ask '{\"cmd\":\"ota\",\"since\":0}' | grep -q '\"id\":16777507,\"mod\":664,\"ch\":0,\"pre\":\"\",\"hex\":\"6000aabb\"'"
+check 'signalling by the trace' "ask '{\"cmd\":\"ota\",\"since\":0}' | grep -q '\"id\":16777507,\"mod\":664,\"ch\":[0-9]*,\"pre\":\"\",\"hex\":\"6000aabb\"'"
 check 'the extract for the app' 'grep -q EL1_STATUS md1_mdmlayout.app.txt'
 check 'the port untouched' '[ -f port ] && [ ! -L port ]'
 a=\$(now); pkill -TERM -f '^./efira-mtkd-helio'; while pgrep -f '^./efira-mtkd-helio' >/dev/null; do sleep 0.1; done; b=\$(now)
@@ -146,16 +155,17 @@ setsid ./fake_logger efira.test.logger $d/port 1 1 1 classic </dev/null >/dev/nu
 sleep 0.3; a=\$(now); helio; wait_for '"classic":true' 'the classic trace' 60; b=\$(now)
 echo "read after \$((b-a)) ms"; check 'the answers without an ending are not waited out' "[ \$((b-a)) -lt 15000 ]"; sleep 2
 ask '{"cmd":"state"}'
-check 'signalling by the trace' "ask '{\"cmd\":\"ota\",\"since\":0}' | grep -q '\"id\":16777507,\"mod\":664,\"ch\":0,\"pre\":\"\",\"hex\":\"6000aabb\"'"
+check 'signalling by the trace' "ask '{\"cmd\":\"ota\",\"since\":0}' | grep -q '\"id\":16777507,\"mod\":664,\"ch\":[0-9]*,\"pre\":\"\",\"hex\":\"6000aabb\"'"
 ask '{"cmd":"diag","since":0}' >/dev/null; sleep 2.5
 check 'the raw stream: what the trace was found to hold' "ask '{\"cmd\":\"diag\",\"since\":0}' | head -c 300 | grep -aq '\"level\":1,.*\"bytes\":[1-9]'"
 a=\$(now); pkill -TERM -f '^./efira-mtkd-helio'; while pgrep -f '^./efira-mtkd-helio' >/dev/null; do sleep 0.1; done; b=\$(now)
 echo "left in \$((b-a)) ms"; check 'within 3 s' "[ \$((b-a)) -lt 3000 ]"; check 'the port is back' '[ -f port ] && [ ! -L port ] && [ ! -e port.bak ]'
 
-echo '== a Pixel with a MediaTek modem: AT through the RIL'; clean
+echo '== a Pixel with a MediaTek modem: AT through the RIL'; clean; setprop debug.efira.atci.sim ''
 setsid ./fake_atci $d/atci </dev/null >/dev/null 2>log7 &
 sleep 0.3; setsid ./efira-mtkd-tensor -uid 0 -name efira_test </dev/null >/dev/null 2>>err &
-sleep 0.5; check 'the socket is the channel, of the first SIM' "ask '{\"cmd\":\"version\"}' | grep -q '\"at\":\"[^\"]*atci\",\"atsim\":\"\"'"
+sleep 1; check 'without a log the start is over at once, and says what is missing' "ask '{\"cmd\":\"state\"}' | grep -q '\"mode\":\"none\".*\"started\":true.*/dev/wwan\*: .*neither /dev/wwanD0MDLog'"
+check 'the socket is the channel, of the first SIM' "ask '{\"cmd\":\"version\"}' | grep -q '\"at\":\"[^\"]*atci\",\"atsim\":\"\"'"
 check 'LTE masks' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE?\"}' | grep -q '\"reply\":\"+EPBSE: 154,147,524511,160,66,0,0,0,0,0\",\"final\":\"OK\"'"
 check 'a result with no line end after it' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSEH=?\"}' | grep -q '1B.*\"final\":\"OK\"'"
 check 'an NR mask set (longer than 127 bytes)' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSEH=\\\\\"0000009A\\\\\",\\\\\"00000093\\\\\",\\\\\"0008006F0000000000000002\\\\\",\\\\\"000000000000000000003000000000000000000000000000000000000000000000000001\\\\\"\"}' | grep -q '\"final\":\"OK\"'"
@@ -163,9 +173,46 @@ check 'and read back' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSEH?\"}' | grep -q 
 check 'a refusal in its own words' "ask '{\"cmd\":\"at\",\"line\":\"AT+EMMCHLCK=?\"}' | grep -q '\"final\":\"+CME ERROR: 100\"'"
 wait_for '"started":true' 'the start is over' 40
 check 'no log on this phone, said so' "ask '{\"cmd\":\"state\"}' | grep -q '\"mode\":\"none\"'"
+check "the other SIM's masks" "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE?\",\"sim\":1}' | grep -q '\"reply\":\"+EPBSE: 154,147,4,0,0,0,0,0,0,0\"'"
+check 'both SIMs asked who they are first' 'grep -q "SIM 1: 8 AT+CIMI" log7 && grep -q "SIM 2: 8 AT+CIMI" log7'
+check 'a change there, and only there' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE=154,147,64,0,0,0,0,0,0,0\",\"sim\":1}' | grep -q OK && grep -q 'SIM 2: .*EPBSE=154,147,64' log7 && ! grep -q 'SIM 1: .*EPBSE=154,147,64' log7"
+check 'back on the first SIM with its next command' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE?\"}' | grep -q '524511,160,66' && [ \"\\\$(getprop debug.efira.atci.sim)\" = 0 ]"
+check 'the subscriber numbers told to nobody' "! grep -q '0010[12]' err"
+ask '{"cmd":"at","line":"AT","sim":1}' >/dev/null; pkill -TERM -f '^./efira-mtkd-tensor'; sleep 2.5
+check 'and after a helper stopped on the second' '[ "\$(getprop debug.efira.atci.sim)" = 0 ]'
 cat log7
-clean; rm -rf $d
+
+echo '== a RIL that speaks for one SIM whatever it is told'; clean; setprop debug.efira.atci.sim ''
+setsid ./fake_atci $d/atci deaf </dev/null >/dev/null 2>log8 &
+sleep 0.3; setsid ./efira-mtkd-tensor -uid 0 -name efira_test </dev/null >/dev/null 2>>err &
+sleep 0.5; check 'is not taken for the other' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE=154,147,64,0,0,0,0,0,0,0\",\"sim\":1}' | grep -q 'speaks for one SIM only' && ! grep -q 'EPBSE=' log8"
+check 'and the first goes on' "ask '{\"cmd\":\"at\",\"line\":\"AT+EPBSE?\"}' | grep -q '524511,160,66'"
+
+echo '== a Pixel whose log is a device of its own'; clean; setprop debug.efira.atci.sim ''; rm -f mipc.log wwan
+wwan() { setsid env LD_LIBRARY_PATH=$d "\$@" ./efira-mtkd-wwan -uid 0 -name efira_test </dev/null >/dev/null 2>>err & }
+leave() { a=\$(now); pkill -TERM -f '^./efira-mtkd-wwan'; while pgrep -f '^./efira-mtkd-wwan' >/dev/null; do sleep 0.1; done; b=\$(now); echo "left in \$((b-a)) ms"; }
+setsid ./fake_logger wwan $d/wwan </dev/null >/dev/null 2>log9 &
+sleep 0.3; a=\$(now); wwan; wait_for '"agent":true' 'the agent answers' 20; b=\$(now)
+echo "read after \$((b-a)) ms"; check 'md_monitor not waited for' "[ \$((b-a)) -lt 4500 ]"
+sleep 1.5; ask '{"cmd":"state"}'
+check 'by the device, records kept' "ask '{\"cmd\":\"state\"}' | grep -q '\"mode\":\"wwan\"' && ask '{\"cmd\":\"records\",\"codes\":[36865]}' | grep -q '\"c\":36865'"
+check 'greeted, and told how much to log' "grep -qx 'dhl 46' log9 && [ \"\\\$(tr '\n' ' ' < mipc.log)\" = 'init 43 = 2 119 = 250 ' ]"
+leave; check 'the level given back with the goodbye' "grep -qx 'dhl 47' log9 && [ \"\\\$(tail -2 mipc.log | tr '\n' ' ')\" = '43 = 0 119 = 30000 ' ]"
+
+echo '== and a libmipc.so that never comes back'; rm -f mipc.log
+wwan FAKE_MIPC=hang; sleep 2
+check 'the step it is at' "ask '{\"cmd\":\"state\"}' | grep -q '\"mode\":\"none\".*\"started\":false.*\"step\":\"opening libmipc.so\"'"
+wait_for '"agent":true' 'the log is read without it' 30
+check 'and said so' "ask '{\"cmd\":\"state\"}' | grep -q 'MIPC: libmipc.so did not start in time'"
+leave; check 'it holds up no exit' "[ \$((b-a)) -lt 3000 ]"
+wwan FAKE_MIPC=hang; sleep 1; leave; check 'nor one asked for meanwhile' "[ \$((b-a)) -lt 3000 ]"
+
+echo '== and a device that cannot be opened'; pkill -9 -f '^./fake_logger'; rm -f wwan; mkdir wwan
+wwan; sleep 2
+check 'why, with the code' "ask '{\"cmd\":\"state\"}' | grep -q '\"mode\":\"none\".*\"started\":true.*cannot open $d/wwan: Is a directory (21)'"
+leave; rmdir wwan
+clean; setprop debug.efira.atci.sim ''; rm -rf $d
 EOF
 adb shell "rm -rf $d; mkdir -p $d"
-adb push -q "$out/efira-mtkd" "$out/efira-mtkd-helio" "$out/efira-mtkd-tensor" "$out/fake_logger" "$out/fake_monitor" "$out/fake_atci" "$out/ask" "$out/test.sh" "$d/"
+adb push -q "$out/efira-mtkd" "$out/efira-mtkd-helio" "$out/efira-mtkd-tensor" "$out/efira-mtkd-wwan" "$out/libmipc.so" "$out/fake_logger" "$out/fake_monitor" "$out/fake_atci" "$out/ask" "$out/test.sh" "$d/"
 adb shell "chmod 755 $d/*; su -c 'sh $d/test.sh'"

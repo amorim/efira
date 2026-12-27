@@ -21,9 +21,9 @@ class CellFileMergeTest {
         FileCellIndex.build(listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse(bytes))), cells)
 
     /** [file] with what the phone found on [met] written into it; checks that the file then has it all. */
-    private fun merged(file: ByteArray, vararg met: RadioCell, changed: Int, added: Int): ByteArray {
+    private fun merged(file: ByteArray, vararg met: RadioCell, changed: Int, added: Int, azimuth: Int = -1): ByteArray {
         val plain = index(file)
-        val cells = met.map { (plain.lacking(it, day) as FileCellIndex.Lacking.Cell).cell }
+        val cells = met.map { (plain.lacking(it, day) as FileCellIndex.Lacking.Cell).cell.let { cell -> if (azimuth >= 0) cell.aimed(azimuth) else cell } }
         val over = index(file, cells).collected
         val out = ByteArrayOutputStream()
         val bands = over.first().site.table
@@ -37,7 +37,8 @@ class CellFileMergeTest {
         return out.toByteArray()
     }
 
-    private fun merged(file: String, vararg met: RadioCell, changed: Int, added: Int): String = merged(file.toByteArray(), *met, changed = changed, added = added).decodeToString()
+    private fun merged(file: String, vararg met: RadioCell, changed: Int, added: Int, azimuth: Int = -1): String =
+        merged(file.toByteArray(), *met, changed = changed, added = added, azimuth = azimuth).decodeToString()
 
     @Test
     fun onlyTheRowsOfTheCellsChange() {
@@ -98,8 +99,8 @@ class CellFileMergeTest {
     }
 
     /** [file] with the cells of a site it lacks written into it; [exact]: it stands there for certain. */
-    private fun withNew(file: String, vararg met: RadioCell, bits: Int = 24, exact: Boolean = true): Pair<String, CellFileMerge.Result> {
-        val cells = met.map { CollectedCell.ofItsOwnSite(it, bits, day)!!.placedAt(51.5, 6.75, if (exact) 0 else 80) }
+    private fun withNew(file: String, vararg met: RadioCell, bits: Int = 24, exact: Boolean = true, name: String? = null, azimuth: Int = -1): Pair<String, CellFileMerge.Result> {
+        val cells = met.map { CollectedCell.ofItsOwnSite(it, bits, day)!!.placedAt(51.5, 6.75, if (exact) 0 else 80).called(name).aimed(azimuth) }
         val out = ByteArrayOutputStream()
         val result = CellFileMerge.merge({ file.toByteArray().inputStream() }, out, null, emptyList(), cells, { _, _ -> null })
         if (exact) assertEquals(result.cells, index(out.toByteArray(), cells).told.map { it.key }.toSet())
@@ -146,5 +147,63 @@ class CellFileMergeTest {
     fun theFilesNumberOfTheSameCarrierStays() {
         val file = "tech;mcc;mnc;site;lat;lon;area;node;cell;code;channel\nLTE;262;02;Mill;51.27;6.52;10;700;1;11;37900\n"
         assertEquals(file.replace(";11;", ";12;"), merged(file, lte(1, 12, 40_540), changed = 1, added = 0))
+    }
+
+    private fun detail(id: Long, width: Int, ports: Int, tech: CellTech = CellTech.LTE) =
+        CellKey(262_002, tech, id).let { it to CellDetails(it, Prevailing(width, 9), if (ports > 0) Prevailing(ports, 9) else null, 120, day) }
+
+    @Test
+    fun theWidthAndPortsOfItsCellsAreWritten() {
+        val file = "tech;mcc;mnc;site;lat;lon;node;cell;tac;pci;earfcn;azimuth\n" +
+            "LTE;262;02;Mill;51.27;6.52;700;1;10;11;1300;\n" +
+            "LTE;262;02;Mill;51.27;6.52;700;2;10;12;1300;"
+        fun write(text: String, news: List<CollectedCell>, vararg details: Pair<CellKey, CellDetails>): Pair<String, CellFileMerge.Result> {
+            val out = ByteArrayOutputStream()
+            val result = CellFileMerge.merge({ text.toByteArray().inputStream() }, out, null, emptyList(), news, { _, _ -> null }, mapOf(*details))
+            return out.toString(Charsets.UTF_8.name()) to result
+        }
+        val (after, result) = write(file, emptyList(), detail(700 * 256 + 2, 1_400, 2))
+        assertEquals("an estimated azimuth stays out of it", file.replace("azimuth\n", "azimuth;bandwidth;ports\n").replace("11;1300;\n", "11;1300;;;\n") + ";1.4;2", after)
+        assertEquals(1 to 0, result.changed to result.added)
+        val read = index(after.toByteArray())
+        assertTrue("the file has them now", read.lacking(listOf(detail(700 * 256 + 2, 1_400, 2).second)).isEmpty())
+        assertEquals(1, read.lacking(listOf(detail(700 * 256 + 2, 20_000, 2).second, detail(701 * 256 + 2, 20_000, 2).second)).values.single().size)
+        // The row of a new cell is made of another's: without the other's figures.
+        val fresh = (read.lacking(lte(7, 17, 6300), day) as FileCellIndex.Lacking.Cell).cell
+        assertTrue(write(after, listOf(fresh)).first.contains("700;7;10;17;6300;;;\n"))
+        assertTrue(write(after, listOf(fresh), detail(700 * 256 + 7, 10_000, 4)).first.contains("700;7;10;17;6300;;10;4\n"))
+        val comma = "tech;mcc;mnc;site;lat;lon;node;cell;bandwidth\nLTE;262;02;Mill;51,27;6,52;700;1;\n"
+        assertTrue("the file's decimal comma", write(comma, emptyList(), detail(700 * 256 + 1, 1_400, 0)).first.endsWith("700;1;1,4\n"))
+    }
+
+    @Test
+    fun anAzimuthSetByHandIsWritten() {
+        val file = "tech;mcc;mnc;site;lat;lon;node;cell;tac;pci;earfcn;azimuth\n" +
+            "LTE;262;02;Mill;51.27;6.52;700;1;10;11;1300;\n" +
+            "LTE;262;02;Mill;51.27;6.52;700;2;10;12;1300;999\n" +
+            "LTE;262;02;Mill;51.27;6.52;700;3;10;13;1300;245.5\n"
+        assertEquals(
+            "into a changed row and a new one", file.replace("1;10;11;1300;\n", "1;10;21;1300;120\nLTE;262;02;Mill;51.27;6.52;700;7;10;17;6300;120\n").replace("12;1300;999", "22;1300;120"),
+            merged(file, lte(1, 21, 1300), lte(2, 22, 1300), lte(7, 17, 6300), changed = 2, added = 1, azimuth = 120),
+        )
+        assertEquals("the file's own stays", file.replace("13;1300", "23;1300"), merged(file, lte(3, 23, 1300), changed = 1, added = 0, azimuth = 120))
+        // The cell is as the file has it, but for the azimuth.
+        val cell = lte(1, 11, 1300).let { CollectedCell.ofItsOwnSite(it, 24, day)!!.placedAt(51.27, 6.52, 0).aimed(0) }
+        val over = index(file.toByteArray(), listOf(cell)).collected.single()
+        val out = ByteArrayOutputStream()
+        CellFileMerge.merge({ file.toByteArray().inputStream() }, out, null, listOf(over.cell), emptyList(), { _, _ -> null })
+        assertEquals(file.replace("1;10;11;1300;\n", "1;10;11;1300;0\n"), out.toString(Charsets.UTF_8.name()))
+        val without = "tech;mcc;mnc;site;lat;lon;node;cell;tac;pci;earfcn\nLTE;262;02;Mill;51.27;6.52;700;1;10;11;1300\n"
+        assertEquals(without.replace("earfcn\n", "earfcn;azimuth\n").replace("11;1300\n", "21;1300;120\n"), merged(without, lte(1, 21, 1300), changed = 1, added = 0, azimuth = 120))
+    }
+
+    @Test
+    fun aNewSiteComesWithItsNameAndAzimuth() {
+        val file = "tech;mcc;mnc;site;lat;lon;node;cell;tac;pci;earfcn;azimuth\nLTE;262;02;Post;51.27;6.52;700;1;10;11;1300;0\n"
+        val (after, _) = withNew(file, lte(1, 21, 1300, node = 900), name = "Old \"mill\"; north", azimuth = 240)
+        assertEquals(file + "LTE;262;02;\"Old \"\"mill\"\"; north\";51.500000;6.750000;900;1;10;21;1300;240\n", after)
+        assertEquals("Old \"mill\"; north", CellFileParser.parse(after).sites.last().name)
+        val quoted = file.replace("Post", "\"Post\"")
+        assertEquals(quoted + "LTE;262;02;\"Mill\";51.500000;6.750000;900;1;10;21;1300;\n", withNew(quoted, lte(1, 21, 1300, node = 900), name = "Mill").first)
     }
 }

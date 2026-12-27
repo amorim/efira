@@ -37,18 +37,34 @@ class NrCarriersTest {
     }
 
     @Test
-    fun aMatrixHasFiveCarriersInALineAndTheRestBelow() {
-        assertEquals(listOf(1), carrierBlocks(1))
-        assertEquals(listOf(5), carrierBlocks(5))
-        assertEquals(listOf(5, 1), carrierBlocks(6))
+    fun moreCarriersThanALineHoldsPairUp() {
+        fun rows(columns: Int, vararg blocks: Int) = CarrierPlan(columns, pairs = false, blocks.toList())
+        fun pairs(columns: Int, vararg blocks: Int) = CarrierPlan(columns, pairs = true, blocks.toList())
+        assertEquals(rows(1, 1), carrierPlan(1))
+        assertEquals(rows(5, 5), carrierPlan(5))
+        assertEquals(pairs(3, 6), carrierPlan(6))
+        assertEquals(pairs(4, 7), carrierPlan(7))
         // NR-DC on Verizon: n77 and seven n261.
-        assertEquals(listOf(5, 3), carrierBlocks(8))
-        assertEquals(listOf(5, 5), carrierBlocks(10))
-        assertEquals(listOf(5, 5, 5, 1), carrierBlocks(16))
-        // A narrow page.
-        assertEquals(listOf(4), carrierBlocks(4, line = 4))
-        assertEquals(listOf(4, 1), carrierBlocks(5, line = 4))
-        assertEquals(listOf(4, 4), carrierBlocks(8, line = 4))
+        assertEquals(pairs(4, 8), carrierPlan(8))
+        assertEquals(pairs(5, 10), carrierPlan(10))
+        assertEquals(pairs(5, 9, 2), carrierPlan(11))
+        assertEquals(pairs(5, 10, 6), carrierPlan(16))
+        // Three in a line, as picked.
+        assertEquals(rows(3, 3), carrierPlan(3, line = 3))
+        assertEquals(pairs(2, 4), carrierPlan(4, line = 3))
+        assertEquals(pairs(3, 5), carrierPlan(5, line = 3))
+        assertEquals(pairs(3, 5, 2), carrierPlan(7, line = 3))
+        assertEquals(pairs(3, 6, 6, 2), carrierPlan(14, line = 3))
+        // Four, or a narrow page.
+        assertEquals(rows(4, 4), carrierPlan(4, line = 4))
+        assertEquals(pairs(3, 5), carrierPlan(5, line = 4))
+        assertEquals(pairs(4, 8), carrierPlan(8, line = 4))
+        // Every carrier has its place, and the first alone only where the count is odd.
+        for (line in 3..5) for (count in 1..16) assertEquals(count, carrierPlan(count, line).blocks.sum())
+        assertEquals(listOf(listOf(0), listOf(1, 2), listOf(3, 4)), paired(List(5) { it }))
+        assertEquals(listOf(listOf(0, 1), listOf(2, 3)), paired(List(4) { it }))
+        assertEquals(listOf("PCell/S1", "SCell 2/3", ""), nrPairTitles(listOf("PCell", "SCell 1", "SCell 2", "SCell 3"), 3))
+        assertEquals(listOf("PCell", "PSCell/S1"), nrPairTitles(listOf("PCell", "PSCell", "SCell 1"), 2))
     }
 
     @Test

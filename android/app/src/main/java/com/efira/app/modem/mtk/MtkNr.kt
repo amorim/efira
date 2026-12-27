@@ -138,7 +138,7 @@ object MtkNr {
                 }
                 if (one.isEmpty()) break@blocks
                 records += one; signedRecords += sone
-                var step = layout.stride
+                var step = if (code == NR_SRS) srsStride(body, count, layout.stride) else layout.stride
                 layout.partCount?.let { field ->
                     val n = bits(body, field.bit + at, field.width)?.toInt() ?: 0
                     parts += (0 until n).map { j ->
@@ -159,6 +159,10 @@ object MtkNr {
         return Read(once, signedOnce, records, signedRecords, parts)
     }
 
+    /** A record of 0x9008 v9 has 224 bits, but a Dimensity 9400 writes v8's 192 under that number: what the body holds decides. */
+    private fun srsStride(body: ByteArray, count: Int, stride: Int): Int = if (body.size * 8 - 32 == count * SRS_SHORT) SRS_SHORT else stride
+
+    private const val SRS_SHORT = 192
     private const val MAX_RECORDS = 32
 
     /** Field counting a neighbour measurement's blocks; bits of each block's count; max cells read over all blocks. */
@@ -587,6 +591,10 @@ object MtkNr {
         /** NR-DC's PSCell: the secondary group's SpCell while the RRC state says NR-DC; null otherwise. */
         val nrdcCell: NrIdentity? get() = scgCell?.takeIf { nrdc }
 
+        /** The RRC state says NR is the leg beside LTE (EN-DC's 9 and 10). */
+        var endc = false
+            private set
+
         /** When the modem last reported an SCG failure (0x960F), ms. */
         var scgFailedAt: Long = 0L
             private set
@@ -620,6 +628,7 @@ object MtkNr {
                 NR_RRC_STATE -> r.once["RRC State"]?.toInt()?.let { state ->
                     rrc = RRC_STATES[state]
                     nrdc = state == NRDC_ADDED || state == NRDC_SUSPENDED
+                    endc = state == ENDC_ADDED || state == ENDC_SUSPENDED
                     if (rrc != CONNECTED) {
                         headroom.clear()
                         drx.clear()
@@ -655,6 +664,7 @@ object MtkNr {
                     scgFailedAt = at
                     scgCell = null
                     nrdc = false
+                    endc = false
                 }
             }
         }
@@ -681,6 +691,8 @@ object MtkNr {
                 1 to IDLE, 2 to IDLE, 3 to "CONNECTING", 4 to CONNECTED, 5 to IDLE, 6 to CONNECTED, 7 to CONNECTED, 8 to "INACTIVE",
                 9 to CONNECTED, 10 to CONNECTED, 11 to CONNECTED, 12 to CONNECTED, 13 to "CONNECTING",
             )
+            private const val ENDC_ADDED = 9
+            private const val ENDC_SUSPENDED = 10
             private const val NRDC_ADDED = 11
             private const val NRDC_SUSPENDED = 12
 
@@ -695,6 +707,12 @@ object MtkNr {
 
     /** Max age of a record that still counts as current. */
     private const val FRESH_MS = 2_000L
+
+    /** Max age of a serving measurement whose cell is still tracked ([Measurings.tracked]). */
+    private const val SERVING_HELD_MS = 5_000L
+
+    /** How far back a stack's serving NR cells count as its own: FRESH_MS before the oldest record still counted. */
+    private const val SERVED_MS = 2 * FRESH_MS
 
     /** Neighbours are measured only occasionally (in idle, once per paging cycle or less often). */
     private const val NEIGHBOUR_FRESH_MS = 10_000L
@@ -749,6 +767,15 @@ object MtkNr {
         private var lteSince = Long.MIN_VALUE
         private var lteLast = Long.MIN_VALUE
 
+        /** The same of each NR serving cell: since when, and when last. */
+        private val spans = HashMap<Cell, Pair<Long, Long>>()
+
+        /** When the modem synchronised to a serving cell's TRS or SSB, by carrier index and PCI ([tracked]). */
+        private val synced = HashMap<Pair<Int, Int>, MutableList<Long>>()
+
+        /** A record seen again in a later round is the same measurement. */
+        private fun MutableList<Long>.note(at: Long) { if (none { abs(it - at) < ONE_MEASURING_MS }) add(at) }
+
         /** Takes a round's [records] at [now], ms. */
         fun on(records: List<Record>, now: Long) {
             this.now = now
@@ -759,23 +786,36 @@ object MtkNr {
             }
             for (r in records) {
                 if (r.ageMs > RHYTHM_MS) continue
+                if (r.code == NR_TRS_RX || r.code == NR_SSB_RX) antennas(r.code, r.body)?.let { synced.getOrPut(it.carrier to it.pci) { ArrayList() }.note(now - r.ageMs) }
                 val cell = when (r.code) {
                     SERVING -> serving(r.body)?.let { s -> Cell(SERVING, s.carrier ?: -1, s.arfcn, s.pci) }
                     LTE_SERVING -> MtkLte.serving(r.body)?.takeIf { it.carrier > 0 }?.let { Cell(LTE_SERVING, it.carrier, it.earfcn, it.pci) }
                     else -> null
                 } ?: continue
-                val at = now - r.ageMs
-                val list = times.getOrPut(cell) { ArrayList() }
-                // A record seen again in a later round is the same measurement.
-                if (list.none { abs(it - at) < ONE_MEASURING_MS }) list += at
+                times.getOrPut(cell) { ArrayList() }.note(now - r.ageMs)
             }
-            for (list in times.values) {
+            for ((cell, list) in times) if (cell.code == SERVING) for (at in list.sorted()) {
+                val span = spans[cell]
+                if (span == null || at - span.second > FRESH_MS) spans[cell] = at to at
+                else if (at > span.second) spans[cell] = span.first to at
+            }
+            for (list in times.values + synced.values) {
                 list.removeAll { now - it > RHYTHM_MS }
                 list.sortDescending()
                 while (list.size > KEPT) list.removeAt(list.lastIndex)
             }
             times.values.removeAll { it.isEmpty() }
+            spans.keys.retainAll(times.keys)
+            synced.values.removeAll { it.isEmpty() }
         }
+
+        /**
+         * True while the modem keeps synchronised to the NR serving cell of [carrier] (null: any) and [pci] by its TRS
+         * or SSB (by that rhythm, [measuring]), whatever its serving measurement does: in connected DRX a Dimensity 9400
+         * left 1.6 s between two of those and synchronised every 0.3 s all along.
+         */
+        fun tracked(carrier: Int?, pci: Int): Boolean =
+            synced.any { (of, at) -> of.second == pci && (carrier == null || of.first == carrier) && measuring(at.map { now - it }) }
 
         /**
          * SCells of [code] measured recently but no longer ([measuring], at least [least]), except those [except]
@@ -791,13 +831,15 @@ object MtkNr {
 
         /**
          * The NR leg beside LTE: NR serving cells measured now ([measuring], held at least 1 s: while the SCG is
-         * reconfigured its PCell is measured every 0.8 s instead of 0.4 s), not before the LTE PCell's measuring began
-         * (SA cells measured up to the move to LTE linger a second by their rhythm and are no leg), and after [ended],
-         * when signalling last ended the leg (ms; null: never).
+         * reconfigured its PCell is measured every 0.8 s instead of 0.4 s) or still [tracked], not before the LTE
+         * PCell's measuring began (SA cells measured up to the move to LTE linger a second by their rhythm and are no
+         * leg), and after [ended], when signalling last ended the leg (ms; null: never). [paused]: nothing is measured
+         * for the moment ([anchored]), so the last measurements stand for FRESH_MS.
          */
-        fun leg(ended: Long? = null): Set<Cell> {
+        fun leg(ended: Long? = null, paused: Boolean = false): Set<Cell> {
             val active = times.filter { (cell, at) ->
-                cell.code == SERVING && at.first() >= lteSince && (ended == null || at.first() > ended) && measuring(at.map { now - it })
+                cell.code == SERVING && at.first() >= lteSince && (ended == null || at.first() > ended) &&
+                    (if (paused) now - at.first() <= FRESH_MS else measuring(at.map { now - it }) || tracked(cell.carrier.takeIf { it >= 0 }, cell.pci))
             }
             // One cell per carrier index: right after a PSCell or SCell change, the old cell lingers in its hold window
             // beside the new one.
@@ -806,9 +848,22 @@ object MtkNr {
             }
         }
 
+        /**
+         * True if NR's measuring stopped with the LTE PCell's: the NR cell measured last was measured beside the PCell
+         * and no more than [TOGETHER_MS] after it. One that goes on alone (a move to SA) is past that by the time the
+         * PCell's measurement is FRESH_MS old; one first measured after the PCell was never its leg.
+         */
+        fun anchored(): Boolean {
+            val (since, last) = spans.values.maxByOrNull { it.second } ?: return false
+            return lteLast != Long.MIN_VALUE && since <= lteLast && last - lteLast <= TOGETHER_MS
+        }
+
         companion object {
             /** Measurements kept per cell to find its rhythm. */
             private const val KEPT = 4
+
+            /** An anchor and its leg stop being measured within this. */
+            private const val TOGETHER_MS = 1_000L
 
             /** Measurings from [records] alone, at their ages before [now]. */
             fun of(records: List<Record>, now: Long = 0) = Measurings().apply { on(records, now) }
@@ -821,7 +876,9 @@ object MtkNr {
      * along with anything else of the last seconds under its index, as RRC released it.
      */
     fun statistics(records: List<Record>, measured: Measurings = Measurings.of(records)): JSONObject? {
-        val fresh = records.filter { it.ageMs <= FRESH_MS }.sortedByDescending { it.ageMs }
+        val fresh = records.filter { r ->
+            r.ageMs <= FRESH_MS || (r.code == SERVING && r.ageMs <= SERVING_HELD_MS && serving(r.body)?.let { measured.tracked(it.carrier, it.pci) } == true)
+        }.sortedByDescending { it.ageMs }
         // SCells no longer measured, by index and cell.
         val stopped = measured.stopped(SERVING).map { it.carrier to (it.pci to it.channel) }.toSet()
         // Freshest of each kind per carrier: sorted oldest first, so later records replace earlier ones.
@@ -876,15 +933,16 @@ object MtkNr {
         for (index in indexes) {
             val cell = cells[index]
             // The cell, in order: as the DCIs name it (DCI Info, else DCI Stats); the measurement for this carrier
-            // index; the only cell measured.
+            // index; the only cell measured. Its channel only from a record of the same cell.
             val ps = puschStats[index]
             val pciNamed = named[index] ?: cell?.pci ?: ps?.pci
-            val measured = pciNamed?.let { p -> serving[p to (cell?.arfcn ?: ps?.arfcn ?: -1L)] ?: serving.values.firstOrNull { it.pci == p && it.carrier == index } ?: serving.values.firstOrNull { it.pci == p } }
+            val arfcnNamed = cell?.takeIf { it.pci == null || it.pci == pciNamed }?.arfcn ?: ps?.takeIf { it.pci == null || it.pci == pciNamed }?.arfcn
+            val measured = pciNamed?.let { p -> serving[p to (arfcnNamed ?: -1L)] ?: serving.values.firstOrNull { it.pci == p && it.carrier == index } ?: serving.values.firstOrNull { it.pci == p } }
                 ?: serving.values.firstOrNull { it.carrier == index }?.takeIf { pciNamed == null }
                 ?: serving.values.singleOrNull()?.takeIf { index == 0 && pciNamed == null }
             val set = settings.values.lastOrNull { c -> if (pciNamed != null) c.pci == pciNamed && (measured == null || c.arfcn == measured.arfcn) else measured?.let { c.pci == it.pci && c.arfcn == it.arfcn } ?: false }
             val pci = pciNamed ?: measured?.pci ?: continue
-            val arfcn = measured?.arfcn ?: cell?.arfcn ?: set?.arfcn ?: ps?.arfcn ?: continue
+            val arfcn = measured?.arfcn ?: arfcnNamed ?: set?.arfcn ?: continue
             val o = JSONObject().put("cc", index).put("pcell", index == 0).put("pci", pci).put("arfcn", arfcn)
             (measured?.band ?: set?.band ?: ps?.band)?.let { o.put("band", it) }
             (set?.scsKhz ?: measured?.scsKhz)?.let { o.put("scs", it) }
@@ -894,7 +952,8 @@ object MtkNr {
             val sb = syncBeams[index]
             (measured?.rsrp ?: sb?.rsrp)?.let { o.put("rsrp", it) }
             measured?.rsrq?.let { o.put("rsrq", it) }
-            (measured?.sinr ?: sb?.snr)?.let { o.put("sinr", it) }
+            // The beam's SNR is no substitute: 23–28 dB beside an SS-SINR of 2–4 (Dimensity 9400).
+            measured?.sinr?.let { o.put("sinr", it) }
             measured?.ssb?.let { o.put("ssb", it) }
             // The serving measurement has two receive chains; the SSB measurement has all four.
             val heardBy = ssb[index]?.takeIf { it.pci == pci && it.rsrp.any { v -> v != null } }
@@ -960,6 +1019,30 @@ object MtkNr {
         layers(records)?.let { out.put("layers", JSONObject().put("nr", it)) }
         beams(records, stopped)?.let { out.put("nr_nb", it) }
         return out
+    }
+
+    /** The NR cells (PCI, channel) [records]' stack measured as serving in the last [SERVED_MS]. */
+    fun served(records: List<Record>): Set<Pair<Int, Long>> =
+        records.filter { it.code == SERVING && it.ageMs <= SERVED_MS }.mapNotNull { r -> serving(r.body)?.let { it.pci to it.arfcn } }.toSet()
+
+    /**
+     * [records] of one protocol stack without those that count another SIM's cell: when NR passes from one SIM to the
+     * other, a second's scheduling on the old SIM's cell comes under the new SIM's stack (Dimensity 800U; inferred from
+     * its carriers, which had one SIM's levels and the other's PCI). Such a record names a cell another stack serves
+     * ([others]) and this one does not ([own]).
+     */
+    fun withoutOthers(records: List<Record>, own: Set<Pair<Int, Long>>, others: Set<Pair<Int, Long>>): List<Record> {
+        if (others.isEmpty()) return records
+        fun among(cells: Set<Pair<Int, Long>>, pci: Int, arfcn: Long?) = cells.any { it.first == pci && (arfcn == null || it.second == arfcn) }
+        return records.filterNot { r ->
+            val (pci, arfcn) = when (r.code) {
+                NR_DCI -> grants(r.body)?.let { it.pci to null }
+                DCI -> dci(r.body)?.let { it.pci to it.arfcn }
+                NR_PUSCH_STATS -> puschStats(r.body)?.let { it.pci to it.arfcn }
+                else -> null
+            } ?: return@filterNot false
+            pci != null && among(others, pci, arfcn) && !among(own, pci, arfcn)
+        }
     }
 
     /**

@@ -7,6 +7,9 @@ import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.qc.DiagStats
 import kotlin.math.abs
 
+internal fun ResolvedSim.withDiag(diag: DiagStats?): ResolvedSim =
+    if (diag === sim.diag) this else ResolvedSim(sim.copy(diag = diag), operator, primary, secondary, neighbours)
+
 /**
  * The carrier figures each SIM last had, without root. They come beside Android's cells and only while both name the same
  * cell, and after a handover the two do so a second or two apart. Such a reading keeps the last figures, so the pages of
@@ -27,21 +30,18 @@ internal class LastFigures {
         sim.sim.diag?.let { own ->
             bySlot[slot] = Kept(at, rat, own)
             own.speech?.let { talks[slot] = Talk(at, rat, it, own.callLink) }
-            return with(sim, talking(slot, rat, own, at))
+            return sim.withDiag(talking(slot, rat, own, at))
         }
         val kept = bySlot[slot]?.takeIf { abs(at - it.at) < KEEP_MS && it.rat == rat } ?: return sim
-        return with(sim, talking(slot, rat, kept.diag, at))
+        return sim.withDiag(talking(slot, rat, kept.diag, at))
     }
 
     /** [diag] with the SIM's call of a moment ago where it has none; the access it ran over only on the same technology. */
     private fun talking(slot: Int, rat: Rat?, diag: DiagStats, at: Long): DiagStats {
-        if (diag.speech != null || diag.ratesMeasured || (rat != Rat.LTE && rat != Rat.NR)) return diag
+        if (diag.speech != null || diag.ratesMeasured || (rat != null && rat != Rat.LTE && rat != Rat.NR)) return diag
         val talk = talks[slot]?.takeIf { abs(at - it.at) < KEEP_MS } ?: return diag
         return diag.copy(speech = talk.speech, callLink = talk.link?.let { if (talk.rat == rat) it else it.copy(access = null) })
     }
-
-    private fun with(sim: ResolvedSim, diag: DiagStats): ResolvedSim =
-        if (diag === sim.sim.diag) sim else ResolvedSim(sim.sim.copy(diag = diag), sim.operator, sim.primary, sim.secondary, sim.neighbours)
 
     private companion object {
         /** Two readings and a bit: one lacks them, the next has the new cell's. */

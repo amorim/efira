@@ -23,7 +23,7 @@ import java.util.Locale
 import java.util.zip.ZipEntry
 
 /**
- * The modem's NVRAM records (root, a modem whose log the helper reads): names, sizes and layouts from the phone's own
+ * The modem's NVRAM records (root, or a modem whose log the helper reads): names, sizes and layouts from the phone's own
  * database (MtkDatabase), each record read and written through the modem's NVRAM task (MtkNvramProtocol).
  *
  * A write changes only bit fields the database describes and [NvramGuard] allows, checked against the record as the
@@ -95,20 +95,23 @@ class MtkNvram(
         }
     }
 
-    /** A write under [exchange]: null when the modem confirms it, else why not. */
-    private fun writeNow(database: MtkDatabase, protocol: MtkNvramProtocol, lid: NvramLid, record: Int, bytes: ByteArray): String? {
+    /** What came back for a write: [failure] null when the modem confirmed it, [refused] when the write surely did not happen. */
+    internal class Reply(val failure: String?, val refused: Boolean = false)
+
+    /** A write under [exchange]. */
+    private fun writeNow(database: MtkDatabase, protocol: MtkNvramProtocol, lid: NvramLid, record: Int, bytes: ByteArray): Reply {
         val tag = nextTag()
-        val confirmId = protocol.writeConfirm ?: return "this modem's database names no NVRAM write"
+        val confirmId = protocol.writeConfirm ?: return Reply("this modem's database names no NVRAM write", refused = true)
         return try {
             val confirm = protocol.written(source.nvramExchange(protocol, protocol.writeMessage(lid.number, record, tag, bytes), tag, confirmId.number))
             when {
-                confirm == null || confirm.access != tag -> "an answer of another kind"
-                confirm.lid != lid.number || confirm.record != record -> "an answer for another record"
-                confirm.result != 0 -> "the modem refused: " + database.resultName(confirm.result)
-                else -> null
+                confirm == null || confirm.access != tag -> Reply("an answer of another kind")
+                confirm.lid != lid.number || confirm.record != record -> Reply("an answer for another record")
+                confirm.result != 0 -> Reply("the modem refused: " + database.resultName(confirm.result), refused = true)
+                else -> Reply(null)
             }
         } catch (failure: IOException) {
-            failure.message ?: "no answer"
+            Reply(failure.message ?: "no answer")
         }
     }
 
@@ -130,8 +133,11 @@ class MtkNvram(
     /** Something was written since the app started: the modem reads its settings only when it starts. */
     val wrote: StateFlow<Boolean> get() = wroteState
 
-    /** How a write went: the record as read back after it ([bytes]), and [failure] when it did not go as asked. */
-    class Written(val bytes: ByteArray?, val failure: String?)
+    /**
+     * How a write went: the record as read back after it ([bytes]), and [failure] when it did not go as asked. [unsure]:
+     * it went out, and neither a confirm nor the record itself tells whether the modem took it.
+     */
+    class Written(val bytes: ByteArray?, val failure: String?, val unsure: Boolean = false)
 
     /**
      * Writes [after] as record [record] of [lid], where the app last read [before]. Refused when the record now differs
@@ -153,18 +159,18 @@ class MtkNvram(
             if (current.contentEquals(after)) return@withLock Written(current, null)
             // Kept before the write goes out: the old bytes must survive whatever happens to the write.
             keep(lid, record, current, after)
-            val refused = writeNow(database, protocol, lid, record, after)
+            val reply = writeNow(database, protocol, lid, record, after)
             val back = readNow(database, protocol, lid, record).bytes
             settle(lid, record, back)
-            val changed = summary(database, lid, current, after)
-            note("NVRAM: ${lid.short} record $record " + (refused?.let { "not written ($it): $changed" } ?: "written: $changed"))
-            if (refused == null) wroteState.value = true
-            when {
-                refused != null -> Written(back, refused)
-                back == null -> Written(null, "written, but not read back")
-                !back.contentEquals(after) -> Written(back, "written, but the modem kept something else")
-                else -> Written(back, null)
+            val outcome = outcome(reply, back) { it.contentEquals(after) }
+            val how = when {
+                outcome.failure == null -> "written"
+                outcome.unsure -> "not confirmed (${outcome.failure})"
+                else -> "not written (${outcome.failure})"
             }
+            note("NVRAM: ${lid.short} record $record $how: " + summary(database, lid, current, after))
+            if (mayHaveChanged(reply, outcome, current)) wroteState.value = true
+            outcome
         }
     }
 
@@ -195,15 +201,14 @@ class MtkNvram(
                     continue
                 }
                 val restored = kept.restored(current)
-                val refused = writeNow(database, protocol, lid, kept.record, restored)
+                val reply = writeNow(database, protocol, lid, kept.record, restored)
                 val back = readNow(database, protocol, lid, kept.record).bytes
                 settle(lid, kept.record, back)
-                note("NVRAM: ${lid.short} record ${kept.record} " + (refused?.let { "not put back ($it)" } ?: "put back"))
-                if (refused == null) wroteState.value = true
-                when {
-                    refused != null -> failures += "${kept.short} ${kept.record}: $refused"
-                    back == null || !kept.isBack(back) -> failures += "${kept.short} ${kept.record}: the modem kept something else"
-                }
+                val outcome = outcome(reply, back) { it.size == kept.before.size && kept.isBack(it) }
+                val why = outcome.failure?.let { if (outcome.unsure) "not confirmed: $it" else it }
+                note("NVRAM: ${lid.short} record ${kept.record} " + (why?.let { "not put back ($it)" } ?: "put back"))
+                if (mayHaveChanged(reply, outcome, current)) wroteState.value = true
+                if (why != null) failures += "${kept.short} ${kept.record}: $why"
             }
         }
         failures.takeIf { it.isNotEmpty() }?.joinToString("; ")
@@ -338,5 +343,23 @@ class MtkNvram(
 
     fun stopExport() {
         exportJob?.cancel()
+    }
+
+    internal companion object {
+        /**
+         * How a write went by the modem's [reply] and [back], the record read after it, which is as wanted when [asWanted].
+         * The record decides over the reply: a confirm can be lost after the write was done, the more so without root,
+         * where it is caught in the log.
+         */
+        fun outcome(reply: Reply, back: ByteArray?, asWanted: (ByteArray) -> Boolean): Written = when {
+            back != null && asWanted(back) -> Written(back, null)
+            back != null -> Written(back, reply.failure ?: "the modem kept something else")
+            reply.refused -> Written(null, reply.failure)
+            else -> Written(null, reply.failure ?: "the record could not be read back", unsure = true)
+        }
+
+        /** Whether the record may differ now from [before], so that the modem has to restart to take it. */
+        fun mayHaveChanged(reply: Reply, outcome: Written, before: ByteArray): Boolean =
+            outcome.bytes?.let { !it.contentEquals(before) } ?: !reply.refused
     }
 }

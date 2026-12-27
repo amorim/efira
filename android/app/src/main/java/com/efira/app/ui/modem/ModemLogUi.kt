@@ -103,9 +103,11 @@ import com.efira.app.modem.log.AnonymousLog
 import com.efira.app.modem.log.Cursor
 import com.efira.app.modem.log.LogCut
 import com.efira.app.modem.log.LogSweep
+import com.efira.app.modem.log.LogExporter
 import com.efira.app.modem.log.LogFormat
 import com.efira.app.modem.log.OpenedLog
 import com.efira.app.modem.log.LogStore
+import com.efira.app.modem.log.logExporters
 import com.efira.app.modem.log.ModemPlayer
 import com.efira.app.modem.log.ModemSession
 import com.efira.app.ui.components.ButtonKind
@@ -1756,6 +1758,8 @@ private fun EntryActions(
     // Raw export runs here with progress; closing the sheet or starting a delete cancels it.
     val scope = rememberCoroutineScope()
     var exporting by remember { mutableStateOf<Float?>(null) }
+    // The format the progress and the failure are of: null the raw DIAG's own.
+    var exported by remember { mutableStateOf<LogExporter?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var failure by remember(entry) { mutableStateOf<String?>(null) }
     fun stop() {
@@ -1763,17 +1767,19 @@ private fun EntryActions(
         job = null
         exporting = null
     }
-    fun export(item: LogStore.Entry) {
+    fun export(item: LogStore.Entry, format: LogExporter? = null) {
         failure = null
+        exported = format
         exporting = 0f
         job = scope.launch {
             try {
                 val file = withContext(Dispatchers.IO) {
                     // On cancel, the conversion stops at the next chunk and its partial file is deleted.
-                    store.diagFile(item) {
+                    val told = { share: Float ->
                         ensureActive()
-                        exporting = it
+                        exporting = share
                     }
+                    if (format == null) store.diagFile(item, told) else store.exportFile(item, format, told)
                 }
                 onExported(store.shareUri(file), file.name)
             } catch (stopped: CancellationException) {
@@ -1781,7 +1787,8 @@ private fun EntryActions(
             } catch (wrong: Exception) {
                 failure = logFailure(context, wrong)
             } finally {
-                exporting = null
+                // Stopped, it may end only after another export has begun.
+                if (job === coroutineContext[Job]) exporting = null
             }
         }
     }
@@ -1820,7 +1827,33 @@ private fun EntryActions(
                         exit = shrinkVertically(tween(FOLD_MS, easing = FoldEase)) + fadeOut(tween(150)),
                         label = "diag-row",
                     ) {
-                        diag?.let { DiagRow(it, exporting, failure, { export(item) }, { stop() }) }
+                        diag?.let {
+                            val mine = exported == null
+                            DiagRow(it, exporting.takeIf { mine }, failure.takeIf { mine }, enabled = exporting == null, { export(item) }, { stop() })
+                        }
+                    }
+                    // Further formats, where this build has any.
+                    val formats by produceState(store.knownExports(item), item.key) {
+                        if (value.isEmpty()) value = withContext(Dispatchers.IO) { runCatching { store.exports(item) }.getOrNull().orEmpty() }
+                    }
+                    for (exporter in logExporters) {
+                        val hint = formats.firstOrNull { it.first === exporter }?.second
+                        val said = remember { mutableStateOf(0) }
+                        hint?.let { said.value = it }
+                        AnimatedVisibility(
+                            hint != null,
+                            enter = expandVertically(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Top) + fadeIn(tween(FOLD_MS)),
+                            exit = shrinkVertically(tween(FOLD_MS, easing = FoldEase)) + fadeOut(tween(150)),
+                            label = "export-row",
+                        ) {
+                            val mine = exported === exporter
+                            if (said.value != 0) JobRow(
+                                R.drawable.ic_upload, stringResource(R.string.modem_log_diag, exporter.extension),
+                                stringResource(said.value) + if (item.anonymous) "" else " " + stringResource(R.string.modem_log_export_identities),
+                                { stringResource(R.string.modem_log_diag_making, it) }, exporting.takeIf { mine }, failure.takeIf { mine },
+                                enabled = exporting == null, onStart = { export(item, exporter) }, onStop = { stop() },
+                            )
+                        }
                     }
                     AnimatedVisibility(
                         collecting && !item.anonymous && !isLive,
@@ -1934,15 +1967,16 @@ private fun FolderActions(
 }
 
 @Composable
-private fun DiagRow(extension: String, progress: Float?, failure: String?, onExport: () -> Unit, onStop: () -> Unit) {
+private fun DiagRow(extension: String, progress: Float?, failure: String?, enabled: Boolean, onExport: () -> Unit, onStop: () -> Unit) {
     val hint = when (extension) {
         com.efira.app.modem.log.DiagExport.MUXRAW -> R.string.modem_log_diag_hint_mtk
         com.efira.app.modem.log.DiagExport.SDMRAW -> R.string.modem_log_diag_hint_sdm
+        com.efira.app.modem.log.DiagExport.SMPRAW -> R.string.modem_log_diag_hint_unisoc
         else -> R.string.modem_log_diag_hint
     }
     JobRow(
         R.drawable.ic_upload, stringResource(R.string.modem_log_diag, extension), stringResource(hint), { stringResource(R.string.modem_log_diag_making, it) }, progress, failure,
-        onStart = onExport, onStop = onStop,
+        enabled = enabled, onStart = onExport, onStop = onStop,
     )
 }
 

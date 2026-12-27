@@ -15,7 +15,7 @@ import java.util.TimeZone
  * libefira-sdmread.so, libefira-muxread.so).
  *
  * In: one log's files, as the converter takes them (shared/engine/raw/README.md): Qualcomm .qmdl, .qmdl2 and .qdss
- * parts, .dlf, .hdf; Shannon .sdmraw with its .idx, .sdm; MediaTek .muxz parts, .muxraw; a .trp; a .log or .log.gz;
+ * parts, .dlf, .hdf; Shannon .sdmraw with its .idx, .sdm; MediaTek .muxz parts, .muxraw; UNISOC .smpraw and md_*.log; a .trp; a .log or .log.gz;
  * with a .gpx for places. A file without a clock of its own ends at its modification time, or with its track when that
  * time is far from it.
  *

@@ -47,6 +47,9 @@ internal interface PhoneRadio {
     /** The SIM's network type for voice, else data (TelephonyManager's numbers; 0 unknown). */
     fun networkType(subId: Int): Int?
 
+    /** The SIM's service state; null when telephony doesn't say. */
+    fun service(subId: Int): android.telephony.ServiceState?
+
     // ── System selection ──
 
     /** Whether system selection exists here (Android 11+). */
@@ -148,6 +151,9 @@ internal object NetworkTypes {
 
     /** Every type of a generation, as a read-back mask may contain them. */
     private val held: Map<Rat, Long> = Rat.entries.associateWith { rat -> maskOf { it.rat == rat } }
+
+    /** The technology of a network type telephony names; null for others (CDMA, Wi-Fi, none). */
+    fun ratOf(number: Int): Rat? = TYPES.firstOrNull { it.number == number && !it.cdma }?.rat
 
     val CDMA: Long = maskOf { it.cdma }
     val EVERY: Long = maskOf { true }

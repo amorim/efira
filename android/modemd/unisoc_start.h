@@ -11,7 +11,7 @@
  *   5. a log output a killed helper left on (its marker is there) is switched off with AT+ARMLOG=0, unless another
  *      process holds the log node by now; the marker goes once the modem confirms, or at once in that case.
  * Usable means an AT path. Otherwise everything is closed again and [why] says what each node did. The log node is
- * opened only by unisoc_log_start, while the app records the raw stream.
+ * opened only by unisoc_log_start, while the app reads the log.
  */
 #ifndef UNISOC_START_H
 #define UNISOC_START_H
@@ -181,7 +181,7 @@ static inline int unisoc_discover(const unisoc_ops_t *ops, const unisoc_declared
     return 0;
 }
 
-/* ── Log session: the log node open and the modem's log output on, only while the app records the raw stream ── */
+/* ── Log session: the log node open and the modem's log output on, only while the app reads the log ── */
 
 typedef struct {
     void *ctx;
@@ -193,6 +193,8 @@ typedef struct {
     int (*at)(void *ctx, const char *line, char *reply, size_t cap);
     /* Sets (1) or clears (0) the marker that the log output is on by the helper's doing. */
     void (*mark)(void *ctx, int set);
+    /* Reads away what the node still holds of an earlier session. */
+    void (*drain)(void *ctx, int fd);
 } unisoc_log_ops_t;
 
 typedef struct {
@@ -208,6 +210,10 @@ typedef struct {
  * reply, a signal during the wait): AT+ARMLOG=0 goes out at once (after a signal nothing goes out; the exit sends it),
  * and the marker stays, since an OK then may be the late answer to =1; the exit and the next start clear it as they
  * restore, which is harmless if the output is off. Returns 1, or 0 with [s->why] and nothing left open.
+ *
+ * An output that was off may have left the end of its last session in the node: read away first, it is minutes old. After
+ * AT+ARMLOG=1 goes AT+SPCAPLOG=1, as the phone's own logger sends it at each start (and never takes it back); a modem
+ * without it answers ERROR, and the log runs on.
  */
 static inline int unisoc_log_start(const unisoc_log_ops_t *ops, const char *path, unisoc_log_t *s) {
     memset(s, 0, sizeof *s);
@@ -230,6 +236,7 @@ static inline int unisoc_log_start(const unisoc_log_ops_t *ops, const char *path
         return 0;
     }
     if (state == 0) {
+        ops->drain(ops->ctx, fd);
         ops->mark(ops->ctx, 1);
         if (ops->at(ops->ctx, "AT+ARMLOG=1", reply, sizeof reply) != 0) {
             ops->at(ops->ctx, "AT+ARMLOG=0", reply, sizeof reply);
@@ -238,6 +245,7 @@ static inline int unisoc_log_start(const unisoc_log_ops_t *ops, const char *path
             return 0;
         }
         s->ours = 1;
+        ops->at(ops->ctx, "AT+SPCAPLOG=1", reply, sizeof reply);
     }
     s->fd = fd;
     return 1;

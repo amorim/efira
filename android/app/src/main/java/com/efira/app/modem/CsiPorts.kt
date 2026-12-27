@@ -24,6 +24,11 @@ import com.efira.app.modem.qc.L3Message
  * the codebook set's SRS resources, a non-codebook one as many as its SRS set has resources. While BWPs disagree,
  * nothing is reported (DCI can switch them).
  *
+ * Every periodic CSI-RS resource's slot, and the sets' members in order, go out as well ([CsiRsConfig]): they tell whose a
+ * CSI-SINR is where the modem names no carrier. Unlike the ports these survive a handover, whose configuration is a delta.
+ * A network may move a cell's CSI-RS to other slots every few seconds (with the beam), so the last replaced ones are kept with
+ * their times: a reading's measurements are up to [CSI_WINDOW_MS] older than it.
+ *
  * Groups: 0 master (NR alone), 1 secondary (EN-DC, from the NR container in LTE's reconfiguration).
  *
  * An NR RRC Release keeps the SpCell's configuration with the cell it was on, so idle on that cell still shows the
@@ -47,6 +52,12 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val upBwps = java.util.TreeMap<Int, Part>()
         /** PUSCH and SRS per uplink BWP (0: the initial BWP's dedicated config). */
         val upMimo = java.util.TreeMap<Int, UpMimo>()
+        /** NZP CSI-RS resources (period and offset in slots; null without) and their sets' members in order. */
+        val slots = HashMap<Int, Pair<Int, Int>?>()
+        val members = HashMap<Int, List<Int>>()
+        var scsKhz: Int? = null
+        /** Whether the configuration was heard from the cell's first one on. */
+        var whole = false
         /** The cell RRC Setup came on (PCI, SSB channel) where RRC itself names none. */
         var heard: Pair<Int, Long>? = null
 
@@ -80,7 +91,8 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
     /** A BWP's locationAndBandwidth and subcarrier spacing (kHz); null until the network sends them. */
     private class Part(val location: Int?, val scsKhz: Int?)
 
-    private class Group {
+    /** [known]: whether the group's cells were heard from none on (a new connection, a group released or set up anew). */
+    private class Group(var known: Boolean = false) {
         var spcell = -1
         val cells = HashMap<Int, Cell>()
     }
@@ -90,11 +102,34 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
     private val kept = HashMap<Int, CsiPorts.Entry>()
     /** Per SIM: the NR primary cell of the last reading in SA. */
     private val serving = HashMap<Int, Pair<Int, Long>>()
+    /** Per SIM: CSI-RS configurations no longer in force, oldest first. */
+    private val past = HashMap<Int, ArrayDeque<CsiPorts.PastCsiRs>>()
 
     /** Returns true when [message] changed the state. */
     @Synchronized
     fun on(message: L3Message): Boolean {
+        if (message.name !in NAMES && message.name !in RESTORED) return false
+        val slot = message.sim - 1
+        val before = inForce(slot)
+        if (!take(message)) return false
+        val after = inForce(slot)
+        val ended = past.getOrPut(slot) { ArrayDeque() }
+        for ((cell, config) in before) if (after[cell] != config) ended += CsiPorts.PastCsiRs(cell.first, cell.second, config, message.at)
+        while (ended.size > MOST_PAST) ended.removeFirst()
+        return true
+    }
+
+    /** The CSI-RS configuration of each serving cell, by its group and index. */
+    private fun inForce(slot: Int): Map<Pair<Int, Int>, CsiRsConfig> =
+        sims[slot].orEmpty().flatMapIndexed { g, group -> group.cells.map { (index, cell) -> (g to index) to csiRs(cell) } }.toMap()
+
+    private fun take(message: L3Message): Boolean {
         if (message.uplink == true || (message.layer != L3Layer.LTE_RRC && message.layer != L3Layer.NR_RRC)) return false
+        // The connection goes on with a configuration stored before, which may not have been heard, or on another cell.
+        if (message.name in RESTORED) {
+            sims[message.sim - 1]?.forEach { group -> group.known = false; group.cells.values.forEach { it.whole = false } }
+            return true
+        }
         if (message.name !in NAMES) return false
         val tree = decode(message) ?: return false
         val slot = message.sim - 1
@@ -104,12 +139,12 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         when (message.name) {
             // New connection: earlier config is gone; RRC Setup carries the master group but not its cell.
             "RRC Setup" -> {
-                groups.indices.forEach { groups[it] = Group() }
+                groups.indices.forEach { groups[it] = Group(known = true) }
                 tree.all("masterCellGroup").firstOrNull()?.let { apply(groups, it, secondary = false) }
                 (on ?: serving[slot])?.let { cell ->
                     val master = groups[0]
                     if (master.spcell < 0) master.spcell = 0
-                    master.cells.getOrPut(master.spcell) { Cell() }.heard = cell
+                    master.cells.getOrPut(master.spcell) { Cell().also { it.whole = master.known } }.heard = cell
                 }
                 return true
             }
@@ -123,13 +158,13 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
                         kept[slot] = CsiPorts.Entry(0, at.first, at.second, entry.ports, true, entry.band, entry.bwp, entry.parts, entry.upPorts, kept = true)
                     }
                 }
-                groups.indices.forEach { groups[it] = Group() }
+                groups.indices.forEach { groups[it] = Group(known = true) }
                 return true
             }
             // Releasing LTE also drops the secondary group.
-            "RRC Connection Release" -> { groups[1] = Group(); return true }
+            "RRC Connection Release" -> { groups[1] = Group(known = true); return true }
             // A new LTE connection leaves no NR one, and re-establishment releases the SCG (TS 36.331 5.3.7.2).
-            "RRC Connection Setup", "RRC Connection Reestablishment" -> { groups.indices.forEach { groups[it] = Group() }; return true }
+            "RRC Connection Setup", "RRC Connection Reestablishment" -> { groups.indices.forEach { groups[it] = Group(known = true) }; return true }
         }
         // LTE connected: only EN-DC's secondary group can be NR's. An NR connection may end without an RRC Release in
         // the log (a registration rejected in SA, a handover to LTE), and its SpCell would match the SCG's cell.
@@ -138,13 +173,13 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         if (message.layer == L3Layer.NR_RRC) kept.remove(slot)
         // EN-DC: NR config released, or released and added again.
         tree.all("nr-Config-r15").forEach { config ->
-            if (config.child("release") != null) groups[1] = Group()
-            if (config.child("setup")?.child("endc-ReleaseAndAdd-r15")?.value == "true") groups[1] = Group()
+            if (config.child("release") != null) groups[1] = Group(known = true)
+            if (config.child("setup")?.child("endc-ReleaseAndAdd-r15")?.value == "true") groups[1] = Group(known = true)
         }
         val nested = message.layer == L3Layer.LTE_RRC
         // Every NR reconfiguration, including one nested in LTE's container.
         for (ies in tree.all("rrcReconfiguration").filter { it.child("secondaryCellGroup") != null || it.child("nonCriticalExtension") != null || it.child("radioBearerConfig") != null }) {
-            if (ies.all("fullConfig").isNotEmpty()) for (g in (if (nested) 1 else 0) until GROUPS) groups[g] = Group()
+            if (ies.all("fullConfig").isNotEmpty()) for (g in (if (nested) 1 else 0) until GROUPS) groups[g] = Group(known = true)
             ies.child("secondaryCellGroup")?.let { apply(groups, it, secondary = true) }
             ies.child("nonCriticalExtension")?.child("masterCellGroup")?.let { apply(groups, it, secondary = nested) }
         }
@@ -171,12 +206,16 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         (sims.keys + kept.keys).associateWith { slot ->
             sims[slot].orEmpty().flatMapIndexed { g, group -> group.cells.map { (index, cell) -> entry(g, group, index, cell) } } + listOfNotNull(kept[slot])
         },
+        past.mapValues { it.value.toList() },
     )
 
     private fun entry(g: Int, group: Group, index: Int, cell: Cell): CsiPorts.Entry {
         val up = cell.upMimo.values.mapNotNull { it.ports() }.distinct().singleOrNull()
-        return CsiPorts.Entry(g, cell.pci, cell.ssb, ports(group, index), index == group.spcell, cell.band, cell.bwp, parts(cell), up, cell.heard.takeIf { cell.pci == null })
+        return CsiPorts.Entry(g, cell.pci, cell.ssb, ports(group, index), index == group.spcell, cell.band, cell.bwp, parts(cell), up, cell.heard.takeIf { cell.pci == null }, index = index, csiRs = csiRs(cell))
     }
+
+    private fun csiRs(cell: Cell): CsiRsConfig =
+        CsiRsConfig(HashMap(cell.slots), cell.members.values.toList(), cell.scsKhz ?: cell.bwps.values.mapNotNull { it.scsKhz }.distinct().singleOrNull(), cell.whole)
 
     private fun apply(groups: Array<Group>, config: AsnNode, secondary: Boolean) {
         val id = config.child("cellGroupId")?.value?.toIntOrNull() ?: 0
@@ -189,7 +228,10 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
             sp.child("reconfigurationWithSync")?.let { sync ->
                 val before = group.cells[index]
                 group.cells[index] = Cell().also { cell ->
+                    cell.whole = before?.whole ?: group.known
                     if (before != null) {
+                        cell.slots += before.slots
+                        cell.members += before.members
                         cell.bwps += before.bwps
                         cell.firstBwp = before.firstBwp
                         cell.bwpTimer = before.bwpTimer
@@ -216,17 +258,20 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val frequency = common.child("downlinkConfigCommon")?.child("frequencyInfoDL")
         val ssb = frequency?.child("absoluteFrequencySSB")?.value?.toLongOrNull()
         val band = frequency?.ids("frequencyBandList")?.firstOrNull()
-        var cell = group.cells.getOrPut(index) { Cell() }
+        val scs = frequency?.child("scs-SpecificCarrierList")?.children?.mapNotNull { it.child("subcarrierSpacing")?.value?.removePrefix("kHz")?.toIntOrNull() }?.distinct()?.singleOrNull()
+        // An SCell gets its common configuration when added, and its dedicated one whole with it.
+        var cell = group.cells.getOrPut(index) { Cell().also { it.whole = true } }
         if ((pci != null && cell.pci != null && pci != cell.pci) || (ssb != null && cell.ssb != null && ssb != cell.ssb)) {
-            cell = Cell().also { group.cells[index] = it }
+            cell = Cell().also { it.whole = true; group.cells[index] = it }
         }
+        if (scs != null) cell.scsKhz = scs
         if (pci != null) cell.pci = pci
         if (ssb != null) cell.ssb = ssb
         if (band != null) cell.band = band
     }
 
     private fun dedicated(group: Group, index: Int, dedicated: AsnNode) {
-        val cell = group.cells.getOrPut(index) { Cell() }
+        val cell = group.cells.getOrPut(index) { Cell().also { it.whole = group.known } }
         changeParts(cell.bwps, dedicated, "downlinkBWP")
         dedicated.child("uplinkConfig")?.let { up ->
             changeParts(cell.upBwps, up, "uplinkBWP")
@@ -243,19 +288,23 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val csi = dedicated.child("csi-MeasConfig") ?: return
         if (csi.child("release") != null) {
             cell.resources.clear(); cell.sets.clear(); cell.configs.clear(); cell.reports.clear()
+            cell.slots.clear(); cell.members.clear()
             return
         }
         val setup = csi.child("setup") ?: return
-        setup.ids("nzp-CSI-RS-ResourceToReleaseList").forEach(cell.resources::remove)
+        setup.ids("nzp-CSI-RS-ResourceToReleaseList").forEach { cell.resources.remove(it); cell.slots.remove(it) }
         setup.child("nzp-CSI-RS-ResourceToAddModList")?.children?.forEach { resource ->
             val id = resource.child("nzp-CSI-RS-ResourceId")?.value?.toIntOrNull() ?: return@forEach
+            // Need M: a change without a period keeps the old one.
+            cell.slots[id] = slotOf(resource.child("periodicityAndOffset")) ?: cell.slots[id]
             val ports = resource.child("resourceMapping")?.child("nrofPorts")?.value?.removePrefix("p")?.toIntOrNull() ?: return@forEach
             cell.resources[id] = ports
         }
-        setup.ids("nzp-CSI-RS-ResourceSetToReleaseList").forEach(cell.sets::remove)
+        setup.ids("nzp-CSI-RS-ResourceSetToReleaseList").forEach { cell.sets.remove(it); cell.members.remove(it) }
         setup.child("nzp-CSI-RS-ResourceSetToAddModList")?.children?.forEach { set ->
             val id = set.child("nzp-CSI-ResourceSetId")?.value?.toIntOrNull() ?: return@forEach
             cell.sets[id] = (set.child("trs-Info") != null) to set.ids("nzp-CSI-RS-Resources")
+            cell.members[id] = set.ids("nzp-CSI-RS-Resources")
         }
         setup.ids("csi-ResourceConfigToReleaseList").forEach(cell.configs::remove)
         setup.child("csi-ResourceConfigToAddModList")?.children?.forEach { config ->
@@ -273,6 +322,13 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
             val beam = quantity == "none" || "RSRP" in quantity || "SINR" in quantity
             cell.reports[id] = Report(config, carrier, singlePanelPorts(report.child("codebookConfig")), beam)
         }
+    }
+
+    /** A periodicityAndOffset's period and offset, slots ("slots80 : 6"). */
+    private fun slotOf(config: AsnNode?): Pair<Int, Int>? {
+        val chosen = config?.children?.firstOrNull() ?: return null
+        val period = chosen.name.removePrefix("slots").toIntOrNull()?.takeIf { it > 0 } ?: return null
+        return chosen.value?.toIntOrNull()?.let { period to it }
     }
 
     /**
@@ -353,10 +409,12 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
 
     private companion object {
         const val GROUPS = 4
+        const val MOST_PAST = 24
         val NAMES = setOf(
             "RRC Connection Reconfiguration", "RRC Connection Release", "RRC Connection Setup", "RRC Connection Reestablishment",
             "RRC Reconfiguration", "RRC Setup", "RRC Release",
         )
+        val RESTORED = setOf("RRC Resume", "RRC Reestablishment", "RRC Connection Resume")
         val SRS_PORTS = mapOf("port1" to 1, "ports2" to 2, "ports4" to 4)
     }
 }
@@ -376,8 +434,11 @@ internal fun singlePanelPorts(codebook: AsnNode?): Int {
 
 private val PANEL_WORDS = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4, "six" to 6, "eight" to 8, "twelve" to 12, "sixteen" to 16)
 
+/** How far back a reading's measurements reach: the helper sums a second, and the app asks once a second. */
+private const val CSI_WINDOW_MS = 2_000L
+
 /** RRC-configured CSI-RS ports, band and BWPs per cell, by SIM slot (from 0). */
-class CsiPorts(private val sims: Map<Int, List<Entry>>) {
+class CsiPorts(private val sims: Map<Int, List<Entry>>, private val past: Map<Int, List<PastCsiRs>> = emptyMap()) {
     class Entry(
         val group: Int, val pci: Int?, val ssbArfcn: Long?, val ports: Int?, val spcell: Boolean, val band: Int? = null, val bwp: Int? = null,
         val parts: List<NrBwp> = emptyList(),
@@ -387,7 +448,27 @@ class CsiPorts(private val sims: Map<Int, List<Entry>>) {
         val heard: Pair<Int, Long>? = null,
         /** The released connection's SpCell, on the cell [pci] / [ssbArfcn] it was on (both known). */
         val kept: Boolean = false,
+        /** Its serving-cell index in the group, and its CSI-RS resources; null for [kept]. */
+        val index: Int? = null,
+        val csiRs: CsiRsConfig? = null,
     )
+
+    /** The CSI-RS configuration the serving cell [index] of [group] had until [until]. */
+    class PastCsiRs(val group: Int, val index: Int, val config: CsiRsConfig, val until: Long)
+
+    /**
+     * The CSI-RS configurations a reading taken [at] can hold measurements by, newest first, for each serving cell (group and
+     * index): the one in force, and those ended within the reading's window (only the first where [at] is unknown).
+     */
+    internal fun csiRs(slot: Int, at: Long?): Map<Pair<Int, Int>, List<CsiRsConfig>> {
+        val out = LinkedHashMap<Pair<Int, Int>, MutableList<CsiRsConfig>>()
+        for (entry in sims[slot].orEmpty()) if (entry.index != null && entry.csiRs != null) out.getOrPut(entry.group to entry.index) { ArrayList() } += entry.csiRs
+        if (at != null) for (ended in past[slot].orEmpty().asReversed()) if (ended.until > at - CSI_WINDOW_MS) out.getOrPut(ended.group to ended.index) { ArrayList() } += ended.config
+        return out
+    }
+
+    /** The connection's cell [pci] on SSB channel [arfcn] (see [candidates]). */
+    internal fun live(slot: Int, pci: Int, arfcn: Long, primary: Boolean): Entry? = candidates(slot, pci, arfcn, primary, idle = false).firstOrNull { !it.kept }
 
     /** The band RRC gave the cell [pci] on SSB channel [arfcn]; null when its config was not seen. */
     fun band(slot: Int, pci: Int, arfcn: Long): Int? = sims[slot]?.firstOrNull { it.pci == pci && it.ssbArfcn == arfcn }?.band
@@ -445,19 +526,25 @@ fun nrTxMode(layers: Double?, ports: Int?): String? = when {
 /**
  * Fills NR carriers from [CsiPorts]: CSI-RS ports; the band when the modem gave none (Qualcomm logs it only when the
  * carrier is configured); the active BWP when the modem does not report it (Shannon, and Qualcomm whose 0xB887 is
- * before 3.11); the BWP list; and an uplink Tx mode from layers and PUSCH ports ([nrTxMode]) when the modem gives
- * none (Shannon).
+ * before 3.11); the BWP list; an uplink Tx mode from layers and PUSCH ports ([nrTxMode]) when the modem gives
+ * none (Shannon); and with several NR cells the CSI-SINR of each, which the modem gives without their names ([sinrs]).
  *
  * In SA with NR RRC idle only a configuration matched by its cell counts (the released connection's, or a new one
  * whose RRC Setup named it before the reading caught up): a connection left without RRC Release (e.g. under a lock to
  * another network's channel) leaves an SpCell without a PCI that would match any cell.
+ *
+ * [at]: when the reading was taken, in the time of the log's messages.
  */
-fun ResolvedSim.withPorts(ports: CsiPorts?): ResolvedSim {
+@JvmOverloads
+fun ResolvedSim.withPorts(ports: CsiPorts?, at: Long? = null): ResolvedSim {
     val diag = sim.diag ?: return this
     fun com.efira.app.modem.qc.DiagNrCarrier.unnamed() = (band ?: 0) == 0
     if (ports == null || diag.nr.isEmpty()) return this
     val idle = sim.mode == NetworkMode.NR_SA && diag.nrRrcState == "IDLE"
-    val nr = diag.nr.map { c ->
+    // A single cell owns every measurement, and the reading has given it its value.
+    val sinrs = if (diag.nrCsiSinr.isEmpty() || diag.nr.size == 1 && ports.csiRs(sim.slot, at).size <= 1) null else ports.sinrs(sim.slot, diag.nrCsiSinr, diag.nr, at)
+    val nr = diag.nr.mapIndexed { index, named ->
+        val c = if (sinrs == null || sinrs[index] == null && named.csiSinr == null) named else named.copy(csiSinr = sinrs[index]?.sinr, csiSinrRx = sinrs[index]?.sinrRx)
         val primary = c.pcell != false
         val counted = c.csiPorts ?: ports.of(sim.slot, c.pci, c.arfcn, primary, idle)
         val band = if (c.unnamed()) ports.band(sim.slot, c.pci, c.arfcn) ?: c.band else c.band
@@ -467,6 +554,7 @@ fun ResolvedSim.withPorts(ports: CsiPorts?): ResolvedSim {
         if (counted == c.csiPorts && band == c.band && bwp == c.bwp && parts == c.bwps && txMode == c.ulTxMode) c
         else c.copy(csiPorts = counted, band = band, bwp = bwp, bwps = parts, ulTxMode = txMode)
     }
-    if (nr.indices.all { nr[it] === diag.nr[it] }) return this
-    return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
+    if (diag.nrCsiSinr.isEmpty() && nr.indices.all { nr[it] === diag.nr[it] }) return this
+    // The measurements by resource are given out: a carrier's are its own now.
+    return ResolvedSim(sim.copy(diag = diag.copy(nr = nr, nrCsiSinr = emptyList())), operator, primary, secondary, neighbours)
 }

@@ -88,8 +88,16 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         step("files") { write("files.txt", files()) }
         step("covers") { write("screenshots.txt", com.efira.app.ui.settings.ScreenshotCover.report()) }
         step("shizuku") { write("shizuku.txt", modem.shellForcingDiagnostics() + "\nStatus: ${modem.shellStatus ?: "not tried"}\n") }
+        // UNISOC without root: which services, sockets and log daemons the shell sees (for the AT bridge).
+        if (com.efira.app.modem.unisoc.UnisocSource.likely()) step("unisoc probe") { unisocProbe(work) }
+        // Motorola's own telephony extension: what its read-only calls answer as the shell user (Shizuku).
+        if (Build.MANUFACTURER.equals("motorola", ignoreCase = true)) step("motorola") { write("modem-log/motorola.txt", motorola()) }
         // Samsung's *#0011# without root: the last screen the reader saw and what it read of it.
         step("servicemode") { com.efira.app.modem.shizuku.ServiceModeTrace.text()?.let { write("modem-log/samsung-servicemode.txt", it) } }
+        // Samsung's own modem log without root: how its start went.
+        if (modem.samsungLogHere && com.efira.app.modem.shizuku.ShizukuAccess.allowed()) step("samsung log") {
+            write("modem-log/samsung-log.txt", com.efira.app.modem.shizuku.SamsungSilentLog.report(modem.samsungLogState.value))
+        }
         step("modem log") { modemLog(work) }
         step("crash log") { crashLog(work) }
         // Qualcomm: the newest raw payload of each log code (versions differ between modems).
@@ -103,6 +111,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
             modem.mediatekRaw()?.takeIf { it.isNotEmpty() }?.let { File(work, "modem-log/mtk-stream.bin").apply { parentFile?.mkdirs() }.writeBytes(it) }
             // The helper's last status, even after readings fell back to Android.
             modem.mediatekStatus?.let { write("modem-log/mtk-status.txt", it.toString()) }
+            if (modem.mediatekLogHere) write("modem-log/mtk-logger.txt", com.efira.app.modem.mtk.MediatekSource.loggerSaid(context))
             modem.unisocStatus?.let { write("modem-log/unisoc-status.txt", it.toString()) }
             modem.unisocState()?.let { write("modem-log/unisoc-state.json", it) }
             // The modem's description of its trace and engineering messages (no SIM or network data): decodes fields
@@ -118,13 +127,48 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
                 if (database.isFile) database.copyTo(File(work, "modem-log/md1_mddb.edb").apply { parentFile?.mkdirs() }, overwrite = true)
             }
         }
+        // MediaTek's logger on the phone: what its app logged for the helper's commands, where it wrote, and the exact
+        // app and daemon binaries (debug builds probe the logger's protocol and path).
+        if (com.efira.app.modem.mtk.MediatekSource.likely() && com.efira.app.modem.shizuku.ShizukuAccess.allowed()) {
+            step("mtk logger log") {
+                val sh = com.efira.app.modem.shizuku.ShizukuShell
+                write("modem-log/mtk-logcat.txt", runCatching { sh.exec("logcat -d -v threadtime | grep -iE 'DebugLoggerUI|LogHandler|mdlogger|emdlogger|LogReceiver' | tail -n 2000", 15_000) }.getOrElse { "error: " + it })
+                write("modem-log/mtk-filter.txt", runCatching { sh.exec("logcat -d -v threadtime | grep -iE 'thrDetectFilter|Detect filter|passFilter|filter_config|filter size|filter modified time|filter path|MAL_ccb_SendFilter|MAL_SendFilter|MDCommEngine.resume|MDCommEngine.pause|MDEngine pause' | tail -n 200; echo ---; ls -la /storage/emulated/0/mdlogfilters 2>&1; echo ---; cat /storage/emulated/0/efira-mtk/mdlog1/debuglogger/mdlog1_config/filter_config 2>&1; echo ---; tail -n 160 /storage/emulated/0/efira-mtk/filter-events.txt 2>&1; echo ---; cat /storage/emulated/0/efira-mtk/dynamic-write.txt /storage/emulated/0/efira-mtk/dynamic-uid.txt /storage/emulated/0/efira-mtk/dynamic-ls.txt /storage/emulated/0/efira-mtk/dynamic-config.txt 2>&1", 15_000) }.getOrElse { "error: " + it })
+                write("modem-log/mtk-storage.txt", runCatching { sh.exec("ls -ld /storage/emulated/0/debuglogger /storage/emulated/0/debuglogger/* 2>&1; echo ---; ls -la /storage/emulated/0 2>&1 | grep -iE 'log|md' | head -n 60; echo ---; find /storage/emulated/0 -maxdepth 3 -type d -iname '*log*' 2>/dev/null | head -n 60; echo ---; ps -A -o USER,PID,NAME 2>/dev/null | grep -i emdlogger; echo ---; ls -ld /data/debuglogger /data/debuglogger/mdlog1 2>&1; echo ---; pm path com.debug.loggerui 2>&1; echo ---; dumpsys package com.debug.loggerui | grep -E 'versionName|versionCode|enabled=|stopped=|LogReceiver|SET_DEBUG_APP' | head -n 40", 20_000) }.getOrElse { "error: " + it })
+            }
+            step("mtk logger files") {
+                val sh = com.efira.app.modem.shizuku.ShizukuShell
+                val found = runCatching { sh.exec("find /system_ext/bin /system/bin /vendor/bin /vendor/bin/hw /system_ext/bin/hw /odm/bin /system/etc /vendor/etc -maxdepth 3 -iname '*emdlogger*' 2>/dev/null; find /system_ext/bin /system/bin /vendor/bin /vendor/bin/hw /system_ext/bin/hw /odm/bin /system/etc /vendor/etc -maxdepth 3 -iname '*mdlogger*' 2>/dev/null | head -n 40", 15_000) }.getOrElse { "error: " + it }
+                val init = runCatching { sh.exec("grep -R -i -E 'service[[:space:]]+emdlogger|emdlogger' /system_ext/etc/init /vendor/etc/init /system/etc/init /odm/etc/init 2>/dev/null | head -n 60; echo ---; ls -la /system_ext/bin /vendor/bin /vendor/bin/hw 2>/dev/null | grep -iE 'emd|mdlog|logger' | head -n 60", 15_000) }.getOrElse { "error: " + it }
+                write("modem-log/mtk-logger-paths.txt", found + "\n===\n" + init)
+                val pid = runCatching { sh.exec("pidof emdlogger", 5000) }.getOrNull()?.trim()?.split(" ")?.firstOrNull().orEmpty()
+                if (pid.isNotEmpty()) write("modem-log/mtk-daemon-proc.txt", runCatching { sh.exec("ls -l /proc/" + pid + "/exe 2>&1; readlink /proc/" + pid + "/exe 2>&1; cat /proc/" + pid + "/maps 2>&1 | head -n 10", 8000) }.getOrElse { "error: " + it })
+                val paths = found.lines().map { it.trim() }.filter { it.startsWith("/") }.distinct()
+                for ((i, path) in paths.withIndex()) {
+                    val text = runCatching { sh.exec("base64 " + path, 20_000) }.getOrNull() ?: continue
+                    val bytes = runCatching { android.util.Base64.decode(text, android.util.Base64.DEFAULT) }.getOrNull() ?: continue
+                    if (bytes.size in 1..8_000_000) File(work, "modem-log/emdlogger" + (if (i == 0) "" else "-" + i) + ".bin").apply { parentFile?.mkdirs() }.writeBytes(bytes)
+                }
+                val apk = runCatching { sh.exec("pm path com.debug.loggerui | head -n 1 | sed 's/^package://'", 10_000) }.getOrNull()?.trim().orEmpty()
+                write("modem-log/mtk-logger-apk.txt", apk)
+                if (apk.startsWith("/")) {
+                    val text = runCatching { sh.exec("base64 " + apk, 30_000) }.getOrNull()
+                    val bytes = text?.let { runCatching { android.util.Base64.decode(it, android.util.Base64.DEFAULT) }.getOrNull() }
+                    if (bytes != null && bytes.size in 1..50_000_000) File(work, "modem-log/DebugLoggerUI.apk").apply { parentFile?.mkdirs() }.writeBytes(bytes)
+                }
+            }
+        }
         // Every CA combination packet received (the raw payloads above are truncated): hardware capabilities only, no
         // SIM or network data.
         step("combos") {
             for (sim in 1..2) {
                 val kept = File(context.filesDir, "modem/ca_combos_sim$sim.bin")
                 if (kept.isFile) kept.copyTo(File(work, "modem-log/ca_combos_sim$sim.bin").apply { parentFile?.mkdirs() }, overwrite = true)
+                val mediatek = File(context.filesDir, "modem/mtk_combos_sim$sim.bin")
+                if (mediatek.isFile) mediatek.copyTo(File(work, "modem-log/mtk_combos_sim$sim.bin").apply { parentFile?.mkdirs() }, overwrite = true)
             }
+            val format = File(context.filesDir, "modem/mtk_combos.json")
+            if (format.isFile) format.copyTo(File(work, "modem-log/mtk_combos.json").apply { parentFile?.mkdirs() }, overwrite = true)
         }
         if (root) {
             step("getprop") { su("getprop.txt", "getprop") }
@@ -160,6 +204,44 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         pack(work, zip)
         work.deleteRecursively()
         return Result(zip, name, zip.length(), root)
+    }
+
+    /** UNISOC as the shell user (Shizuku): binder services, Unix sockets, log daemons and their init scripts. */
+    private fun unisocProbe(work: File) {
+        val path = "modem-log/unisoc-probe.txt"
+        if (!com.efira.app.modem.shizuku.ShizukuAccess.allowed()) {
+            File(work, path).apply { parentFile?.mkdirs() }.writeText("Shizuku is not running or has not allowed this app; the probe runs as the shell user through it.\n")
+            return
+        }
+        val result = com.efira.app.modem.shizuku.UnisocProbe(context = context).run()
+        File(work, path).apply { parentFile?.mkdirs() }.writeText(result.text)
+        for ((name, bytes) in result.files) {
+            File(work, "modem-log/$name").apply { parentFile?.mkdirs() }.writeBytes(bytes)
+        }
+    }
+
+    /** Motorola telephony extension as the shell user (Shizuku) sees it; read-only calls plus the refused ones. */
+    private fun motorola(): String = buildString {
+        if (!com.efira.app.modem.shizuku.ShizukuAccess.allowed()) {
+            appendLine("Shizuku is not running or has not allowed this app; the Motorola service is read as the shell user through it.")
+            return@buildString
+        }
+        appendLine(com.efira.app.modem.shizuku.ShizukuAccess.summary(context))
+        val manager = context.getSystemService(SubscriptionManager::class.java)
+        val subs = (0..1).mapNotNull { SimSlots.subscription(manager, it) }.distinct()
+            .filter { it >= 0 }.ifEmpty { listOf(SubscriptionManager.getDefaultSubscriptionId()) }
+        val service = com.efira.app.modem.shizuku.MotorolaService(com.efira.app.modem.shizuku.ShizukuGate)
+        // One budget for all SIMs: each echolocate index is a query of the modem.
+        val until = System.currentTimeMillis() + MOTOROLA_MS
+        try {
+            for (subId in subs) {
+                appendLine(service.probe(subId, totalMs = (until - System.currentTimeMillis()).coerceAtLeast(1_000L)))
+                appendLine()
+            }
+        } finally {
+            service.close()
+        }
+        modem.motoReport()?.let(::append)
     }
 
     // ---- what the app knows ----
@@ -623,6 +705,9 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
     companion object {
         /** Directory for the archive, kept until the next one (FileProvider path `debug`). */
         const val DIR = "debug"
+
+        /** What Motorola's telephony service may take of the archive's time, all SIMs together. */
+        private const val MOTOROLA_MS = 25_000L
 
         /** Larger modem logs are left out (too big to send through a messenger). */
         private const val LOG_MAX = 40L shl 20

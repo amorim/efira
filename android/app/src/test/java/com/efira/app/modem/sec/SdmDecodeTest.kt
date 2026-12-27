@@ -669,6 +669,37 @@ class SdmDecodeTest {
         assertNull(SdmDecode.scg(SdmDecode.Bytes(rrc), null, null))
     }
 
+    /** No 43 yet (helper started while the group was up) and nothing in 35: the group is up while its MAC counts. */
+    @Test
+    fun scgBeforeItsRrcComes() {
+        val best = hex("1f 00 00 00 01 00 00 00 de 93 06 00 00 00 00 00 55 00 00 00 ea d4 ff ff 50 fb ff ff 60 02 00 00 e4 df ff ff 03")
+        val mac = Out().u32(13).u32(2045).u32(128_320).u32(2045).u32(128_320).bytes()
+        val config = Out().u32(55).u32(20).u32(20).u32(1).u32(15).u32(3).u32(393_000).u32(431_000).u32(2).bytes()
+        fun read(vararg more: Pair<Int, SdmItem>) =
+            (SdmDecode.reading(raw(0x17, SdmRaw.key(0x81, 31) to item(best), *more), sdm) as Reading.Cells).snapshot.sims.single()
+
+        val sim = read(SdmRaw.key(0x81, 13) to item(mac), SdmRaw.key(0x81, 55) to item(config, age = 90_000))
+        assertEquals(NetworkMode.NR_NSA, sim.mode)
+        val nr = sim.secondary.single { it.rat == Rat.NR }
+        assertEquals(listOf(85, 431070, 1, 20_000), listOf(nr.pci, nr.arfcn, nr.band, nr.bandwidthKhz))
+        assertEquals(-110.3, nr.rsrp!!, 0.001)
+        val leg = sim.diag!!.nr.single()
+        assertEquals(true, leg.pcell)
+        assertEquals(128.32, leg.mbps, 0.001)
+
+        // Its configuration has not come either: its width is not known.
+        val unset = read(SdmRaw.key(0x81, 13) to item(mac))
+        assertEquals(85, unset.secondary.single { it.rat == Rat.NR }.pci)
+        assertNull(unset.secondary.single { it.rat == Rat.NR }.bandwidthKhz)
+
+        // The MAC counts nothing any more, or the group was released (43 with no cells) a moment ago: LTE alone.
+        val released = hex("2b 00 00 00 00 00 00 00 55 00 00 00 de 93 06 00")
+        for (alone in listOf(read(), read(SdmRaw.key(0x81, 13) to item(mac, age = 10_000)), read(SdmRaw.key(0x81, 13) to item(mac), SdmRaw.key(0x81, 43) to item(released)))) {
+            assertEquals(NetworkMode.LTE_CA, alone.mode)
+            assertTrue(alone.secondary.none { it.rat == Rat.NR })
+        }
+    }
+
     // NSA on Vodafone.de (Pixel 9): the LTE anchor with an SCG of n3 372750 / 991 (PSCell) and n28 156510 / 221. 35
     // holds n28 alone: the PSCell is 43's first cell, measured by 31.
     private val nsaRrc = "2b 00 00 00 02 00 00 00 df 03 00 00 0e b0 05 00 03 00 ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff ff " +
@@ -1579,6 +1610,33 @@ class SdmDecodeTest {
         // With an SCell it's unknown which is whose, even on different chains.
         assertNull(SdmDecode.csiSinr(listOf(leg(true, 4), leg(false, 2)), 0, sums))
         assertNull(SdmDecode.csiSinr(listOf(leg(true, 4), leg(false, 2)), 1, sums))
+    }
+
+    /** Helper v65's item 16: a single carrier's CSI-SINR is its best resource's, not the mean over its beams. */
+    @Test
+    fun csiSinrOfTheBestResource() {
+        fun half(v: Int) = String.format("%02x%02x", v and 0xff, (v shr 8) and 0xff)
+        fun group(resource: Int, index: Int, at: Double?, count: Int, sum: Int, vararg rx: Int) =
+            half(resource) + String.format("%02x%02x", index, if (at != null) 1 else 0) + half(((at ?: 0.0) * 32).toInt()) + half(count) + half(sum) +
+                (0 until 4).joinToString("") { half(if (it < rx.size) count else 0) } + (0 until 4).joinToString("") { half(rx.getOrElse(it) { 0 }) }
+        // Four beams of an n78 carrier, the first one also 20 ms later.
+        val beams = group(44, 0, 6.5, 2, 18, 18, 14, 16, 10) + group(45, 1, 1.5, 4, -16, -20, -16, -18, -24) + group(46, 2, 11.5, 4, -4, -4, -8, -6, -8) +
+            group(47, 3, 16.5, 4, -20, -20, -24, -28, -24) + group(44, 0, 26.5, 1, 6, 6, 5, 4, 3)
+        val item = packed("e8030000" + "05000000" + beams)
+        val read = SdmDecode.nrCsiResources(item)
+        assertEquals(listOf(44, 45, 46, 47, 44), read.map { it.resource })
+        assertEquals(listOf(6.5, 1.5, 11.5, 16.5, 26.5), read.map { it.atMs })
+        assertEquals(-4.0, read[1].sinr, 1e-9)
+        val best = com.efira.app.modem.CsiRsSinr.best(read)!!
+        assertEquals(44, best.resource)
+        assertEquals(8.0, best.sinr, 1e-9)
+        assertEquals(listOf(8.0, 19.0 / 3, 20.0 / 3, 13.0 / 3), best.sinrRx)
+        // No frame time, two antennas, the item cut after its last byte that is not zero.
+        val two = SdmDecode.nrCsiResources(packed("e8030000" + "01000000" + group(28, 0, null, 3, 21, 21, 9).removeSuffix("00000000"))).single()
+        assertNull(two.atMs)
+        assertEquals(listOf(7.0, 3.0), two.sinrRx)
+        assertEquals(emptyList<Any>(), SdmDecode.nrCsiResources(packed("e8030000")))
+        assertNull(com.efira.app.modem.CsiRsSinr.best(emptyList()))
     }
 
     @Test
@@ -2545,6 +2603,12 @@ class SdmDecodeTest {
         val told = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 4) to item(v41), SdmDecode.imsCodecKey to item(rtp(32_000, 24_400, 29))), sdm) as Reading.Cells).snapshot.sims.single().diag!!
         assertEquals(32_000, told.rtpUp!!.bandwidthHz)
         assertEquals(14, told.callLink!!.latencyMs)
+        // The helper cuts trailing zero bytes: no round trip yet. And it keeps the item past the call.
+        val early = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x83, 4) to item(v41), SdmDecode.imsCodecKey to SdmItem(300, rtp(32_000, 24_400, 0).copyOf(6))), sdm) as Reading.Cells).snapshot.sims.single().diag!!
+        assertEquals(32_000, early.rtpUp!!.bandwidthHz)
+        assertNull(early.callLink)
+        val over = (SdmDecode.reading(raw(0x17, SdmDecode.imsCodecKey to SdmItem(60_000, rtp(32_000, 24_400, 29))), sdm) as Reading.Cells).snapshot.sims.single().diag
+        assertNull(over?.callLink)
     }
 
     @Test
@@ -2668,6 +2732,22 @@ class SdmDecodeTest {
         // Trimmed 0x75 (only duration and packets non-zero) still decodes; zero packets returns null.
         assertEquals(50, SdmDecode.rtpFromModemStats(SdmDecode.Bytes(words(1_000, 50)))!!.packets)
         assertNull(SdmDecode.rtpFromModemStats(SdmDecode.Bytes(words(1_000, 0))))
+    }
+
+    /** A call over Wi-Fi in flight mode: no cell of any technology, its RTP all the same. */
+    @Test
+    fun aCallWithoutACellHasItsRtp() {
+        val second = Out().apply { listOf(1_000, 50, 50 * 45, 0, 0x42c2a136, 45, 100, 3_200, 16_000, 448, 0, 45).forEach { u32(it) } }.bytes()
+        fun sim(rat: Int, vararg items: Pair<Int, SdmItem>) = (SdmDecode.reading(
+            SdmRaw(at = 1_000L, icd = 900, sims = listOf(SdmSimRaw(0, 3, "Test", known = true, items = mapOf(SdmRaw.key(0x01, 0x00) to item(basic(rat))) + items))), sdm,
+        ) as Reading.Cells).snapshot.sims.single()
+        for (rat in listOf(0x17, 0x21, 0x12, 0x10)) {
+            val sim = sim(rat, SdmRaw.key(0x83, 3) to item(second), SdmRaw.key(0x83, 4) to item(second))
+            assertNull(sim.primary)
+            assertEquals(33, sim.diag!!.rtpDown!!.speechBytes)
+            assertEquals(100, sim.diag!!.rtpUp!!.payloadType)
+            assertNull(sim(rat).diag)
+        }
     }
 
     /** 2G GSM dedicated channel from EDGE 0x05 + 0x0B (guarded by channel type 1..5 so packet mode stays clean). */

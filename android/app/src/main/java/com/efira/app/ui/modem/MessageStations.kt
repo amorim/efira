@@ -10,6 +10,7 @@ import com.efira.app.modem.FileCellIndex
 import com.efira.app.modem.FileMatch
 import com.efira.app.modem.LatLon
 import com.efira.app.modem.Rat
+import com.efira.app.modem.asn1.FactKind
 import com.efira.app.modem.asn1.MessageFact
 import com.efira.app.modem.asn1.NamedCell
 import com.efira.app.modem.log.ModemSession
@@ -23,18 +24,23 @@ import java.util.concurrent.ConcurrentHashMap
  * several threads.
  */
 internal class MessageStations(private val session: ModemSession, private val slot: Int, private val files: FileCellIndex) {
-    /** The file's cell for [cell], named at [at]. Its distance is the phone's, null without a fix. */
-    fun of(cell: NamedCell, at: Long): FileMatch? {
+    /**
+     * The file's cell for [cell], named at [at]; a [carrier] is one added to the serving cell. Its distance is the phone's,
+     * null without a fix.
+     */
+    fun of(cell: NamedCell, at: Long, carrier: Boolean = false): FileMatch? {
         val own = session.servedAt(slot, at)
         val place = TrackCsv.placeAt(session.placesUpTo(), at)
         // A cell the phone was on then, or is within a minute of it, has its identity known.
         val serving = if (cell.id < 0 && cell.code >= 0) session.servedAs(slot, at, cell.rat, cell.channel, cell.code) else null
         // Past a handover the serving cell has no identity for a moment: the one before is near enough to look from.
-        val near = place ?: listOf(at, at - MOVED_MS).firstNotNullOfOrNull { session.servedAt(slot, it)?.let(::siteOf) }
+        val served = if (place == null || carrier) listOf(at, at - MOVED_MS).firstNotNullOfOrNull { session.servedAt(slot, it)?.let(::fileOf) } else null
+        val near = place ?: served?.let(::placeOf)
         val match = when {
-            serving != null -> files.resolve(serving, null, place ?: siteOf(serving) ?: near)
+            serving != null -> files.resolve(serving, null, place ?: fileOf(serving)?.let(::placeOf) ?: near)
             cell.id >= 0 -> files.resolve(cell, networkOf(own), place)
             // Channel and code repeat across a country: they mean nothing without a place.
+            carrier -> files.resolveCarrier(cell, networkOf(own), near ?: return null, served?.takeIf { it.exact }?.let(::placeOf))
             else -> files.resolve(cell, networkOf(own), near ?: return null)
         }
         return if (place == null) match?.unplaced() else match
@@ -53,7 +59,7 @@ internal class MessageStations(private val session: ModemSession, private val sl
 
     /** The stations of [fact]'s cells, in their order; with [written] only of those its text names. */
     fun of(fact: MessageFact, at: Long, written: Boolean = false): List<FileMatch?> =
-        fact.cells.map { cell -> if (written && !isWritten(cell, fact)) null else of(cell, at) }
+        fact.cells.map { cell -> if (written && !isWritten(cell, fact)) null else of(cell, at, carrier = fact.kind in CARRIERS) }
 
     private val words = ConcurrentHashMap<L3Message, String>()
 
@@ -61,18 +67,23 @@ internal class MessageStations(private val session: ModemSession, private val sl
     fun wordsOf(message: L3Message): String {
         if (message.facts.all { it.cells.isEmpty() }) return ""
         return words.getOrPut(message) {
-            message.facts.flatMap { it.cells }.mapNotNull { of(it, message.at) }.joinToString(" ") { "${stationLabel(it)} ${it.site.name}" }
+            message.facts.flatMap { of(it, message.at) }.filterNotNull().joinToString(" ") { "${stationLabel(it)} ${it.site.name}" }
         }
     }
 
     private fun networkOf(own: com.efira.app.modem.RadioCell?): Int? = own?.let { FileCellIndex.networkOf(it.mcc, it.mnc) }
 
-    private fun siteOf(serving: com.efira.app.modem.RadioCell): LatLon? = files.resolve(serving, null, null)?.site?.let { LatLon(it.lat, it.lon) }
+    private fun fileOf(serving: com.efira.app.modem.RadioCell): FileMatch? = files.resolve(serving, null, null)
+
+    private fun placeOf(match: FileMatch) = LatLon(match.site.lat, match.site.lon)
 
     private fun FileMatch.unplaced(): FileMatch = FileMatch(fileId, fileName, siteIndex, site, cell, null, exact, ambiguous)
 
     private companion object {
         const val MOVED_MS = 2_000L
+
+        /** Facts whose cells are used together with the serving one. */
+        val CARRIERS = setOf(FactKind.CA, FactKind.NR_CA, FactKind.NR_CELL)
     }
 }
 

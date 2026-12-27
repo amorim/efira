@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.efira.app.R
 import com.efira.app.modem.AHEAD_MS
 import com.efira.app.modem.HISTORY_MS
+import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.Sample
 import com.efira.app.modem.SimSessions
@@ -36,8 +37,8 @@ import java.util.Locale
  */
 
 @Composable
-internal fun WcdmaRachPage(sim: ResolvedSim, info: UmtsCellInfo?) {
-    PageHeading("WCDMA RACH Analysis")
+internal fun WcdmaRachPage(sim: ResolvedSim, info: UmtsCellInfo?, under: Boolean = false) {
+    PageHeading("WCDMA RACH Analysis", under = under)
     sim.primary?.cell ?: return
     val wcdma = sim.sim.diag?.wcdma
     Card {
@@ -64,18 +65,28 @@ internal fun WcdmaDedicatedPage(sim: ResolvedSim, info: UmtsCellInfo?) {
     val spoken = diag?.speech
     // The modem's own state where it reports one, else RRC signalling's.
     val rrc = wcdma?.rrcState ?: info?.rrcState
-    val rxDiv = wcdma?.rssiRx?.takeIf { it.size >= 2 && it[0] != null && it[1] != null }
-        ?.let { "${dbm(it[0]!!)} / ${dbm(it[1]!!)}" }
     // Power control as RRC signalling set it up where it was heard, else as the modem reports it.
     val algorithm = info?.powerControlAlgorithm ?: wcdma?.powerControlAlgorithm
     val tpcStep = if (info?.powerControlAlgorithm != null) info.tpcStepDb else wcdma?.tpcStepDb
     Card {
         Column(Modifier.animateContentSize(tween(200))) {
             Spacer(Modifier.height(4.dp))
-            Facts("RRC State", rrc, "Rx Diversity", rxDiv)
-            Facts("SIR", wcdma?.sir?.let { "${trim(it)} dB" }, "UE TxPower", wcdma?.txPower?.let(::dbm))
-            Facts("Power Ctrl Alg.", algorithm?.let { "PCA $it" }, "TxPower Command UL", wcdma?.tpcUp?.let { "${trim(it)} %" })
-            Facts("TPC Step Size", tpcStep?.let { "$it dB" }, "TxPower Command DL", wcdma?.tpcDown?.let { "${trim(it)} %" })
+            FactCells {
+                Cell("RRC State", rrc, 1f)
+                Cell("Rx Diversity", null, 1f) { RssiPair(wcdma?.rssiRx, Rat.WCDMA) }
+            }
+            FactCells {
+                Cell("SIR", wcdma?.sir?.let { "${trim(it)} dB" }, 1f)
+                Cell("UE TxPower", null, 1f) { LevelBar(Level.TX_POWER, wcdma?.txPower, wcdma?.txPower?.let(::dbm), rat = Rat.WCDMA) }
+            }
+            FactCells {
+                Cell("Power Ctrl Alg.", algorithm?.let { "PCA $it" }, 1f)
+                Cell("TxPower Command UL", null, 1f) { Share(wcdma?.tpcUp) }
+            }
+            FactCells {
+                Cell("TPC Step Size", tpcStep?.let { "$it dB" }, 1f)
+                Cell("TxPower Command DL", null, 1f) { Share(wcdma?.tpcDown) }
+            }
             Facts("Speech Codec DL", spoken?.down?.let(::kbpsNamed), "Speech Codec UL", spoken?.up?.let(::kbpsNamed))
             Facts("Speech Quality DL", wcdma?.speechFrameDown?.let { SPEECH_QUALITY.getOrNull(it) }, "Speech Quality UL", wcdma?.speechFrameUp?.let { SPEECH_QUALITY.getOrNull(it) })
             Spacer(Modifier.height(4.dp))
@@ -132,13 +143,16 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
                 }
                 MatrixLine("RSCP / EcNo", 2) { col ->
                     val cell = if (col == 0) cell0 else cell1
-                    Plain(cell?.rscp?.let { r -> "${trim(r)} / ${cell.ecio?.let(::trim) ?: "–"}" }?.replace('-', '−'))
+                    BarPair(
+                        { LevelBar(Level.RSCP, cell?.rscp, cell?.rscp?.let(::level), it, Rat.WCDMA) },
+                        { LevelBar(Level.ECN0, cell?.ecio, cell?.ecio?.let(::level), it, Rat.WCDMA) },
+                    )
                 }
                 MatrixLine("MAC Thput", 2) { col -> Plain((if (col == 0) c0 else c1)?.mbps?.let(::wcdmaRate)) }
                 MatrixLine("L1 Sched", 2) { col -> Plain((if (col == 0) c0 else c1)?.mbpsScheduled?.let(::wcdmaRate)) }
-                MatrixLine("BLER", 2) { col -> Plain((if (col == 0) c0 else c1)?.bler?.let(::pct)) }
-                MatrixLine("CQI", 2) { col -> Plain((if (col == 0) c0 else c1)?.cqi?.let(::trim1)) }
-                MatrixLine("Codes", 2) { col -> Plain((if (col == 0) c0 else c1)?.codes?.let(::trim1)) }
+                MatrixLine("BLER", 2) { col -> ErrorBar((if (col == 0) c0 else c1)?.bler) }
+                MatrixLine("CQI", 2) { col -> CqiBar((if (col == 0) c0 else c1)?.cqi) }
+                MatrixLine("Codes", 2) { col -> MeanBar((if (col == 0) c0 else c1)?.codes, CODES_TOP) }
                 MatrixLine("Modulation", 2) { col -> Plain((if (col == 0) c0 else c1)?.modulation) }
             }
         }
@@ -159,11 +173,25 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
                 Column(Modifier.animateContentSize(tween(200))) {
                     TitleChip(title, ModemInk.lte)
                     Facts("MAC Thput", h.mbps?.let(::wcdmaRate), "L1 Sched", h.mbpsScheduled?.let(::wcdmaRate))
-                    Facts("BLER", h.bler?.let(::pct), "iBLER", h.initialBler?.let(::pct))
-                    Facts("CQI", h.cqi?.let(::trim1), "Codes", h.codes?.let(::trim1))
-                    Facts("Modulation", h.modulation, "Mod Share", modShare(h.mods))
+                    FactCells {
+                        Cell("BLER", null, 1f) { ErrorBar(h.bler) }
+                        Cell("iBLER", null, 1f) { ErrorBar(h.initialBler) }
+                    }
+                    FactCells {
+                        Cell("CQI", null, 1f) { CqiBar(h.cqi) }
+                        Cell("Codes", null, 1f) { MeanBar(h.codes, CODES_TOP) }
+                    }
+                    FactCells {
+                        Cell("Modulation", h.modulation, 1f)
+                        Cell("64Q Util.", null, 1f) { Share(shareNow(h.mods, 2)) }
+                        Cell("16Q Util.", null, 1f) { Share(shareNow(h.mods, 1)) }
+                        Cell("QPSK Util.", null, 1f) { Share(shareNow(h.mods, 0)) }
+                    }
                     if (h.ack != null || h.nack != null || h.dtx != null) {
-                        Facts("ACK / NACK", pairPct(h.ack, h.nack), "DTX", h.dtx?.let(::pct))
+                        FactCells {
+                            Cell("ACK / NACK", null, 1f) { SharePair(h.ack, h.nack) }
+                            Cell("DTX", null, 1f) { Share(h.dtx) }
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                 }
@@ -185,11 +213,23 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
                 Column(Modifier.animateContentSize(tween(200))) {
                     TitleChip(title, ModemInk.up)
                     Facts("MAC Thput", u.mbps?.let(::wcdmaRate), "L1 PHY", u.mbpsPhy?.let(::wcdmaRate))
-                    Facts("ReTX Rate", u.retx?.let(::pct), "DTX Rate", u.dtx?.let(::pct))
-                    Facts("Mean E-TFCI", u.etfci?.let(::trim1), "Serving Grant", u.servingGrant?.let(::trim1))
-                    Facts("Happy Bit", u.happy?.let(::pct), "DPCCH Power", u.dpcchPower?.let(::dbm))
+                    FactCells {
+                        Cell("ReTX Rate", null, 1f) { ErrorBar(u.retx) }
+                        Cell("DTX Rate", null, 1f) { Share(u.dtx) }
+                    }
+                    FactCells {
+                        Cell("Mean E-TFCI", null, 1f) { MeanBar(u.etfci, ETFCI_TOP) }
+                        Cell("Serving Grant", null, 1f) { MeanBar(u.servingGrant, GRANT_TOP) }
+                    }
+                    FactCells {
+                        Cell("Happy Bit", null, 1f) { Share(u.happy) }
+                        Cell("DPCCH Power", null, 1f) { LevelBar(Level.TX_POWER, u.dpcchPower, u.dpcchPower?.let(::dbm), rat = Rat.WCDMA) }
+                    }
                     if (u.ack != null || u.nack != null || edpdch != null) {
-                        Facts("HICH ACK/NACK", pairPct(u.ack, u.nack), "E-DPDCH", edpdch)
+                        FactCells {
+                            Cell("HICH ACK/NACK", null, 1f) { SharePair(u.ack, u.nack) }
+                            Cell("E-DPDCH", edpdch, 1f)
+                        }
                     }
                     Spacer(Modifier.height(4.dp))
                 }
@@ -205,7 +245,7 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
                 TitleChip("RLC AM Layer", ModemInk.second)
                 MatrixTitles(listOf("Downlink", "Uplink"))
                 MatrixLine("RLC Thput", 2) { col -> Plain((if (col == 0) wcdma?.rlcDownMbps else wcdma?.rlcUpMbps)?.let(::wcdmaRate)) }
-                MatrixLine("RLC Errors", 2) { col -> Plain((if (col == 0) wcdma?.rlcDownError else wcdma?.rlcUpRetx)?.let(::pct)) }
+                MatrixLine("RLC Errors", 2) { col -> ErrorBar(if (col == 0) wcdma?.rlcDownError else wcdma?.rlcUpRetx) }
             }
         }
     }
@@ -227,6 +267,34 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
         spanMs = own,
     )
 }
+
+@Composable
+private fun SharePair(first: Double?, second: Double?) = BarPair(
+    { AmountBar(first, 100.0, first?.let(::wholePct), it) },
+    { AmountBar(second, 100.0, second?.let(::wholePct), it) },
+)
+
+@Composable
+private fun ErrorBar(percent: Double?) = LevelBar(Level.BLER, percent, percent?.let(::pct), rat = Rat.WCDMA)
+
+@Composable
+private fun CqiBar(value: Double?) = AmountBar(value, CQI_TOP, value?.let(::trim1), color = CqiAmber)
+
+/** A window's mean with its fraction, over a scale from 0 to [top]. */
+@Composable
+private fun MeanBar(value: Double?, top: Double) = AmountBar(value, top, value?.let(::trim1))
+
+/** Highest HSDPA CQI (TS 25.214, 6A.2). */
+private const val CQI_TOP = 30.0
+
+/** Most HS-PDSCH codes of a cell: SF 16 less the one the common channels take (TS 25.213). */
+private const val CODES_TOP = 15.0
+
+/** Highest E-TFCI: seven bits (TS 25.212). */
+private const val ETFCI_TOP = 127.0
+
+/** Highest index of the scheduled grant tables (TS 25.321, 9.2.5.2.1.1). */
+private const val GRANT_TOP = 37.0
 
 /** Downlink throughput: HS-DSCH MAC, else RLC; null when neither was measured. */
 internal fun wcdmaDownMbps(wcdma: DiagWcdma?): Double? = wcdma?.hsdpa?.mbps ?: wcdma?.rlcDownMbps
@@ -261,10 +329,10 @@ internal fun WcdmaSessionsPage(sessions: SimSessions?) {
             TitleChip("Session #${index + 1}", ModemInk.second)
             val qos = context.qos
             Facts("Context", "Primary", "NSAPI", context.nsapi?.toString())
-            Facts("APN", context.apn, "State", if (context.active) "Active" else "Activating")
+            Facts("APN", context.apn, "State", if (context.active) "Active" else "Activating", copies = CopyFirst)
             Facts("MBR DL/UL", pair(qos?.maxDownKbps, qos?.maxUpKbps), "GBR DL/UL", pair(qos?.guaranteedDownKbps, qos?.guaranteedUpKbps))
             // Zero-width spaces let a long IPv6 address wrap after a colon, not inside a group.
-            Facts("PDN IP", hideId(context.address?.replace(":", ":\u200B")), null, null)
+            Facts("PDN IP", hideId(context.address?.replace(":", ":\u200B")), null, null, copies = CopyFirst)
             Spacer(Modifier.height(4.dp))
         }
     }
@@ -291,18 +359,7 @@ private fun pct(value: Double): String = String.format(Locale.US, "%.1f %%", val
 private fun trim1(value: Double): String = String.format(Locale.US, "%.1f", value)
 private fun wcdmaScale(value: Double): String = String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
 
-private fun pairPct(a: Double?, b: Double?): String? =
-    if (a == null && b == null) null else "${a?.let { String.format(Locale.US, "%.0f%%", it) } ?: "–"} / ${b?.let { String.format(Locale.US, "%.0f%%", it) } ?: "–"}"
-
-private fun modShare(mods: List<Long>?): String? {
-    if (mods == null || mods.size < 3) return null
-    val total = mods.sum()
-    if (total <= 0) return null
-    val labels = listOf("Q", "16Q", "64Q")
-    return (2 downTo 0).mapNotNull { i ->
-        if (mods[i] <= 0) null else "${labels[i]} ${mods[i] * 100 / total}%"
-    }.joinToString(" · ").ifEmpty { null }
-}
+private fun wholePct(value: Double): String = String.format(Locale.US, "%.0f %%", value)
 
 /** Splits a camelCase value into words: "originatingConversationalCall" to "Originating Conversational Call". */
 private fun words(value: String): String =

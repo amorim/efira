@@ -6,10 +6,14 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.os.Build
+import android.telephony.AccessNetworkConstants
+import android.telephony.CellIdentityLte
+import android.telephony.CellIdentityNr
 import android.telephony.CellInfo
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import androidx.core.content.ContextCompat
+import com.efira.app.modem.shizuku.CellPush
 import cz.mroczis.netmonster.core.db.model.NetworkType
 import cz.mroczis.netmonster.core.factory.NetMonsterFactory
 import cz.mroczis.netmonster.core.model.cell.CellCdma
@@ -47,6 +51,11 @@ class AndroidSource(private val context: Context) {
     /** What Android reports beside the cells (registration, NR, IMS, connections, link), for the log. */
     internal val extras = AndroidExtras(context)
 
+    /** Slots of the SIMs with a call (ringing included) at the last reading; empty where the phone doesn't tell the SIM. */
+    @Volatile
+    var inCall: Set<Int> = emptySet()
+        private set
+
     /** Signalled on a service state or status bar icon change, to read again at once. */
     private val nudges = Channel<Unit>(Channel.CONFLATED)
 
@@ -61,11 +70,16 @@ class AndroidSource(private val context: Context) {
     fun readings(intervalMs: Long = 1_500): Flow<Reading> = readings { intervalMs }
 
     /** As [readings], with [intervalMs] asked each round: a root source's setting can change while it reads. */
-    fun readings(intervalMs: () -> Long): Flow<Reading> = flow {
+    fun readings(intervalMs: () -> Long): Flow<Reading> = readings(null, intervalMs)
+
+    /** With [push], which has the modem send its cells by itself meanwhile. */
+    internal fun readings(push: CellPush?, intervalMs: () -> Long): Flow<Reading> = flow {
         try {
             while (true) {
                 val started = android.os.SystemClock.elapsedRealtime()
-                emit(read())
+                val reading = read(push)
+                if (reading !is Reading.Cells) push?.release()
+                emit(reading)
                 val interval = intervalMs()
                 val pause = (interval - (android.os.SystemClock.elapsedRealtime() - started)).coerceAtLeast(MIN_GAP_MS)
                 // On a change, read again, but no sooner than [NUDGE_GAP_MS] after the previous reading started (nor
@@ -75,6 +89,7 @@ class AndroidSource(private val context: Context) {
                 }
             }
         } finally {
+            push?.release()
             extras.stop()
         }
     }.flowOn(Dispatchers.IO)
@@ -88,7 +103,7 @@ class AndroidSource(private val context: Context) {
         get() = PERMISSIONS.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
 
     @SuppressLint("MissingPermission")
-    private suspend fun read(): Reading {
+    private suspend fun read(push: CellPush?): Reading {
         if (!permitted) return Reading.Stopped(Blocked.PERMISSION)
         val locationEnabled = location?.let { manager ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) manager.isLocationEnabled
@@ -116,16 +131,20 @@ class AndroidSource(private val context: Context) {
             sims.flatMap { sim -> runCatching { NetMonsterFactory.getTelephony(context, sim.subscriptionId).getAllCellInfo() }.getOrDefault(emptyList()) }
         }
         val bySim = cells.groupBy { it.subscriptionId }
+        push?.read(sims.associate { sim -> sim.subscriptionId to bySim[sim.subscriptionId]?.mapNotNull { it.timestamp }?.maxOrNull() })
         val linked = HashMap<Int, Boolean>()
+        val calls = HashSet<Int>()
         val read = sims.map { sim ->
             val mode = runCatching { netMonster.getNetworkType(sim.subscriptionId) }.getOrNull()
             val phone = manager.createForSubscriptionId(sim.subscriptionId)
             val serving = servingLte(phone)
             val (listed, simMode) = servingOf(bySim[sim.subscriptionId].orEmpty().mapNotNull(::toRadioCell), mode.toMode())
-            val seen = listed.withServingSignal(serving?.sinr, serving?.cqi, serving?.rssi)
-            val connected = linkUp(phone, sim.subscriptionId, seen)
+            val seen = listed.withServingSignal(serving?.sinr, serving?.cqi, serving?.rssi).withOwnNetwork(sharedCell(phone))
+            val calling = inCall(phone)
+            if (calling == true) calls += sim.slot
+            val connected = linkUp(phone, sim.subscriptionId, seen, calling)
             linked[sim.subscriptionId] = connected
-            val own = seen.withoutAdvanceUnless(connected)
+            val own = levels.fill(sim.slot, seen.withoutAdvanceUnless(connected).withoutFloorLevels(), android.os.SystemClock.elapsedRealtime())
             SimRadio(
                 subscriptionId = sim.subscriptionId,
                 slot = sim.slot,
@@ -143,6 +162,7 @@ class AndroidSource(private val context: Context) {
                 },
             )
         }
+        inCall = calls
         // Everything else Android reports goes into the log; withNetwork applies what the SIM's reading needs.
         val networks = extras.read(read.map { AndroidExtras.Sim(it.subscriptionId, it.slot, it.primary) })
         val marked = read.map { sim ->
@@ -158,20 +178,44 @@ class AndroidSource(private val context: Context) {
 
     private class Sim(val subscriptionId: Int, val slot: Int, val carrier: String)
 
+    private val levels = SecondaryLevels()
+
     /** Last data activity per subscription, in SystemClock.elapsedRealtime() ms. */
     private val movedAt = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     /** Whether the SIM seems connected: aggregated carriers (only in a connection), recent data, or a call. */
     @SuppressLint("MissingPermission")
-    private fun linkUp(manager: TelephonyManager, subscriptionId: Int, cells: List<RadioCell>): Boolean {
+    private fun linkUp(manager: TelephonyManager, subscriptionId: Int, cells: List<RadioCell>, calling: Boolean?): Boolean {
         val now = android.os.SystemClock.elapsedRealtime()
         val activity = runCatching { manager.dataActivity }.getOrDefault(TelephonyManager.DATA_ACTIVITY_NONE)
         if (activity in MOVING) movedAt[subscriptionId] = now
-        val call = runCatching {
-            @Suppress("DEPRECATION")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) manager.callStateForSubscription else manager.callState
-        }.getOrDefault(TelephonyManager.CALL_STATE_IDLE)
-        return linkUp(cells, movedAt[subscriptionId]?.let { now - it }, call != TelephonyManager.CALL_STATE_IDLE)
+        // Before Android 12 the state is the whole phone's.
+        @Suppress("DEPRECATION")
+        val call = calling ?: runCatching { manager.callState != TelephonyManager.CALL_STATE_IDLE }.getOrDefault(false)
+        return linkUp(cells, movedAt[subscriptionId]?.let { now - it }, call)
+    }
+
+    /** Whether [manager]'s SIM has a call; null before Android 12, which tells it only of the whole phone. */
+    @SuppressLint("MissingPermission")
+    private fun inCall(manager: TelephonyManager): Boolean? =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) null
+        else runCatching { manager.callStateForSubscription != TelephonyManager.CALL_STATE_IDLE }.getOrNull()
+
+    /**
+     * The cell of [phone]'s registration where another network's code names it: a modem may give the first one a shared
+     * cell lists as the cell's (seen on Snapdragon phones), and Android passes it on.
+     */
+    @SuppressLint("MissingPermission")
+    private fun sharedCell(phone: TelephonyManager): SharedCell? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val registrations = runCatching { phone.serviceState?.networkRegistrationInfoList }.getOrNull().orEmpty()
+        return registrations.filter { it.isRegistered && it.transportType == AccessNetworkConstants.TRANSPORT_TYPE_WWAN }.firstNotNullOfOrNull { on ->
+            when (val cell = on.cellIdentity) {
+                is CellIdentityLte -> sharedCellOf(Rat.LTE, cell.ci.toLong(), on.registeredPlmn, cell.mccString, cell.mncString, cell.additionalPlmns)
+                is CellIdentityNr -> sharedCellOf(Rat.NR, cell.nci, on.registeredPlmn, cell.mccString, cell.mncString, cell.additionalPlmns)
+                else -> null
+            }
+        }
     }
 
     /** SINR, CQI and RSSI of the serving LTE cell from the SIM's SignalStrength; null without LTE there. */
@@ -282,6 +326,66 @@ internal fun RadioCell.withoutFillerLevel(): RadioCell =
 private const val FILLER_DBM = -51.0
 
 /**
+ * Clears the level a Galaxy gives between two GSM cells: −111 dBm on no channel. RxLev is measured from −110 dBm up
+ * (TS 45.008, 8.1.4).
+ */
+internal fun RadioCell.withoutGsmFloor(): RadioCell =
+    if (rat == Rat.GSM && arfcn == null && rssi != null && rssi < GSM_LOWEST_DBM) copy(rssi = null) else this
+
+private const val GSM_LOWEST_DBM = -110.0
+
+/**
+ * Clears what a Galaxy's radio gives for the serving LTE cell of a SIM it is not measuring, as while the other SIM is in a
+ * call: RSSI −113, RSRQ −20, SINR at the bottom of its scale. RSSI is the power of the whole carrier, so one below RSRP, the
+ * power of one of its resource elements, was not measured.
+ */
+internal fun List<RadioCell>.withoutFloorLevels(): List<RadioCell> = map { cell ->
+    val rssi = cell.rssi
+    val rsrp = cell.rsrp
+    if (cell.rat != Rat.LTE || cell.role != CellRole.PRIMARY || rssi == null || rsrp == null || rssi >= rsrp) cell
+    else cell.copy(rssi = null, rsrq = cell.rsrq?.takeIf { it > FLOOR_DB }, sinr = cell.sinr?.takeIf { it > FLOOR_DB })
+}
+
+/** The lowest RSRQ such a radio gives, and the lowest SINR Android passes on. */
+private const val FLOOR_DB = -20.0
+
+/**
+ * The last levels of each aggregated LTE carrier, for the readings that lack them: an Exynos 2400 leaves out those of all its
+ * SCells for a second or two every 10–20 s, in the middle of traffic too (RSSI then reads −51).
+ */
+internal class SecondaryLevels {
+    private class Kept(val at: Long, val rsrp: Double, val rsrq: Double?, val rssi: Double?)
+
+    /** By SIM slot, channel and PCI. */
+    private val kept = HashMap<Triple<Int, Int?, Int?>, Kept>()
+
+    /**
+     * [cells] of the SIM in [slot] as read at [now] (ms), without levels where they came last over [KEEP_MS] ago. [own]:
+     * whether a cell's levels are this source's: one filled in elsewhere is no new measurement.
+     */
+    fun fill(slot: Int, cells: List<RadioCell>, now: Long, own: (RadioCell) -> Boolean = { true }): List<RadioCell> = map(cells) { cell ->
+        kept.values.removeAll { now - it.at !in 0 until KEEP_MS }
+        val key = Triple(slot, cell.arfcn, cell.pci)
+        val before = kept[key]
+        val rssi = cell.rssi?.takeIf { it != FILLER_DBM }
+        if (cell.rsrp != null) {
+            if (own(cell)) kept[key] = Kept(now, cell.rsrp, cell.rsrq, rssi)
+            if (cell.rssi == null || rssi != null) cell else cell.copy(rssi = before?.rssi)
+        } else {
+            cell.copy(rsrp = before?.rsrp, rsrq = cell.rsrq ?: before?.rsrq, rssi = rssi ?: before?.rssi)
+        }
+    }
+
+    private inline fun map(cells: List<RadioCell>, filled: (RadioCell) -> RadioCell): List<RadioCell> =
+        cells.map { if (it.rat == Rat.LTE && it.role == CellRole.SECONDARY && it.arfcn != null && it.pci != null) filled(it) else it }
+
+    private companion object {
+        /** Longest gap seen: 3 s, two readings. */
+        const val KEEP_MS = 4_000L
+    }
+}
+
+/**
  * Clears NR zeros meaning "not measured": a Shannon modem (Exynos 5400) gives an unread SS-SINR and timing advance as 0
  * together, CSI-SINR as 0 without CSI levels. A real 0 dB has a non-zero (or no) timing advance, or CSI RSRP or RSRQ.
  */
@@ -382,7 +486,7 @@ internal fun modeOf(told: NetworkMode, serving: RadioCell?): NetworkMode {
  * first PRIMARY one left after [withoutSideLegs].
  */
 internal fun servingOf(cells: List<RadioCell>, told: NetworkMode): Pair<List<RadioCell>, NetworkMode> {
-    val listed = cells.withoutSideLegs(told).ordered()
+    val listed = cells.withoutSideLegs(told).withoutEmptyTwins().ordered()
     return listed to modeOf(told, listed.firstOrNull { it.role == CellRole.PRIMARY })
 }
 
@@ -398,6 +502,12 @@ internal fun List<RadioCell>.withoutSideLegs(told: NetworkMode): List<RadioCell>
     return filter { cell ->
         !side(cell) || alone || told == NetworkMode.CDMA || told == NetworkMode.EVDO
     }
+}
+
+/** Leaves out a neighbour that is a cell in use listed again without a level (a UNISOC phone on 5G SA does so). */
+internal fun List<RadioCell>.withoutEmptyTwins(): List<RadioCell> = filterNot { cell ->
+    cell.role == CellRole.NEIGHBOUR && cell.pci != null && cell.arfcn != null && cell.rsrp == null && cell.rsrq == null && cell.rssi == null && cell.sinr == null &&
+        any { it.role != CellRole.NEIGHBOUR && it.rat == cell.rat && it.arfcn == cell.arfcn && it.pci == cell.pci }
 }
 
 /** A SIM's network mode from its serving cell alone, for when the network type is unknown. */
@@ -417,13 +527,20 @@ private fun ICell.role(): CellRole = when (connectionStatus) {
     else -> CellRole.NEIGHBOUR
 }
 
+/**
+ * The UMS9632 gives LTE's timing advance in Ts, not in steps of 16 Ts as Android asks (TS 36.213 4.2.3): always a multiple
+ * of 16. NR's is no time either (24 "µs" for 12 steps, 6.25 µs), and its unit with other spacings is not known, so it is left out.
+ */
+internal fun RadioCell.withoutTsAdvance(model: String? = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null): RadioCell =
+    if (model != "UMS9632") this else copy(timingAdvance = timingAdvance?.let { if (it % 16 == 0) it / 16 else null }, timingAdvanceUs = null)
+
 internal fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
     is CellLte -> RadioCell(
         rat = Rat.LTE, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.tac,
         cellId = cell.eci?.toLong(), pci = cell.pci, arfcn = cell.band?.downlinkEarfcn, band = cell.band?.number,
         bandwidthKhz = cell.bandwidth, rsrp = cell.signal.rsrp, rsrq = cell.signal.rsrq, rssi = cell.signal.rssi?.toDouble(),
         sinr = cell.signal.snr, cqi = cell.signal.cqi, timingAdvance = cell.signal.timingAdvance,
-    ).withoutFillerLevel()
+    ).withoutFillerLevel().withoutTsAdvance()
     is CellNr -> RadioCell(
         rat = Rat.NR, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.tac,
         cellId = cell.nci, pci = cell.pci, arfcn = cell.band?.downlinkArfcn, band = cell.band?.number,
@@ -431,7 +548,7 @@ internal fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
         // NetMonster passes Android's getTimingAdvanceMicros: microseconds, not TA steps.
         timingAdvanceUs = cell.signal.timingAdvance,
         csiRsrp = cell.signal.csiRsrp?.toDouble(), csiRsrq = cell.signal.csiRsrq?.toDouble(), csiSinr = cell.signal.csiSinr?.toDouble(),
-    ).withoutUnreadZeros().withReportedNrSinr()
+    ).withoutUnreadZeros().withReportedNrSinr().withoutTsAdvance()
     is CellWcdma -> RadioCell(
         rat = Rat.WCDMA, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.lac,
         cellId = cell.ci?.toLong(), pci = cell.psc, arfcn = cell.band?.downlinkUarfcn, band = cell.band?.number,
@@ -441,7 +558,7 @@ internal fun toRadioCell(cell: ICell): RadioCell? = when (cell) {
         rat = Rat.GSM, role = cell.role(), mcc = cell.network?.mcc, mnc = cell.network?.mnc, tac = cell.lac,
         cellId = cell.cid?.toLong(), pci = cell.bsic, arfcn = cell.band?.arfcn, band = cell.band?.number,
         rssi = cell.signal.rssi?.toDouble(), timingAdvance = cell.signal.timingAdvance,
-    )
+    ).withoutGsmFloor()
     is CellCdma -> {
         val evdo = cell.signal.cdmaRssi == null && (cell.signal.evdoRssi != null || cell.signal.evdoEcio != null || cell.signal.evdoSnr != null)
         RadioCell(

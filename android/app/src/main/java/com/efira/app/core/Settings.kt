@@ -114,6 +114,9 @@ enum class CellsHead(val key: String) { CENTRED("centre"), WIDE("wide"), TILES("
 /** Carrier layout of the LTE CA matrix (DL). */
 enum class CaLayout(val key: String) { ONE_BLOCK("block"), TWO_COLUMNS("columns2"), TABLES("tables"), CARDS("cards") }
 
+/** Choices for the most carriers side by side with [CaLayout.ONE_BLOCK], more going two a column; the last one is the default. */
+val CA_COLUMNS = 3..5
+
 /** Where value names go on the modem pages: next to the values, or at the card's left edge. */
 enum class NamesSide(val key: String) { VALUES("values"), LEFT("left") }
 
@@ -253,6 +256,16 @@ class Settings(private val context: Context) {
      */
     val modemDiagMemoryDevice: Stored<Boolean> = boolValue("modemDiagMemoryDevice", false)
     /**
+     * MediaTek without root: through Shizuku the phone's own logger is started and the modem's log read out of its files.
+     * Default off: the logger writes several MB a second (keeping 1 GB) for as long as the modem is read.
+     */
+    val modemMtkLog: Stored<Boolean> = boolValue("modemMtkLog", false)
+    /**
+     * Samsung Exynos without root: through Shizuku Samsung's own Silent log writes the modem log to shared storage and
+     * the helper reads it. Default off: the logger writes megabytes a second while the modem is read.
+     */
+    val modemSamsungLog: Stored<Boolean> = boolValue("modemSamsungLog", false)
+    /**
      * Raw DIAG level ([RawDiag]) with root on Qualcomm, Shannon or MediaTek: the helpers' raw stream goes into the
      * modem log as received (MediaTek: its records, or every byte of the logger port), to be saved as QMDL, sdmraw or
      * muxraw. Logs grow many times larger, so it defaults to off.
@@ -341,6 +354,8 @@ class Settings(private val context: Context) {
     val modemCellsHead: SimScoped<CellsHead> = scopedEnum("modemCellsHead", CellsHead.CENTRED, CellsHead.entries) { it.key }
     /** LTE CA matrix (DL) layout ([CaLayout]); default one block. */
     val modemCaLayout: SimScoped<CaLayout> = scopedEnum("modemCaLayout", CaLayout.ONE_BLOCK, CaLayout.entries) { it.key }
+    /** Most carriers side by side on the CA matrices ([CA_COLUMNS]) with one block; the rest go below. Default 5. */
+    val modemCaColumns: SimScoped<Int> = scopedInt("modemCaColumns", CA_COLUMNS.last)
     /** Where pages put value names ([NamesSide]); default next to the values. */
     val modemNamesSide: SimScoped<NamesSide> = scopedEnum("modemNamesSide", NamesSide.VALUES, NamesSide.entries) { it.key }
     /** Dense page rows: 1 dp above and below each instead of 4. Default off. */
@@ -405,7 +420,7 @@ class Settings(private val context: Context) {
     /** Every choice with per-SIM overrides, so a SIM's overrides can be reset together. */
     val simScoped: List<SimScoped<*>> = listOf(
         nrCellIdFormat, pciFormat, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat, gnbLength,
-        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
+        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemCaColumns, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
         modemListOrder, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow, modemMessagePane, modemLegends,
     ) + highlightPlaces.values
 

@@ -23,6 +23,7 @@ import com.efira.app.modem.ResolvedCell;
 import com.efira.app.modem.RachAttempt;
 import com.efira.app.modem.VendorTracker;
 import com.efira.app.modem.VolteCall;
+import com.efira.app.modem.mtk.MediatekSource;
 import com.efira.app.modem.qc.ChannelBandsKt;
 import com.efira.app.modem.qc.DiagStats;
 import com.efira.app.modem.log.IndoorDot;
@@ -491,7 +492,7 @@ final class Export {
         // Without RRC too: the band by a serving cell's and by the country, as the app does.
         NrFrame frame = sim.getSlot() >= 0 ? view.getFrames().get(sim.getSlot()) : null;
         ResolvedSim held = LinkHoldKt.withHeld(resolved(sim), view.getLinkHeld());
-        ResolvedSim told = RachKt.withAccessTa(CsiPortsKt.withPorts(held, view.getCsiPorts()), view.getRach());
+        ResolvedSim told = RachKt.withAccessTa(CsiPortsKt.withPorts(held, view.getCsiPorts(), view.getReadingAt()), view.getRach());
         ResolvedSim banded = LteBandsKt.withLteBands(NrBandsKt.withPscell(NrBandsKt.withNrBands(told, frame), frame), frame);
         ResolvedSim uplinked = NrBandsKt.withNrUplinks(NrBandsKt.withNrWidths(banded, frame), frame);
         ResolvedSim powered = NrBandsKt.withNrMaxPower(uplinked, sim.getSlot() >= 0 ? view.getBands().get(sim.getSlot()) : null);
@@ -608,7 +609,7 @@ final class Export {
         // How many carriers Android says the SIM is on (no root, in a connection): the count in the mode title ("LTE 4xCA").
         put(out, "carriersTold", sim.getCarriers());
         JSONArray cells = new JSONArray();
-        for (RadioCell cell : sim.getCells()) cells.put(cell(cell));
+        for (RadioCell cell : sim.getCells()) cells.put(cell(cell, session));
         out.put("cells", cells);
         Object diag = Dump.of(sim.getDiag());
         if (diag instanceof JSONObject told && !sim.getDiag().getRatesMeasured()) Known.tell(told, sim, session);
@@ -616,7 +617,7 @@ final class Export {
         return out;
     }
 
-    private static JSONObject cell(RadioCell cell) {
+    private static JSONObject cell(RadioCell cell, ModemSession session) {
         JSONObject out = new JSONObject().put("rat", cell.getRat().getLabel()).put("role", cell.getRole().name());
         put(out, "mcc", cell.getMcc());
         put(out, "mnc", cell.getMnc());
@@ -638,8 +639,10 @@ final class Export {
         put(out, "ta", cell.getTimingAdvance());
         // A log does not say which unit its phone's Android counts in: the standard 16 Ts.
         put(out, "taMetres", tenths(cell.timingAdvanceMetres(RadioCell.LTE_TA_STEP_M)));
-        // NR without root: Android's timing advance in microseconds, not the modem's steps.
-        put(out, "taUs", cell.getTimingAdvanceUs());
+        // NR without root: Android's timing advance, in microseconds; a MediaTek phone's is the network's steps.
+        LogMeta meta = session.getMeta();
+        boolean steps = MediatekSource.Companion.likely(meta.getChip(), meta.getBaseband());
+        put(out, steps ? "taSteps" : "taUs", cell.getTimingAdvanceUs());
         put(out, "beam", cell.getBeam());
         put(out, "csiRsrp", tenths(cell.getCsiRsrp()));
         put(out, "csiRsrq", tenths(cell.getCsiRsrq()));

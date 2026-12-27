@@ -49,6 +49,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
+import com.efira.app.core.CellDetails
 import com.efira.app.core.CellFileParser
 import com.efira.app.core.CellFiles
 import com.efira.app.core.CellKey
@@ -87,15 +88,20 @@ import java.util.Locale
 internal fun CollectedSheet(open: Boolean, files: CellFiles, sweep: LogSweep, onOpen: (CollectedCell) -> Unit, onDismiss: () -> Unit) {
     val found by files.collected.collectAsStateWithLifecycle()
     val index by files.index.collectAsStateWithLifecycle()
+    val known by files.details.collectAsStateWithLifecycle()
     // Kept as it was while the sheet slides away.
     var shown by remember { mutableStateOf(found) }
-    if (open) shown = found
+    var details by remember { mutableStateOf(known) }
+    if (open) {
+        shown = found
+        details = known
+    }
     GlassModalSheet(open, onDismiss) {
         val onSites = remember(index) { index.collected.associateBy { it.cell.key } }
         val places = remember(shown, onSites) { CollectedPlace.of(shown.values, onSites) }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp)) {
             Text(stringResource(R.string.files_collected), style = AppType.lg, color = appColors.foreground)
-            Text(collectedSummary(shown, onSites), style = AppType.sm, color = appColors.mutedForeground, modifier = Modifier.padding(top = 2.dp))
+            Text(collectedSummary(shown, onSites, details), style = AppType.sm, color = appColors.mutedForeground, modifier = Modifier.padding(top = 2.dp))
         }
         // The last rows fold away together once there are none: all merged.
         val last = remember { arrayOf(places) }
@@ -116,7 +122,7 @@ internal fun CollectedSheet(open: Boolean, files: CellFiles, sweep: LogSweep, on
                 }
             }
         }
-        val merging = remember(index) { files.mergeable(index) }
+        val merging = remember(index, details) { files.mergeable(index, details) }
         val logs by produceState(emptyList<LogStore.Entry>(), open) { if (open) value = sweep.saved() }
         val swept by sweep.state.collectAsStateWithLifecycle()
         val collecting by sweep.allowed.collectAsStateWithLifecycle()
@@ -126,7 +132,7 @@ internal fun CollectedSheet(open: Boolean, files: CellFiles, sweep: LogSweep, on
         AnimatedContent(swept != null, transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false) }, label = "collected logs") { going ->
             if (going) lastSwept[0]?.let { SweepPart(it, sweep::stop) }
             else Column {
-                CollectedButtons(files, shown.isNotEmpty(), merging, shown.values.count { !it.exact }, onDismiss)
+                CollectedButtons(files, shown.isNotEmpty() || details.values.any { it.any }, merging, shown.values.count { !it.exact }, onDismiss)
                 AnimatedVisibility(
                     collecting && logs.isNotEmpty(),
                     enter = expandVertically(tween(FOLD_MS)) + fadeIn(tween(FOLD_MS)), exit = shrinkVertically(tween(FOLD_MS)) + fadeOut(tween(FOLD_MS)),
@@ -164,7 +170,7 @@ private sealed interface Foot {
     object AskClear : Foot
 
     /** [files] as they were asked about. */
-    class AskMerge(val files: Map<CellFiles.Entry, List<CollectedOnSite>>) : Foot
+    class AskMerge(val files: Map<CellFiles.Entry, CellFiles.ToMerge>) : Foot
     class Merging : Foot {
         var share by mutableFloatStateOf(0f)
     }
@@ -173,7 +179,7 @@ private sealed interface Foot {
 
 /** [merging]: the files the cells can be written into; [unsure]: how many cannot, as their sites' places are not certain. */
 @Composable
-private fun CollectedButtons(files: CellFiles, any: Boolean, merging: Map<CellFiles.Entry, List<CollectedOnSite>>, unsure: Int, onDismiss: () -> Unit) {
+private fun CollectedButtons(files: CellFiles, any: Boolean, merging: Map<CellFiles.Entry, CellFiles.ToMerge>, unsure: Int, onDismiss: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var foot by remember { mutableStateOf<Foot>(Foot.Buttons) }
@@ -219,7 +225,7 @@ private fun CollectedButtons(files: CellFiles, any: Boolean, merging: Map<CellFi
                 }
                 is Foot.AskMerge -> {
                     for ((file, cells) in now.files) Text(
-                        "${file.name}: " + rowsText(cells.count { it.was != null }, cells.count { it.was == null }, R.string.files_merge_changes, R.string.files_merge_adds),
+                        "${file.name}: " + rowsText(cells.changes, cells.adds, R.string.files_merge_changes, R.string.files_merge_adds),
                         style = AppType.sm, color = appColors.foreground,
                     )
                     if (unsure > 0) Text(stringResource(R.string.files_merge_unsure, unsure), style = AppType.sm, color = appColors.foreground)
@@ -241,7 +247,7 @@ private fun CollectedButtons(files: CellFiles, any: Boolean, merging: Map<CellFi
                             stringResource(R.string.files_merge_close),
                             {
                                 foot = Foot.Buttons
-                                if (files.collected.value.isEmpty()) onDismiss()
+                                if (files.collected.value.isEmpty() && files.details.value.isEmpty()) onDismiss()
                             },
                             Modifier.weight(1f),
                         )
@@ -285,15 +291,16 @@ private suspend fun share(context: Context, files: CellFiles) {
         .onFailure { Toast.makeText(context, context.getString(R.string.modem_map_export_failed, it.message.orEmpty()), Toast.LENGTH_LONG).show() }
 }
 
-/** "8 new · 3 changed · sites without a place: 2". */
+/** "8 new · 3 changed · sites without a place: 2 · BW and ports: 57". */
 @Composable
-internal fun collectedSummary(found: Map<CellKey, CollectedCell>, onSites: Map<CellKey, CollectedOnSite>): String {
+internal fun collectedSummary(found: Map<CellKey, CollectedCell>, onSites: Map<CellKey, CollectedOnSite>, details: Map<CellKey, CellDetails>): String {
     val changed = found.keys.count { onSites[it]?.was != null }
     val fresh = found.size - changed
     return listOfNotNull(
         if (fresh > 0) stringResource(R.string.files_collected_new, fresh) else null,
         if (changed > 0) stringResource(R.string.files_collected_changed, changed) else null,
         found.values.filter { !it.placed }.distinctBy { it.nodeKey }.size.takeIf { it > 0 }?.let { stringResource(R.string.files_collected_unplaced, it) },
+        details.values.count { it.widthKhz >= 0 || it.portCount >= 0 }.takeIf { it > 0 }?.let { stringResource(R.string.files_collected_details, it) },
     ).joinToString(" · ").ifEmpty { stringResource(R.string.files_collected_none) }
 }
 
@@ -327,7 +334,9 @@ private fun PlaceRow(place: CollectedPlace, onSites: Map<CellKey, CollectedOnSit
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(site?.name ?: first.site, style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 val where = if (site == null) stringResource(R.string.files_collected_nowhere) else if (site.approximate) stringResource(R.string.files_collected_about, site.accuracyM) else null
-                where?.let { Text(it, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1) }
+                // By a name of the person's or a file's, several nodes of a mast are called the same.
+                val number = CollectedCell.nameOf(first.nodeKey).takeIf { it != (site?.name ?: first.site) && place.cells.all { cell -> cell.nodeKey == first.nodeKey } }
+                listOfNotNull(number, where).joinToString(" · ").ifEmpty { null }?.let { Text(it, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1) }
             }
             for (cell in place.cells) Text(
                 cellText(cell, onSites[cell.key]), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 2, overflow = TextOverflow.Ellipsis,
@@ -346,17 +355,21 @@ private fun cellText(cell: CollectedCell, on: CollectedOnSite?): AnnotatedString
     val fresh = stringResource(R.string.files_collected_fresh)
     val number = stringResource(R.string.files_collected_cell, cell.cell.toString())
     val ink = appColors.foreground
+    val azimuth = stringResource(R.string.file_site_azimuth)
     return buildAnnotatedString {
         append(listOfNotNull(cell.tech.generation, CellFileParser.bandOf(cell.tech, cell.channel), number).joinToString(" · "))
         append(" · ")
         withStyle(SpanStyle(color = ink, fontWeight = FontWeight(500))) {
-            append(if (on?.was == null) "$fresh, PCI ${cell.code}" else changes(on).joinToString(" · ") { (name, was, now) -> "$name $was → $now" })
+            append(if (on?.was == null) "$fresh, PCI ${cell.code}" else changes(on, azimuth).joinToString(" · ") { (name, was, now) -> "$name $was → $now" })
         }
     }
 }
 
-/** What has changed of a cell the files have: the field, the files' value of it («–» for none) and the one of now. */
-internal fun changes(on: CollectedOnSite): List<Triple<String, String, String>> {
+/**
+ * What has changed of a cell the files have: the field, the files' value of it («–» for none) and the one of now. With
+ * [azimuth], also one the person has set where the files have none.
+ */
+internal fun changes(on: CollectedOnSite, azimuth: String? = null): List<Triple<String, String, String>> {
     val was = on.was ?: return emptyList()
     val cell = on.cell
     fun Int.shown() = if (this >= 0) toString() else "–"
@@ -364,6 +377,7 @@ internal fun changes(on: CollectedOnSite): List<Triple<String, String, String>> 
         if (was.code != cell.code) add(Triple("PCI", was.code.shown(), cell.code.shown()))
         if (!CollectedCells.sameCarrier(cell.tech, was.channel, cell.channel)) add(Triple(if (cell.tech == CellTech.NR) "ARFCN" else "EARFCN", was.channel.shown(), cell.channel.shown()))
         if (cell.area >= 0 && was.area != cell.area) add(Triple("TAC", was.area.shown(), cell.area.shown()))
+        if (azimuth != null && was.azimuth < 0 && cell.turned) add(Triple(azimuth, "–", "${cell.azimuth}°"))
     }
 }
 

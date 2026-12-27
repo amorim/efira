@@ -36,6 +36,7 @@ int main(void) {
     writing();
     items_by_number();
     alternate_subsystem();
+    no_reply();
     long_line();
     assert(!qrtr.on && !qrtr.lookups && !qrtr.sent && qrtr.fd < 0);
     puts("efs_test: ok");

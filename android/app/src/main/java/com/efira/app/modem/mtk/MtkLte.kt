@@ -316,25 +316,33 @@ object MtkLte {
     private const val MIN_SECONDS = 3
 
     /**
-     * Minimum block count: the L1 must count this many now for the MAC rate to replace it, and the decoding results
-     * need this many passed blocks to split it by size.
+     * Minimum block count: this many must have passed now, by the L1's count or the decoding results, for the MAC rate
+     * to replace the L1's; the decoding results need this many to split it by size and to give a BLER.
      */
     private const val MIN_BLOCKS = 20
 
+    /** Age up to which decoded blocks are of now ([undercounted]): the MAC record's period. */
+    private const val DECODED_MS = 1_000L
+
     /**
      * The MAC's current downlink rate when it should replace the carriers' current L1 rates ([now], their codeword
-     * records); null when the L1 rates stand. Under load "EL1 MIMO PDSCH Throughput" counts only some blocks: on a
+     * records); null when the L1 rates stand. [decoded]: blocks passed in the last second by the decoding results.
+     * Under load "EL1 MIMO PDSCH Throughput" counts only some blocks: on a
      * Dimensity 8400 (Telekom.de B3 + B3) a 239 Mbit/s speed test had "EMAC Throughput DL" at 200–270 Mbit/s
      * while the two carriers' records summed to 7–9. The MAC matched the speed test each time; the record after a burst
      * counts every block again. So if the MAC counted clearly more than the L1 over the last seconds, the carriers
      * share the MAC rate ([shared]), never below the L1's own (the larger right after a burst). When the L1 counts
      * right the two agree over a few seconds but not per second, as their seconds are offset. The IP rate is no
      * measure: with NSA it includes the NR leg. Uplink counts are correct.
+     *
+     * The L1's own count does not tell load: a Dimensity 9400 counted 4–18 blocks in a second of 13–54 Mbit/s, while
+     * its decoding results listed over 250.
      */
-    private fun undercounted(records: List<MtkNr.Record>, now: List<Rate>): Double? {
+    private fun undercounted(records: List<MtkNr.Record>, now: List<Rate>, decoded: Int): Double? {
         val mac = MtkNr.rate(records, LTE_MAC_DL, "EMAC Throughput DL") ?: return null
         val counted = now.sumOf { it.mbps ?: 0.0 }
-        if (now.sumOf { it.blocks ?: 0 } < MIN_BLOCKS || counted <= 0 || mac <= counted) return null
+        val loaded = decoded >= MIN_BLOCKS || (counted > 0 && now.sumOf { it.blocks ?: 0 } >= MIN_BLOCKS)
+        if (now.isEmpty() || !loaded || mac <= counted) return null
         val window = records.filter { it.ageMs <= WINDOW_MS }
         // Average each carrier's codeword over its own seconds (a carrier may come or go meanwhile); the MAC likewise.
         val l1 = window.filter { it.code == LTE_TB0 || it.code == LTE_TB1 }.mapNotNull { r ->
@@ -410,6 +418,7 @@ object MtkLte {
         val lastHeard = HashMap<Long, Long>()
         for (r in sorted) if (r.code == LTE_NEIGHBOUR && r.ageMs <= NEIGHBOUR_FRESH_MS) neighbours(r.body).firstOrNull()?.let { lastHeard.merge(it.earfcn, r.ageMs, ::minOf) }
         val blocks = HashMap<Int, ArrayList<Block>>()
+        var decoded = 0
         val allocated = HashMap<Int, ArrayList<Int>>()
         val pusch = HashMap<Int, ArrayList<Sent>>()
         val pucch = HashMap<Int, Int>()
@@ -441,7 +450,10 @@ object MtkLte {
                     if (pci != null && earfcn != null && mode != null) modes[pci to earfcn] = mode
                 }
                 LTE_PDSCH -> if (fresh) MtkNr.read(LTE_PDSCH, r.body)?.let { read ->
-                    for (b in blocks(read)) blocks.getOrPut(b.carrier) { ArrayList() } += b
+                    for (b in blocks(read)) {
+                        blocks.getOrPut(b.carrier) { ArrayList() } += b
+                        if (b.passed && r.ageMs <= DECODED_MS) decoded++
+                    }
                     for ((carrier, count) in layered(read)) allocated.getOrPut(carrier) { ArrayList() } += count
                 }
                 LTE_PUSCH -> if (fresh) sent(r.body)?.let { (carrier, list) -> pusch.getOrPut(carrier) { ArrayList() } += list }
@@ -463,7 +475,7 @@ object MtkLte {
         if (0 !in cells) return null
         val fourChains = sorted.any { it.code == LTE_RX }
         val counted = cells.keys.flatMap { listOfNotNull(words[0][it], words[1][it]) }
-        val mac = undercounted(sorted, counted)
+        val mac = undercounted(sorted, counted, decoded)
         val rates = shared(cells.keys, words, blocks, mac)
         val list = JSONArray()
         for (index in cells.keys.sorted()) {
@@ -499,11 +511,17 @@ object MtkLte {
             val mine = rates.getValue(index)
             // Block count as the L1 counted; rates are MAC shares where the L1 missed blocks ([shared]).
             o.put("tb", listOfNotNull(first?.blocks, second?.blocks).sum()).put("mbps", mine.sumOf { it ?: 0.0 })
+            // Where the L1 counted next to no blocks its BLER is of those few: the decoding results give it instead.
+            val blers = listOf(first, second).mapIndexed { w, word ->
+                val list = blocks[index].orEmpty().filter { it.word == w }
+                if (mac == null || (word?.blocks ?: 0) >= MIN_BLOCKS || list.size < MIN_BLOCKS) word?.bler
+                else Math.round(100.0 * list.count { !it.passed } / list.size).toDouble()
+            }
             // The modem's rate counts passed blocks only (on a Dimensity 8400 they summed to the MAC's, 254 vs 255 Mbit
             // over 7 s); the pages' scheduled rate counts every block.
-            val sent = listOf(first, second).mapIndexed { w, word -> (mine[w] ?: 0.0) / (1 - (word?.bler ?: 0.0).coerceIn(0.0, 99.0) / 100) }
+            val sent = mine.mapIndexed { w, rate -> (rate ?: 0.0) / (1 - (blers[w] ?: 0.0).coerceIn(0.0, 99.0) / 100) }
             if (mine.any { it != null }) o.put("mbps_sched", sent.sum()).put("mbps_cw", JSONArray(sent))
-            (first?.bler ?: second?.bler)?.let { o.put("bler", it) }
+            (blers[0] ?: blers[1])?.let { o.put("bler", it) }
             reports[index]?.let { c ->
                 c.cqi0?.let { o.put("cqi0", it.toDouble()) }
                 c.cqi1?.takeIf { (c.rank ?: 1) > 1 }?.let { o.put("cqi1", it.toDouble()) }
@@ -542,7 +560,7 @@ object MtkLte {
         }
         val out = JSONObject().put("carriers", list)
         // Logged: carrier DL rates were raised to the MAC rate, by this factor over the L1 sum.
-        if (mac != null) out.put("l1_raised", mac / counted.sumOf { it.mbps ?: 0.0 })
+        if (mac != null) counted.sumOf { it.mbps ?: 0.0 }.takeIf { it > 0 }?.let { out.put("l1_raised", mac / it) }
         layers(sorted)?.let { out.put("layers", JSONObject().put("lte", it)) }
         val served = cells.values.map { it.earfcn to it.pci }.toSet()
         val heard = neighbours.filterKeys { it !in served }.values.sortedByDescending { it.rsrp }

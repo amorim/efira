@@ -7,10 +7,12 @@ import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
+import com.efira.app.modem.SecondaryLevels
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.nrArfcnMhz
 import com.efira.app.modem.ordered
+import com.efira.app.modem.qc.DebugDrx
 import com.efira.app.modem.qc.DiagCarrier
 import com.efira.app.modem.qc.DiagGsm
 import com.efira.app.modem.qc.DiagNrCarrier
@@ -199,8 +201,8 @@ internal enum class ServiceModeKind(val page: Boolean) {
 
 /**
  * One LTE carrier of a screen (PCell or an SCell). Widths in kHz, levels in dBm / dB. [active]: false for an SCell
- * the page lists as configured but not activated (no serving cell). [ulConfigured]: whether the page gives the SCell an
- * uplink; null where it doesn't say. [rsrpRx] / [rsrqRx]: per receive chain, where the page numbers the chains.
+ * the page lists as configured but not activated. [ulConfigured]: whether the page gives the SCell an uplink; null
+ * where it doesn't say. [rsrpRx] / [rsrqRx]: per receive chain, where the page numbers the chains.
  */
 internal data class ServiceModeCarrier(
     val band: Int? = null,
@@ -231,6 +233,7 @@ internal data class ServiceModeNr(
     val bandwidthKhz: Int? = null,
     val rsrp: Double? = null,
     val rsrq: Double? = null,
+    val rssi: Double? = null,
     val sinr: Double? = null,
     val ssbIndex: Int? = null,
     val scsKhz: Int? = null,
@@ -238,6 +241,8 @@ internal data class ServiceModeNr(
     val puschDbm: Double? = null,
     val pucchDbm: Double? = null,
     val txDbm: Double? = null,
+    /** The active bandwidth part: 0 the initial one. */
+    val bwp: Int? = null,
     val cqi: Int? = null,
     /** The rank the phone reports (1…8). */
     val ri: Int? = null,
@@ -248,16 +253,22 @@ internal data class ServiceModeNr(
     val ulMcs: Int? = null,
     val ulModulation: String? = null,
     val ulLayers: Int? = null,
+    /** SINR of the last blocks per receive antenna; null for one not in use. */
+    val pdschSinrRx: List<Double?>? = null,
+    /** The DL BLER in tens of percent, cut; set only from a screen with traffic that way. */
+    val blerTens: Int? = null,
+    /** Connected-mode DRX: the On Duration timer, ms. */
+    val drxOnMs: Int? = null,
 )
 
 /**
- * An NR SCell by the index its page gives [id]: a Snapdragon `SCC ID`, an Exynos `SCellIdx`. [active]: activated (a
- * serving cell); otherwise configured only. [arfcn] the SSB channel; [ulArfcn] the uplink carrier's channel. Levels only
- * where the page prints real ones for an activated SCell.
+ * An NR SCell by the index its page gives [id]: a Snapdragon `SCC ID` or table row, an Exynos `SCellIdx`. [active]:
+ * activated, or configured only; null where the page doesn't say. [arfcn] the SSB channel (FR2: for some carriers one off
+ * the SSB raster); [ulArfcn] the uplink carrier's channel. SS levels, only where the page prints real ones.
  */
 internal data class ServiceModeNrScc(
     val id: Int,
-    val active: Boolean,
+    val active: Boolean?,
     val arfcn: Int,
     val pci: Int,
     val band: Int? = null,
@@ -268,6 +279,9 @@ internal data class ServiceModeNrScc(
     /** False where the page says the SCell has no uplink; true with [ulArfcn]; null where it doesn't say. */
     val ulConfigured: Boolean? = ulArfcn?.let { true },
 )
+
+/** An NR cell measured beside the serving ones, SS levels. */
+internal data class ServiceModeNrNeighbour(val arfcn: Int, val pci: Int, val rsrp: Double, val rsrq: Double?)
 
 /** The serving GSM cell of a 2G page; [rssiDbm] the received level, [txDbm] the transmit power. */
 internal data class ServiceModeGsm(
@@ -297,6 +311,8 @@ internal data class ServiceModeReport(
     /** Serving LTE carrier; null on 5G SA and 2G pages. */
     val primary: ServiceModeCarrier? = null,
     val rank: Int? = null,
+    /** "Connected" or "Idle" on an LTE page; NR's is [ServiceModeNr.rrcState]. */
+    val lteRrcState: String? = null,
     /** The PCell's wideband CQI as last reported. */
     val cqi: Int? = null,
     val rbDl: Double? = null,
@@ -310,6 +326,7 @@ internal data class ServiceModeReport(
     val nr: ServiceModeNr? = null,
     /** NR SCells by their index, in screen order. */
     val nrSecondaries: List<ServiceModeNrScc> = emptyList(),
+    val nrNeighbours: List<ServiceModeNrNeighbour> = emptyList(),
     val gsm: ServiceModeGsm? = null,
     /** Rates of LTE and NR as a whole (the page's own whole Mbit/s) and powers the page names no channel for. */
     val totals: SourceTotals? = null,
@@ -322,9 +339,11 @@ internal data class ServiceModeReport(
      * Merges this report into the one SIM of [reading] whose serving cell is the screen's: levels, band and width of
      * the cells, plus a [DiagStats] (and its JSON in [Reading.Cells.stats]) when the SIM has none. When the screen names
      * a slot, that SIM's cell must agree too. Of two SIMs on the cell it is the one the menu was [opened] on (a slot), if
-     * known. No SIM, or more than one, leaves [reading] as it is.
+     * known. No SIM, or more than one, leaves [reading] as it is. [callers]: the slots of the SIMs in the call whose rows the
+     * screen has, empty if unknown: the menu prints them on the page of every SIM. [levels] fill in for SCells the screen has
+     * without theirs.
      */
-    fun mergeInto(reading: Reading.Cells, opened: Int? = null): Merge {
+    fun mergeInto(reading: Reading.Cells, opened: Int? = null, callers: Set<Int> = emptySet(), levels: SecondaryLevels? = null): Merge {
         val sims = reading.snapshot.sims.toMutableList()
         val matching = sims.indices.filter { matches(sims[it]) }
         val target = if (simSlot != null) {
@@ -344,8 +363,12 @@ internal data class ServiceModeReport(
             }
         }
         val sim = sims[target]
-        val updatedCells = mergeCells(sim)
-        val diag = sim.diag ?: buildDiag(updatedCells.firstOrNull { it.role == CellRole.PRIMARY })
+        fun filled(cells: List<RadioCell>) = levels?.fill(sim.slot, cells, reading.snapshot.takenAt) { cell ->
+            secondaries.values.any { it.rsrp != null && it.earfcn == cell.arfcn && it.pci == cell.pci }
+        } ?: cells
+        val updatedCells = filled(mergeCells(sim))
+        val spoken = call?.takeIf { callers.isEmpty() || sim.slot in callers }
+        val diag = sim.diag ?: buildDiag(updatedCells.firstOrNull { it.role == CellRole.PRIMARY }, updatedCells.filter { it.role == CellRole.SECONDARY }, spoken)
         val stats = if (sim.diag == null && diag != null) {
             reading.stats + (sim.slot to diag.toJson().toString())
         } else {
@@ -427,12 +450,14 @@ internal data class ServiceModeReport(
                     bandwidthKhz = leg.bandwidthKhz ?: p.bandwidthKhz,
                     rsrp = leg.rsrp ?: p.rsrp,
                     rsrq = leg.rsrq ?: p.rsrq,
+                    rssi = leg.rssi ?: p.rssi,
                     sinr = leg.sinr ?: p.sinr,
                     sinrReported = if (leg.sinr != null) false else p.sinrReported,
                     beam = leg.ssbIndex ?: p.beam,
                 )
             }
             mergeNrScells(cells)
+            mergeNrNeighbours(cells)
             return cells.ordered()
         }
         val lte = primary ?: return cells
@@ -453,11 +478,10 @@ internal data class ServiceModeReport(
                 sinrReported = if (lte.sinr != null) false else p.sinrReported,
             )
         }
-        // Activated SCells into existing secondary or neighbour rows of the same channel and PCI, or appended. A configured
-        // one is no serving cell.
+        // SCells into existing secondary or neighbour rows of the same channel and PCI, or appended. Configured ones too, as
+        // Android has them: beside an NR leg it no longer lists the LTE SCells.
         val claimedLte = HashSet<Int>()
         for ((_, sc) in secondaries.toSortedMap()) {
-            if (!sc.active) continue
             val earfcn = sc.earfcn
             val pci = sc.pci
             if (earfcn == null && pci == null) continue
@@ -499,17 +523,29 @@ internal data class ServiceModeReport(
                 claimedLte += cells.lastIndex
             }
         }
+        // A channel has one serving cell. Android can still have another there: the one before a change, or a neighbour of
+        // the SCell's PCI taken for it.
+        val channels = secondaries.values.mapNotNull { it.earfcn } + listOfNotNull(lte.earfcn)
+        for ((index, c) in cells.withIndex()) {
+            if (index !in claimedLte && c.rat == Rat.LTE && c.role == CellRole.SECONDARY && c.arfcn in channels) {
+                cells[index] = c.copy(role = CellRole.NEIGHBOUR, bandwidthKhz = null)
+            }
+        }
         nr?.let { leg ->
             val nrArfcn = leg.arfcn
             val nrPci = leg.pci
             val band = leg.band ?: nrArfcn?.let { soleNrBand(it.toLong()) }
+            // The radio's carrier list names the leg by the middle of its carrier, the page by its SSB.
+            fun named(c: RadioCell): Boolean = c.rat == Rat.NR && c.role != CellRole.PRIMARY && c.pci != null && c.pci == nrPci && nrArfcn != null &&
+                c.arfcn?.let { channel -> channel == nrArfcn || abs(nrArfcnMhz(channel) - nrArfcnMhz(nrArfcn)) <= (c.bandwidthKhz ?: 0) / 2_000.0 } == true
+            val widthKhz = cells.firstNotNullOfOrNull { c -> c.bandwidthKhz?.takeIf { named(c) } }
             val at = cells.indices.firstOrNull { index ->
                 val c = cells[index]
                 c.rat == Rat.NR && c.role != CellRole.PRIMARY &&
                     (nrPci == null || c.pci == null || c.pci == nrPci) &&
                     (nrArfcn == null || c.arfcn == null || c.arfcn == nrArfcn) &&
                     (nrPci != null || nrArfcn != null)
-            }
+            } ?: cells.indices.firstOrNull { named(cells[it]) }
             if (at != null) {
                 val c = cells[at]
                 cells[at] = c.copy(
@@ -517,13 +553,16 @@ internal data class ServiceModeReport(
                     arfcn = nrArfcn ?: c.arfcn,
                     pci = nrPci ?: c.pci,
                     band = band ?: c.band,
-                    bandwidthKhz = leg.bandwidthKhz ?: c.bandwidthKhz,
+                    bandwidthKhz = leg.bandwidthKhz ?: c.bandwidthKhz ?: widthKhz,
                     rsrp = leg.rsrp ?: c.rsrp,
                     rsrq = leg.rsrq ?: c.rsrq,
+                    rssi = leg.rssi ?: c.rssi,
                     sinr = leg.sinr ?: c.sinr,
                     sinrReported = if (leg.sinr != null) false else c.sinrReported,
                     beam = leg.ssbIndex ?: c.beam,
                 )
+                val placed = cells[at]
+                cells.removeAll { it !== placed && named(it) }
             } else if (nrArfcn != null && nrPci != null) {
                 cells += RadioCell(
                     rat = Rat.NR,
@@ -534,22 +573,42 @@ internal data class ServiceModeReport(
                     bandwidthKhz = leg.bandwidthKhz,
                     rsrp = leg.rsrp,
                     rsrq = leg.rsrq,
+                    rssi = leg.rssi,
                     sinr = leg.sinr,
                     beam = leg.ssbIndex,
                 )
             }
         }
         mergeNrScells(cells)
+        mergeNrNeighbours(cells)
+        // By the page's SCell index, which the carriers go by too; Android has an order of its own.
+        val index = secondaries.entries.associate { (index, sc) -> (sc.earfcn to sc.pci) to index }
+        val places = cells.indices.filter { cells[it].role == CellRole.SECONDARY && cells[it].rat == Rat.LTE }
+        val byIndex = places.map(cells::get).sortedBy { index[it.arfcn to it.pci] ?: Int.MAX_VALUE }
+        for ((place, cell) in places.zip(byIndex)) cells[place] = cell
         return cells.ordered()
     }
 
+    /** NR neighbours into Android's rows of the same channel and PCI, or appended; not what serves already. */
+    private fun mergeNrNeighbours(cells: MutableList<RadioCell>) {
+        for (near in nrNeighbours) {
+            val at = cells.indices.firstOrNull { cells[it].rat == Rat.NR && cells[it].pci == near.pci && cells[it].arfcn == near.arfcn }
+            if (at == null) {
+                cells += RadioCell(
+                    rat = Rat.NR, role = CellRole.NEIGHBOUR, pci = near.pci, arfcn = near.arfcn, band = soleNrBand(near.arfcn.toLong()), rsrp = near.rsrp, rsrq = near.rsrq,
+                )
+            } else if (cells[at].role == CellRole.NEIGHBOUR) {
+                cells[at] = cells[at].copy(rsrp = near.rsrp, rsrq = near.rsrq ?: cells[at].rsrq)
+            }
+        }
+    }
+
     /**
-     * Activated NR SCells into a secondary or neighbour row of the same channel and PCI, or appended. A configured one is
-     * no serving cell.
+     * NR SCells, activated or configured, into a secondary or neighbour row of the same channel and PCI, or appended.
      */
     private fun mergeNrScells(cells: MutableList<RadioCell>) {
         val claimedNr = HashSet<Int>()
-        for (sc in nrSecondaries.filter { it.active }) {
+        for (sc in nrSecondaries) {
             val at = cells.indices.firstOrNull { index ->
                 val c = cells[index]
                 index !in claimedNr && c.rat == Rat.NR && c.role != CellRole.PRIMARY && c.pci == sc.pci &&
@@ -582,7 +641,8 @@ internal data class ServiceModeReport(
         }
     }
 
-    private fun buildDiag(serving: RadioCell?): DiagStats? {
+    /** [scells]: the aggregated carriers as merged; one the page lists without a level, or not at all, comes from there. */
+    private fun buildDiag(serving: RadioCell?, scells: List<RadioCell>, call: ServiceModeCall?): DiagStats? {
         gsm?.let { g ->
             if (g.txDbm == null && g.timingAdvance == null) return null
             return DiagStats(
@@ -635,6 +695,7 @@ internal data class ServiceModeReport(
         for ((index, sc) in secondaries.toSortedMap()) {
             val earfcn = sc.earfcn ?: continue
             val pci = sc.pci ?: continue
+            val cell = scells.firstOrNull { it.rat == Rat.LTE && it.arfcn == earfcn && it.pci == pci }
             lteList += DiagCarrier(
                 slot = index,
                 earfcn = earfcn.toLong(),
@@ -642,9 +703,9 @@ internal data class ServiceModeReport(
                 band = sc.band ?: lteBandForEarfcn(earfcn),
                 bandwidthMhz = sc.bandwidthKhz?.let { it / 1000.0 },
                 state = if (sc.active) 2 else 1,
-                rsrp = sc.rsrp,
-                rsrq = sc.rsrq,
-                sinr = sc.sinr,
+                rsrp = sc.rsrp ?: cell?.rsrp,
+                rsrq = sc.rsrq ?: cell?.rsrq,
+                sinr = sc.sinr ?: cell?.sinr,
                 transportBlocks = 0,
                 mbps = 0.0,
                 ulMbps = null,
@@ -660,9 +721,41 @@ internal data class ServiceModeReport(
                 ulEarfcn = sc.ulEarfcn?.toLong(),
             )
         }
+        // SCells of the connection the page leaves out: while others are activated it lists only those. No uplink where it
+        // says that none has one.
+        if (lteList.isNotEmpty()) {
+            val left = scells.filter { cell -> cell.rat == Rat.LTE && cell.arfcn != null && cell.pci != null && secondaries.values.none { it.earfcn == cell.arfcn && it.pci == cell.pci } }
+            val noUplink = secondaries.isNotEmpty() && secondaries.values.all { it.ulConfigured == false }
+            val from = (secondaries.keys.maxOrNull() ?: 0) + 1
+            for ((at, cell) in left.withIndex()) {
+                lteList += DiagCarrier(
+                    slot = from + at,
+                    earfcn = cell.arfcn!!.toLong(),
+                    pci = cell.pci!!,
+                    band = cell.band ?: lteBandForEarfcn(cell.arfcn),
+                    bandwidthMhz = cell.bandwidthKhz?.let { it / 1000.0 },
+                    state = 1,
+                    rsrp = cell.rsrp,
+                    rsrq = cell.rsrq,
+                    sinr = cell.sinr,
+                    transportBlocks = 0,
+                    mbps = 0.0,
+                    ulMbps = null,
+                    bler = null,
+                    mcs = null,
+                    rbs = null,
+                    modulation = null,
+                    rank = null,
+                    transmissionMode = null,
+                    txAntennas = null,
+                    rxAntennas = null,
+                    ulConfigured = if (noUplink) false else null,
+                )
+            }
+        }
         val nrList = ArrayList<DiagNrCarrier>()
         nr?.let { leg ->
-            val nrServing = serving?.takeIf { kind.sa && it.rat == Rat.NR }
+            val nrServing = if (kind.sa) serving?.takeIf { it.rat == Rat.NR } else scells.firstOrNull { it.rat == Rat.NR && it.arfcn == leg.arfcn && it.pci == leg.pci }
             val arfcn = leg.arfcn ?: nrServing?.arfcn
             val pci = leg.pci ?: nrServing?.pci
             if (arfcn != null && pci != null) {
@@ -696,8 +789,10 @@ internal data class ServiceModeReport(
                     ulPower = leg.puschDbm,
                     ulPucch = leg.pucchDbm,
                     ssb = leg.ssbIndex,
+                    bwp = leg.bwp,
+                    pdschSinrRx = leg.pdschSinrRx,
+                    blerTens = leg.blerTens,
                 )
-                // A configured SCell is listed as the modem's readings list one: a carrier with no serving cell.
                 for (sc in nrSecondaries) {
                     nrList += DiagNrCarrier(
                         cc = sc.id,
@@ -725,13 +820,15 @@ internal data class ServiceModeReport(
                         rxAntennas = null,
                         ulArfcn = sc.ulArfcn?.toLong(),
                         ulConfigured = sc.ulConfigured,
+                        activated = sc.active,
                     )
                 }
             }
         }
         if (lteList.isEmpty() && nrList.isEmpty() && nr?.rrcState == null) return null
         return DiagStats(
-            windowMs = 1_000L, carriers = lteList, nr = nrList, nrRrcState = nr?.rrcState, ratesMeasured = false, totals = totals,
+            windowMs = 1_000L, carriers = lteList, nr = nrList, nrRrcState = nr?.rrcState, lteRrcState = lteRrcState, ratesMeasured = false, totals = totals,
+            drx = nr?.drxOnMs?.let { DebugDrx(onDurationMs = it.toDouble()) },
             speech = call?.codecs,
             callLink = call?.takeIf { it.access != null || it.outgoing != null }?.let { CallLink(null, null, null, it.access, it.outgoing) },
         )
@@ -748,6 +845,8 @@ internal data class Grants(
     val ulMcs: Int? = null,
     val ulModulation: String? = null,
     val ulLayers: Int? = null,
+    val pdschSinrRx: List<Double?>? = null,
+    val blerTens: Int? = null,
 )
 
 /** What [ServiceModeParser.read] made of one screen: its kind, the report (if any), and which rows it read. */
@@ -791,7 +890,7 @@ internal object ServiceModeParser {
     private val S_CA = Regex("""^CA-(Act|Add)\s*\(S(\d+)\)\s*BAND\s*:\s*(\d+)\s*BW\s*:\s*(\d+(?:\.\d+)?)\s*MHz""", RegexOption.IGNORE_CASE)
     // The PCC's transmission mode, in the block that follows the CA rows.
     private val S_TM = Regex("""^TM_MODE\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
-    // What a configured SCell's level rows print without a measurement: the top of both scales together, and SNR 0.0.
+    // What a configured SCell's level rows print without a measurement: the top of both scales together.
     private const val ADDED_NO_RSRP = -44.0
     private const val ADDED_NO_RSRQ = -3.0
 
@@ -818,6 +917,10 @@ internal object ServiceModeParser {
     private val S_SCC_LEVELS = Regex("""^RSRP\s*:\s*(-?\d+)\s+RSRQ\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
     private const val SCC_NO_RSRP = -140.0
     private const val SCC_NO_RSRQ = -43.0
+
+    // The SCells of an NR leg beside LTE: `Band/BW   ARFCN  PCI`, then `S1>  38/20MHz   517210  315`, the PSCell left out.
+    private val S_NR_TABLE = Regex("""^Band/BW\s+ARFCN\s+PCI$""", RegexOption.IGNORE_CASE)
+    private val S_NR_TABLE_ROW = Regex("""^S(\d+)>\s*(\d+)\s*/\s*(\d+)\s*MHz\s+(\d+)\s+(\d+)$""", RegexOption.IGNORE_CASE)
 
     // Snapdragon GSM.
     private val S_GSM_BAND = Regex("""^(?:GSM|DCS|PCS)(850|900|1800|1900)\s*:""", RegexOption.IGNORE_CASE)
@@ -856,8 +959,17 @@ internal object ServiceModeParser {
     // Exynos NR: the NR block of an LTE page carries the `NR` prefixes, the 5G SA page the same rows without them.
     // `NR-CHBW` / `CHBW` is not read as the carrier's width: it showed 50 on a 90 MHz n41 carrier.
     private val E_NSA_LEG = Regex("""^NR Band\s*:\s*(\d+)\s*,\s*NR-ARFCN\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
+    // Serving SS-RSRP and SS-RSRQ: `NR RSRP:-100, RSRQ:-10` / `RSRP:-97, RSRQ:-12`. `SSB RSRP` above it is not read: it stands
+    // still for minutes and is up to 19 dB off; nor is `SINR`, which is no SS-SINR (0 dB while an SCell starts).
+    private val E_NSA_LEVELS = Regex("""^NR RSRP\s*:\s*(-?\d+)\s*,\s*RSRQ\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private val E_NR_LEVELS = Regex("""^RSRP\s*:\s*(-?\d+)\s*,\s*RSRQ\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private val E_NSA_RSSI = Regex("""^NR RSSI\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private val E_NR_RSSI = Regex("""^RSSI\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private val E_NR_BWP = Regex("""^(?:NR-)?CHBW\s*:\s*\d+\s*,\s*BWP\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
+    // Per receive antenna, -30 for one not in use (the last two on bands with two of them).
+    private val E_PDSCH_SINR = Regex("""^PDSCH_SINR\s*:\s*(-?\d+)/(-?\d+)/(-?\d+)/(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private const val NO_ANTENNA_SINR = -30.0
     private val E_NSA_SSB = Regex("""^NR-SSB Index\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
-    private val E_NSA_RSRP = Regex("""^NR-SSB RSRP\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private val E_NSA_SCS = Regex("""^NR-SCS\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val E_NSA_TX = Regex("""^NR Tx Pwr\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private val E_NR_LEG = Regex("""^Band\s*:\s*(\d+)\s*,\s*ARFCN\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
@@ -865,7 +977,6 @@ internal object ServiceModeParser {
     private val E_NR_BAND = Regex("""^Band\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_NR_SSB_ARFCN = Regex("""^ARFCN\s*:\s*SSB\s*\(\s*(\d+)\s*\)""", RegexOption.IGNORE_CASE)
     private val E_NR_SSB = Regex("""^SSB Index\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
-    private val E_NR_RSRP = Regex("""^SSB RSRP\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private val E_NR_SCS = Regex("""^SCS\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_NR_RRC = Regex("""^RRC\s*:\s*([A-Za-z_]+)""", RegexOption.IGNORE_CASE)
     private val E_PCI = Regex("""^PCI\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
@@ -882,28 +993,42 @@ internal object ServiceModeParser {
     private val E_NR_TP = Regex("""^TP (DL|UL)\s*:\s*(\d+(?:\.\d+)?)\s*M""", RegexOption.IGNORE_CASE)
     // The last grant: `MCS DL/UL : 14/24`, or `MCS DL:22 TYPE:256-QAM` and `MCS UL:24 TYPE: 256-QAM` (every index and type
     // on real pages fits a table of TS 38.214 5.1.3.1); layers `numLayer DL : 4` / `numLayer UL : 1`, older
-    // `numLayer : 2, DL BLER: 0` (DL). The BLER there has no unit and is not read.
+    // `numLayer : 2, DL BLER: 0` (DL). The BLER is of the first carrier, retransmissions counted, in tens of percent, cut;
+    // without a block it is 0 too. Read only where the modem's firmware is known to print it so ([printsKnownUnits]).
     private val E_NR_MCS_PAIR = Regex("""^MCS DL/UL\s*:\s*(\d+)\s*/\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val E_NR_MCS = Regex("""^MCS (DL|UL)\s*:\s*(\d+)\s*TYPE\s*:\s*(\S+)""", RegexOption.IGNORE_CASE)
     private val E_NR_LAYERS = Regex("""^numLayer (DL|UL)\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
-    private val E_NR_LAYERS_OLD = Regex("""^numLayer\s*:\s*(\d+)\s*,\s*DL BLER""", RegexOption.IGNORE_CASE)
+    private val E_NR_LAYERS_OLD = Regex("""^numLayer\s*:\s*(\d+)\s*,\s*DL BLER(?:\s*:\s*(\d+)\s*$)?""", RegexOption.IGNORE_CASE)
+    // `CDRX ON Duration:10/Inactivity:`: rows end at 31 characters, so the inactivity timer is cut. `0/Inactivity:0` without
+    // DRX. The first is in ms, or in 1/32 ms (1-31) where the network set it so: below 16 that would be shorter than a
+    // slot of 30 kHz, so only 16-31 is in doubt. Read only with [printsKnownUnits].
+    private val E_CDRX = Regex("""^CDRX ON Duration\s*:\s*(\d+)\s*/""", RegexOption.IGNORE_CASE)
     // `<NR CA Information>`: `[S1]SCellIdx: 2`, `[S1]PCI: 649`, `[S1]BandId: 28, BW: 10`, `[S1]SsbAbsFreq: 156510`,
     // `[S1]SCellStatus: Deactivated`; an uplink as `[S2]<NR SA UL SCC>`, `[S2]BandId(3) BW(20)`, `[S2]NRARFCN(354020)
-    // PCI(18)`, none as `[S1]<No NR SA UL SCC>`. `SecCellRsRsp/Rsq` name no reference signal and are not read.
+    // PCI(18)`, none as `[S1]<No NR SA UL SCC>`. `[S1]SecCellRsRsp: -117` / `[S1]SecCellRsRsq: -17` are its SS levels, measured
+    // while deactivated too.
     private val E_SCC_ROW = Regex("""^\[S(\d+)]\s*(.*)$""")
     private val E_SCC_INDEX = Regex("""^SCellIdx\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_PCI = Regex("""^PCI\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_BAND = Regex("""^BandId\s*:\s*(\d+)(?:\s*,\s*BW\s*:\s*(\d+))?\s*$""", RegexOption.IGNORE_CASE)
+    private val E_SCC_RSRP = Regex("""^SecCellRsRsp\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
+    private val E_SCC_RSRQ = Regex("""^SecCellRsRsq\s*:\s*(-?\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_SSB = Regex("""^SsbAbsFreq\s*:\s*(\d+)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_STATUS = Regex("""^SCellStatus\s*:\s*(Activated|Deactivated)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_UL = Regex("""^<(No )?NR SA UL SCC>\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_UL_BAND = Regex("""^BandId\((\d+)\)\s*BW\((\d+)\)\s*$""", RegexOption.IGNORE_CASE)
     private val E_SCC_UL_CHANNEL = Regex("""^NRARFCN\((\d+)\)\s*PCI\((\d+)\)\s*$""", RegexOption.IGNORE_CASE)
 
+    // NR cells measured beside the serving ones: `Neighbor Cell Info`, `ARFCN/PCI/RSRP/RSRQ`, then three rows, `0/0/0/0` for
+    // none: `529950/27/-105/-10`.
+    private val E_NEAR_HEAD = Regex("""^ARFCN/PCI/RSRP/RSRQ$""", RegexOption.IGNORE_CASE)
+    private val E_NEAR = Regex("""^(\d+)/(\d+)/(-?\d+)/(-?\d+)$""")
+    private const val NEAR_ROWS = 3
+
     // Exynos GSM.
     private val E_GSM_BAND = Regex("""\bBand\s*:\s*(DCS1800|PCS1900|[EP]?GSM900|GSM850)\b""", RegexOption.IGNORE_CASE)
     private val E_GSM_BCCH = Regex("""^BCCH arfcn\s*:\s*(\d+)\s*,\s*Rx Lvl\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
-    private val E_GSM_TCH = Regex("""^TCH Rx Lvl\s*:\s*-?\d+""", RegexOption.IGNORE_CASE)
+    private val E_GSM_TX = Regex("""^Tx_Pwr_Lvl\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val E_GSM_TA = Regex("""^Timing Advance\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
 
     // MediaTek.
@@ -914,7 +1039,8 @@ internal object ServiceModeParser {
     private val M_MOD = Regex("""^MOD\(QAM\)\s*:\s*DL\s*:\s*([^,]+?)\s*,\s*UL\s*:\s*(\S+)""", RegexOption.IGNORE_CASE)
     private val M_NR_LEG = Regex("""^NR Band\s*:\s*(\d+)\s*,\s*NARFCN\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val M_NR_PCI = Regex("""^NR PCI\s*:\s*(\d+)\s*,\s*SCS\s*:\s*(\d+)\s*KHz""", RegexOption.IGNORE_CASE)
-    // `NR CHBW: n, BWP ID: n` is the active BWP's width (10 in idle, 25 connected on one 25 MHz carrier): not read.
+    // `NR CHBW: n, BWP ID: n`: the width is the active BWP's (10 in idle, 25 connected on one 25 MHz carrier) and not read.
+    private val M_NR_BWP = Regex("""^NR CHBW\s*:\s*\d+\s*,\s*BWP ID\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val M_NR_SSB = Regex("""^NR\b.*\bSSB ID\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
     private val M_NR_LEVELS = Regex("""^NR RSRP\s*:\s*(-?\d+)\s*,\s*RSRQ\s*:\s*(-?\d+)""", RegexOption.IGNORE_CASE)
     private val M_NR_RI_CQI = Regex("""^NR RI\s*:\s*(\d+)\s*,\s*CQI\s*:\s*(\d+)""", RegexOption.IGNORE_CASE)
@@ -950,6 +1076,10 @@ internal object ServiceModeParser {
     /** LTE levels a page can show, dBm / dB; a row with another value prints no measurement. */
     private val RSRP_RANGE = -160.0..-20.0
     private val RSRQ_RANGE = -50.0..20.0
+
+    /** SS levels a phone reports, dBm / dB (TS 38.133 10.1.6.1 and 10.1.11.1), without the ends of the scales: those print none. */
+    private val SS_RSRP_RANGE = -155.0..-32.0
+    private val SS_RSRQ_RANGE = -42.5..19.5
 
     /** Transmit powers a phone can have, dBm; pages also print 85 and the like for none. */
     private val TX_RANGE = -60.0..40.0
@@ -1000,11 +1130,22 @@ internal object ServiceModeParser {
         return ServiceModeKind.UNKNOWN
     }
 
-    /** Reads [screen]: its kind, the report when the kind is read and the serving cell is on it, and the rows read. */
-    fun read(screen: ServiceModeScreen): ServiceModeRead {
+    /**
+     * Whether the modem firmware of the phone [model] is known to print the DL BLER in tens of percent and the DRX timer in
+     * ms: Exynos 2400 (S24, S24+), 1480 (A55) and 1380 (A35). Their Snapdragon versions have other pages.
+     */
+    fun printsKnownUnits(model: String): Boolean = KNOWN_UNITS.any { model.startsWith(it, ignoreCase = true) }
+
+    private val KNOWN_UNITS = listOf("SM-S921", "SM-S926", "SM-A556", "SM-A356")
+
+    /**
+     * Reads [screen]: its kind, the report when the kind is read and the serving cell is on it, and the rows read.
+     * [knownUnits]: [printsKnownUnits] of the phone.
+     */
+    fun read(screen: ServiceModeScreen, knownUnits: Boolean = false): ServiceModeRead {
         val lines = screen.lines.map { it.trim() }
         val kind = kind(lines)
-        val rows = Rows(lines)
+        val rows = Rows(lines, knownUnits)
         val report = when (kind) {
             ServiceModeKind.SNAPDRAGON_LTE -> snapdragonLte(screen.atMs, kind, rows)
             ServiceModeKind.SNAPDRAGON_NR -> snapdragonNrSa(screen.atMs, kind, rows)
@@ -1021,7 +1162,7 @@ internal object ServiceModeParser {
     }
 
     /** The screen's rows, which of them a pattern read, and the figures read. */
-    private class Rows(val lines: List<String>) {
+    private class Rows(val lines: List<String>, val knownUnits: Boolean) {
         private val used = BooleanArray(lines.size)
         val fields = ArrayList<String>()
 
@@ -1152,8 +1293,9 @@ internal object ServiceModeParser {
             sinr = levels?.double(3),
             tm = rows.find(S_TM)?.int(1),
         )
+        val state = rows.peek(S_LTE_STATE, until = caStart)?.text(1)
         // The row names no uplink channel, so the power is not shown as any channel's.
-        val lteTx = power(rows, "LTE Tx", rows.find(S_TX, until = caStart)?.double(1), sends = rows.peek(S_LTE_STATE, until = caStart)?.text(1)?.startsWith("CONN", ignoreCase = true))
+        val lteTx = power(rows, "LTE Tx", rows.find(S_TX, until = caStart)?.double(1), sends = state?.startsWith("CONN", ignoreCase = true))
         // The PCC's MIMO and modulation rows follow the CA blocks on some pages.
         rows.note("PCC MIMO Configured", rows.find(S_MIMO)?.int(1))
         val tac = rows.note("TAC", rows.find(S_TAC, until = caStart)?.int(1)?.takeIf { it in 0..65_534 })
@@ -1185,7 +1327,8 @@ internal object ServiceModeParser {
                     rows, prefix = "S$index ",
                     band = ca.int(3), widthMhz = ca.double(4), earfcn = e?.int(1), pci = e?.int(2),
                     rsrp = rsrp.takeUnless { noLevels }, rsrq = rsrq.takeUnless { noLevels }, rssi = null,
-                    sinr = l?.double(3)?.takeUnless { noLevels || (!active && it == 0.0) }, tm = null,
+                    // Of a configured SCell the levels are measured, the SNR stays the last activation's.
+                    sinr = l?.double(3)?.takeUnless { noLevels || !active }, tm = null,
                 ).copy(active = active)
             }
             i = end
@@ -1206,9 +1349,41 @@ internal object ServiceModeParser {
         if (pcell.earfcn == null || pcell.pci == null) return null
         return ServiceModeReport(
             atMs = atMs, kind = kind, simSlot = slot, mcc = plmn.groupValues[1], mnc = plmn.groupValues[2],
-            tac = tac, primary = pcell, dlModulation = dlMod, ulModulation = ulMod, secondaries = secondaries, nr = nr,
+            tac = tac, primary = pcell, lteRrcState = lteRrc(rows, state), dlModulation = dlMod, ulModulation = ulMod, secondaries = secondaries, nr = nr,
+            nrSecondaries = if (nr != null) snapdragonNrTable(rows) else emptyList(),
             totals = SourceTotals(lteTxPower = lteTx, nrTxPower = nr?.txDbm).orNone(),
         )
+    }
+
+    /** An LTE page's `CONN`, `CONNECTED` or `IDLE` as a state's name; null for dashes and others. */
+    private fun lteRrc(rows: Rows, state: String?): String? = rows.note(
+        "LTE RRC",
+        when {
+            state == null -> null
+            state.startsWith("CONN", ignoreCase = true) -> "Connected"
+            state.equals("IDLE", ignoreCase = true) -> "Idle"
+            else -> null
+        },
+    )
+
+    /** The SCells of the NR leg from the page's table: no levels and no word whether they are activated. */
+    private fun snapdragonNrTable(rows: Rows): List<ServiceModeNrScc> {
+        val head = rows.find(S_NR_TABLE) ?: return emptyList()
+        return rows.all(S_NR_TABLE_ROW, from = head.index + 1).mapNotNull { row ->
+            val id = row.int(1)?.takeIf { it in 1..31 } ?: return@mapNotNull null
+            val arfcn = row.int(4)?.takeIf { it in 0..3_279_165 } ?: return@mapNotNull null
+            val pci = row.int(5)?.takeIf { it in 0..1_007 } ?: return@mapNotNull null
+            val name = "NR S$id"
+            rows.note(name, "listed")
+            ServiceModeNrScc(
+                id = id,
+                active = null,
+                arfcn = rows.note("$name ARFCN", arfcn)!!,
+                pci = rows.note("$name PCI", pci)!!,
+                band = rows.note("$name band", row.int(2)?.takeIf { it in 1..1_024 } ?: soleNrBand(arfcn.toLong())),
+                bandwidthKhz = rows.note("$name width", row.int(3)?.takeIf { it in NR_WIDTHS_MHZ }?.let { it * 1_000 }, "kHz"),
+            )
+        }
     }
 
     private fun snapdragonNrSa(atMs: Long, kind: ServiceModeKind, rows: Rows): ServiceModeReport? {
@@ -1317,8 +1492,12 @@ internal object ServiceModeParser {
         val freq = rows.find(E_FREQ)
         val cell = rows.find(E_CELL)
         val shortCell = if (cell == null) rows.find(E_CELL_SHORT) else null
-        val levels = rows.find(E_LEVELS)
         val tacSinr = rows.find(E_TAC_SINR)
+        // While the other SIM is in a call this one is not measured: RSRP stands still, `RSRQ:-20 RSSI:-113` and `SINR:-30` are
+        // the bottoms of their scales. RSSI below RSRP can't be; none of such a screen's levels is read.
+        val levelRow = rows.find(E_LEVELS)
+        val unread = levelRow?.double(1)?.takeIf { it in RSRP_RANGE }?.let { rsrp -> levelRow.double(3)?.let { rssi -> rssi < rsrp } } == true
+        val levels = levelRow?.takeUnless { unread }
         val cellId = rows.note("cell id", cell?.text(1)?.drop(2)?.toLongOrNull(16)?.takeIf { it in 0L..268_435_455L })
         val pcell = lteCarrier(
             rows,
@@ -1329,7 +1508,7 @@ internal object ServiceModeParser {
             rsrp = levels?.double(1),
             rsrq = levels?.double(2),
             rssi = levels?.double(3),
-            sinr = tacSinr?.double(2),
+            sinr = tacSinr?.double(2)?.takeUnless { unread },
             tm = rows.find(E_TM)?.int(1),
         ).let { it.copy(ulEarfcn = rows.note("UL EARFCN", uplink(it.earfcn, freq?.int(2)))) }
         val tac = rows.note("TAC", tacSinr?.int(1)?.takeIf { it in 0..65_534 })
@@ -1362,7 +1541,6 @@ internal object ServiceModeParser {
         val scellLevels = rows.all(E_SCELL_LEVELS).associateBy { it.int(1) }
         for (head in heads) {
             val index = head.int(1)?.takeIf { it > 0 } ?: continue
-            // A configured SCell is listed as such and is no serving cell, as on Snapdragon pages.
             val active = caState != "ADDED" && index !in added
             rows.note("S$index", if (active) "active" else "configured")
             val p = pcis[index]
@@ -1394,11 +1572,24 @@ internal object ServiceModeParser {
         )
         return ServiceModeReport(
             atMs = atMs, kind = kind, simSlot = null, mcc = plmn.groupValues[1], mnc = plmn.groupValues[2],
-            cellId = cellId, tac = tac, primary = pcell, rank = rank, rbDl = rbDl, rbUl = rbUl,
+            cellId = cellId, tac = tac, primary = pcell, rank = rank, lteRrcState = lteRrc(rows, rows.find(E_NR_RRC)?.text(1)), rbDl = rbDl, rbUl = rbUl,
             dlModulation = highest(codewords.filterNotNull()), ulModulation = ulMod, cwModulation = cwModulation,
             secondaries = secondaries, nr = nr, nrSecondaries = if (nr != null) exynosNrScells(rows) else emptyList(),
+            nrNeighbours = exynosNeighbours(rows, rows.peek(E_NR_RRC)?.text(1).equals("CONNECTED", ignoreCase = true)),
             totals = totals.orNone(),
         )
+    }
+
+    /** Only of a connection: in idle the rows keep the last one's. */
+    private fun exynosNeighbours(rows: Rows, connected: Boolean): List<ServiceModeNrNeighbour> {
+        val head = rows.find(E_NEAR_HEAD) ?: return emptyList()
+        return rows.all(E_NEAR, from = head.index + 1, until = head.index + 1 + NEAR_ROWS).mapNotNull { row ->
+            val arfcn = row.int(1)?.takeIf { it in 1..3_279_165 } ?: return@mapNotNull null
+            val rsrp = row.double(3)?.takeIf { it in RSRP_RANGE } ?: return@mapNotNull null
+            if (!connected) return@mapNotNull null
+            rows.note("NR neighbour", "$arfcn/${row.text(2)}")
+            ServiceModeNrNeighbour(arfcn, row.int(2)?.takeIf { it in 0..1_007 } ?: return@mapNotNull null, rsrp, row.double(4)?.takeIf { it in RSRQ_RANGE })
+        }
     }
 
     private fun exynosNsa(rows: Rows): ServiceModeNr? {
@@ -1409,15 +1600,18 @@ internal object ServiceModeParser {
         // The row names no uplink channel.
         val tx = power(rows, "NR Tx", rows.find(E_NSA_TX, from = leg.index)?.double(1), sends = connected)
         val grants = exynosGrants(rows, leg.index, E_NSA_TP, E_NSA_RI_CQI, connected)
+        val levels = rows.find(E_NSA_LEVELS, from = leg.index)
         return nrLeg(
             rows,
             arfcn = leg.int(2),
             pci = rows.find(E_PCI, from = leg.index + 1)?.int(1),
             band = leg.int(1),
             widthMhz = null,
-            rsrp = rows.find(E_NSA_RSRP, from = leg.index)?.double(1),
-            rsrq = null,
+            rsrp = levels?.double(1),
+            rsrq = levels?.double(2),
+            rssi = rows.find(E_NSA_RSSI, from = leg.index)?.double(1),
             sinr = null,
+            bwp = rows.find(E_NR_BWP, from = leg.index)?.int(1),
             ssb = rows.find(E_NSA_SSB, from = leg.index)?.int(1),
             scs = rows.find(E_NSA_SCS, from = leg.index)?.int(1),
             rrc = null,
@@ -1448,6 +1642,7 @@ internal object ServiceModeParser {
         val dlLayers = layers.firstOrNull { it.text(1).equals("DL", ignoreCase = true) }
         val ulLayers = layers.firstOrNull { it.text(1).equals("UL", ignoreCase = true) }
         val oldLayers = if (dlLayers == null) rows.peek(E_NR_LAYERS_OLD, from = from) else null
+        val antennas = rows.peek(E_PDSCH_SINR, from = from)
         fun mcs(value: Int?) = value?.takeIf { it in 0..31 }
         fun layerCount(value: Int?) = value?.takeIf { it in 1..8 }
         return Grants(
@@ -1459,13 +1654,15 @@ internal object ServiceModeParser {
             ulMcs = if (ulSent == true) rows.use(ulTyped, mcs(ulTyped?.int(2))) ?: rows.use(pair, mcs(pair?.int(2))) else null,
             ulModulation = if (ulSent == true) rows.use(ulTyped, ulTyped?.text(3)?.let(::normalizeModulation)) else null,
             ulLayers = if (ulSent == true) rows.use(ulLayers, layerCount(ulLayers?.int(2))) else null,
+            blerTens = if (dlSent == true && rows.knownUnits) oldLayers?.takeIf { layerCount(it.int(1)) != null }?.int(2)?.takeIf { it in 0..10 } else null,
+            pdschSinrRx = if (dlSent == true) rows.use(antennas, antennas?.let { row -> (1..4).map { row.double(it)?.takeIf { v -> v != NO_ANTENNA_SINR } } }?.takeIf { list -> list.any { it != null } }) else null,
         )
     }
 
     /**
      * The NR SCells of an Exynos `<NR CA Information>` block, by `[Sn]` rows: the SSB channel (`SsbAbsFreq`), PCI, band
-     * and status, and whether it has an uplink (`<NR SA UL SCC>` of its band, or `<No NR SA UL SCC>`). Widths (`BW`) are
-     * not read: this page's `CHBW` is no carrier width either.
+     * and width (`BW`, newer pages), status, levels, and whether it has an uplink (`<NR SA UL SCC>` of its band, or `<No NR
+     * SA UL SCC>`).
      */
     private fun exynosNrScells(rows: Rows): List<ServiceModeNrScc> {
         class Block {
@@ -1473,6 +1670,9 @@ internal object ServiceModeParser {
             var pci: Int? = null
             var band: Int? = null
             var ssb: Int? = null
+            var widthMhz: Int? = null
+            var rsrp: Double? = null
+            var rsrq: Double? = null
             var active: Boolean? = null
             var uplink: Boolean? = null
             var ulBand: Int? = null
@@ -1492,7 +1692,9 @@ internal object ServiceModeParser {
             when {
                 take(E_SCC_INDEX) { h -> h.int(1)?.also { b.index = it } } -> Unit
                 take(E_SCC_PCI) { h -> h.int(1)?.also { b.pci = it } } -> Unit
-                take(E_SCC_BAND) { h -> h.int(1)?.also { b.band = it } } -> Unit
+                take(E_SCC_BAND) { h -> h.int(1)?.also { b.band = it; b.widthMhz = h.int(2) } } -> Unit
+                take(E_SCC_RSRP) { h -> h.double(1)?.also { b.rsrp = it } } -> Unit
+                take(E_SCC_RSRQ) { h -> h.double(1)?.also { b.rsrq = it } } -> Unit
                 take(E_SCC_SSB) { h -> h.int(1)?.also { b.ssb = it } } -> Unit
                 take(E_SCC_STATUS) { h -> h.text(1)?.equals("Activated", ignoreCase = true)?.also { b.active = it } } -> Unit
                 take(E_SCC_UL) { h -> (h.text(1) == null).also { b.uplink = it } } -> Unit
@@ -1522,6 +1724,9 @@ internal object ServiceModeParser {
                 arfcn = rows.note("$name ARFCN", ssb)!!,
                 pci = rows.note("$name PCI", pci)!!,
                 band = rows.note("$name band", band),
+                bandwidthKhz = rows.note("$name width", b.widthMhz?.takeIf { it in NR_WIDTHS_MHZ }?.let { it * 1_000 }, "kHz"),
+                rsrp = rows.note("$name SS-RSRP", b.rsrp?.takeIf { it in SS_RSRP_RANGE }, "dBm"),
+                rsrq = rows.note("$name SS-RSRQ", b.rsrq?.takeIf { it in SS_RSRQ_RANGE && b.rsrp?.let { level -> level in SS_RSRP_RANGE } == true }, "dB"),
                 ulArfcn = rows.note("$name UL ARFCN", ul),
                 ulConfigured = rows.note("$name UL", uplink),
             )
@@ -1539,25 +1744,31 @@ internal object ServiceModeParser {
         val rrc = rows.find(E_NR_RRC)?.text(1)
         // The row names no uplink channel.
         val tx = power(rows, "NR Tx", rows.find(E_TX, from = legAt)?.double(1), sends = rrc?.equals("CONNECTED", ignoreCase = true))
+        val levels = rows.find(E_NR_LEVELS, from = legAt)
         val nr = nrLeg(
             rows,
             arfcn = oneRow?.int(2) ?: ssbRow?.int(1),
             pci = rows.find(E_PCI, from = legAt + 1)?.int(1),
             band = oneRow?.int(1) ?: bandRow?.int(1),
             widthMhz = null,
-            rsrp = rows.find(E_NR_RSRP, from = legAt)?.double(1),
-            rsrq = null,
+            rsrp = levels?.double(1),
+            rsrq = levels?.double(2),
+            rssi = rows.find(E_NR_RSSI, from = legAt)?.double(1),
             sinr = null,
+            bwp = rows.find(E_NR_BWP, from = legAt)?.int(1),
             ssb = rows.find(E_NR_SSB, from = legAt)?.int(1),
             scs = rows.find(E_NR_SCS, from = legAt)?.int(1),
             rrc = rrc,
             grants = exynosGrants(rows, legAt, E_NR_TP, E_NR_RI_CQI, rrc.equals("CONNECTED", ignoreCase = true)),
-        )?.copy(txDbm = tx) ?: return null
+        )?.copy(
+            txDbm = tx,
+            drxOnMs = if (rows.knownUnits) rows.note("DRX On", rows.find(E_CDRX)?.int(1)?.takeIf { it in 1..15 || it in 32..1_600 }, "ms") else null,
+        ) ?: return null
         val rates = rows.peekAll(E_NR_TP)
         fun rate(way: String) = rates.firstOrNull { it.index >= legAt && it.text(1).equals(way, ignoreCase = true) }?.double(2)
         return ServiceModeReport(
             atMs = atMs, kind = kind, simSlot = null, mcc = plmn.groupValues[1], mnc = plmn.groupValues[2], nr = nr,
-            nrSecondaries = exynosNrScells(rows),
+            nrSecondaries = exynosNrScells(rows), nrNeighbours = exynosNeighbours(rows, rrc.equals("CONNECTED", ignoreCase = true)),
             totals = SourceTotals(nrDown = rows.note("NR DL", rate("DL"), "Mbps"), nrUp = rows.note("NR UL", rate("UL"), "Mbps"), nrTxPower = tx).orNone(),
         )
     }
@@ -1569,14 +1780,15 @@ internal object ServiceModeParser {
         val bcch = rows.find(E_GSM_BCCH)
         val arfcn = rows.note("ARFCN", bcch?.int(1)?.takeIf { it in 0..1_023 })
         val rssi = rows.note("RSSI", bcch?.double(2)?.takeIf { it in -120.0..-20.0 }, "dBm")
-        // A timing advance exists only on a dedicated channel; idle pages show a stale 0.
-        val dedicated = rows.find(E_GSM_TCH) != null
-        val ta = rows.find(E_GSM_TA)?.int(1)?.takeIf { dedicated && it in 0..63 }
-        rows.note("TA", ta)
+        // Both rows are 0 while the phone sends nothing, and the first moment on a dedicated channel; the advance can come
+        // a screen before the power. The power is in dBm: 33 on GSM 900 is no power control level (0-31).
+        val tx = rows.note("Tx", rows.find(E_GSM_TX)?.int(1)?.takeIf { it in 1..39 }, "dBm")
+        val advance = rows.find(E_GSM_TA)?.int(1)?.takeIf { it in 0..63 }
+        val ta = rows.note("TA", advance?.takeIf { it > 0 || tx != null })
         if (arfcn == null) return null
         return ServiceModeReport(
             atMs = atMs, kind = kind, simSlot = null, mcc = plmn.groupValues[1], mnc = plmn.groupValues[2],
-            gsm = ServiceModeGsm(arfcn = arfcn, bandMhz = band, rssiDbm = rssi, timingAdvance = ta),
+            gsm = ServiceModeGsm(arfcn = arfcn, bandMhz = band, rssiDbm = rssi, txDbm = tx, timingAdvance = ta),
         )
     }
 
@@ -1622,7 +1834,7 @@ internal object ServiceModeParser {
                 rsrpRx = rsrpRx.takeIf { list -> list.any { it != null } },
                 rsrqRx = rsrqRx.takeIf { list -> list.any { it != null } },
             ),
-            rank = rank, cqi = cqi, dlModulation = dlMod, ulModulation = ulMod, nr = nr,
+            rank = rank, lteRrcState = lteRrc(rows, rows.peek(S_LTE_STATE)?.text(1)), cqi = cqi, dlModulation = dlMod, ulModulation = ulMod, nr = nr,
             totals = mediatekTotals(rows, sa = false).copy(lteTxPower = lteTx, nrTxPower = nr?.txDbm).orNone(),
         )
     }
@@ -1706,6 +1918,7 @@ internal object ServiceModeParser {
             rsrp = levels?.double(1),
             rsrq = levels?.double(2),
             sinr = null,
+            bwp = rows.find(M_NR_BWP, from = leg.index)?.int(1),
             ssb = rows.find(M_NR_SSB, from = leg.index)?.int(1),
             scs = pciScs?.int(2),
             rrc = rows.find(M_NR_RRC)?.text(1),
@@ -1727,6 +1940,8 @@ internal object ServiceModeParser {
         sinr: Double?,
         tm: Int?,
     ): ServiceModeCarrier {
+        // An SCell not measured yet is printed `RSRP:0,RSRQ:0`; its SINR is a measurement of its own.
+        val measured = rsrp == null || rsrp in RSRP_RANGE
         val e = rows.note("${prefix}EARFCN", earfcn?.takeIf { it in 0..262_143 })
         return ServiceModeCarrier(
             band = rows.note("${prefix}band", band?.takeIf { it in 1..256 } ?: e?.let(::lteBandForEarfcn), ""),
@@ -1734,7 +1949,7 @@ internal object ServiceModeParser {
             earfcn = e,
             pci = rows.note("${prefix}PCI", pci?.takeIf { it in 0..503 }),
             rsrp = rows.note("${prefix}RSRP", rsrp?.takeIf { it in RSRP_RANGE }, "dBm"),
-            rsrq = rows.note("${prefix}RSRQ", rsrq?.takeIf { it in RSRQ_RANGE }, "dB"),
+            rsrq = rows.note("${prefix}RSRQ", rsrq?.takeIf { measured && it in RSRQ_RANGE }, "dB"),
             rssi = rows.note("${prefix}RSSI", rssi?.takeIf { it in -160.0..0.0 }, "dBm"),
             sinr = rows.note("${prefix}SINR", sinr?.takeIf { it in -50.0..60.0 }, "dB"),
             transmissionMode = rows.note("${prefix}TM", tm?.takeIf { it in 1..10 }),
@@ -1756,6 +1971,8 @@ internal object ServiceModeParser {
         pusch: Double? = null,
         pucch: Double? = null,
         unnamedTx: Double? = null,
+        rssi: Double? = null,
+        bwp: Int? = null,
         grants: Grants = Grants(),
     ): ServiceModeNr? {
         val a = rows.note("NR ARFCN", arfcn?.takeIf { it in 0..3_279_165 })
@@ -1767,6 +1984,7 @@ internal object ServiceModeParser {
             bandwidthKhz = rows.note("NR width", widthMhz?.takeIf { it in NR_WIDTHS_MHZ }?.let { it * 1_000 }, "kHz"),
             rsrp = rows.note("SS-RSRP", rsrp?.takeIf { it in -160.0..-20.0 }, "dBm"),
             rsrq = rows.note("SS-RSRQ", rsrq?.takeIf { it in -50.0..20.0 }, "dB"),
+            rssi = rows.note("NR RSSI", rssi?.takeIf { it in -140.0..0.0 }, "dBm"),
             sinr = rows.note("SS-SINR", sinr?.takeIf { it in -50.0..60.0 }, "dB"),
             ssbIndex = rows.note("SSB", ssb?.takeIf { it in 0..63 }),
             scsKhz = rows.note("SSB SCS", ssbScs(scs, a, b), "kHz"),
@@ -1774,6 +1992,7 @@ internal object ServiceModeParser {
             puschDbm = rows.note("PUSCH Tx", pusch, "dBm"),
             pucchDbm = rows.note("PUCCH Tx", pucch, "dBm"),
             txDbm = unnamedTx,
+            bwp = rows.note("BWP", bwp?.takeIf { it in 0..4 }),
             cqi = rows.note("NR CQI", grants.cqi?.takeIf { it in 0..15 }),
             ri = rows.note("NR rank", grants.rank?.takeIf { it in 1..8 }),
             mcs = rows.note("NR DL MCS", grants.mcs),
@@ -1782,6 +2001,8 @@ internal object ServiceModeParser {
             ulMcs = rows.note("NR UL MCS", grants.ulMcs),
             ulModulation = rows.note("NR UL modulation", grants.ulModulation),
             ulLayers = rows.note("NR UL layers", grants.ulLayers),
+            blerTens = grants.blerTens.also { tens -> rows.note("NR DL BLER", tens?.let { "$it x 10" }, "%") },
+            pdschSinrRx = grants.pdschSinrRx.also { list -> rows.note("PDSCH SINR", list?.joinToString("/") { it?.roundToInt()?.toString() ?: "–" }, "dB") },
         )
         // The page shows the power without the channel it was sent on.
         rows.note("NR Tx (no channel)", unnamedTx?.roundToInt(), "dBm")

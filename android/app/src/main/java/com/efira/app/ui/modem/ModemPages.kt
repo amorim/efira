@@ -59,7 +59,11 @@ import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.constrainWidth
 import kotlin.math.roundToInt
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.offset
 import com.efira.app.ui.components.pressTint
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.draw.clip
@@ -74,6 +78,7 @@ import androidx.compose.ui.draw.drawBehind
 import com.efira.app.R
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.SimControl
 import com.efira.app.modem.SimRadio
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
@@ -95,16 +100,25 @@ internal fun ModemTitleBar(
     onSim: (Int) -> Unit,
     /** False for content that is not per SIM. */
     simSwitch: Boolean = true,
+    /** Whether [line] opens the menu of an only SIM ([onlySim]). */
+    simMenu: Boolean = false,
     leading: @Composable RowScope.() -> Unit = {},
     buttons: @Composable RowScope.() -> Unit = {},
 ) {
     val colors = appColors
     val fade = LocalSimFade.current
+    val read = sims.map { it.sim.slot }
+    val only = onlySim(remember(read) { read }).takeIf { simMenu }
+    val press = remember { MutableInteractionSource() }
     Row(Modifier.fillMaxWidth().padding(TitleBarPadding), verticalAlignment = Alignment.CenterVertically) {
         TitleLines(
             { Text(title, style = AppType.xxl, color = colors.foreground, maxLines = 1) },
-            { Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            Modifier.weight(1f).then(fade?.title ?: Modifier),
+            {
+                OnlySimLine(only != null, press) {
+                    Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            },
+            Modifier.weight(1f).opensOnlySim(only, press).then(fade?.title ?: Modifier),
         )
         leading()
         AnimatedVisibility(simSwitch, enter = fadeIn(tween(200)) + expandHorizontally(tween(200)), exit = fadeOut(tween(150)) + shrinkHorizontally(tween(200))) {
@@ -204,15 +218,93 @@ internal fun SimSwitch(sims: List<ResolvedSim>, picked: Int, onSim: (Int) -> Uni
     SimSlotSwitch(remember(read) { read }, picked, onSim, modifier)
 }
 
-/** [SimSwitch] by the slots read; [icon] false leaves out the SIM icon (28 dp) where the row is short of room. */
+/**
+ * The slots the SIM switch shows: those [read] and the phone's turned-off SIMs. Fewer than two (or nothing read): no
+ * switch, and the menu opens from the title ([onlySim]).
+ */
+internal fun switchSlots(read: List<Int>, phone: List<SimControl.PhoneSim>): List<Int> =
+    if (read.isEmpty()) emptyList() else (read + phone.filter { !it.enabled }.map { it.slot }).distinct().sorted().takeIf { it.size >= 2 }.orEmpty()
+
+/**
+ * What opens the menu of the phone's only SIM, given the bounds to hang it from: where there is no switch to hold for it
+ * ([switchSlots]), the title's subtitle opens it ([opensOnlySim], [OnlySimLine]). Null with a switch, and without a
+ * route, as the menu then has nothing to change.
+ */
+@Composable
+internal fun onlySim(read: List<Int>): ((Rect) -> Unit)? {
+    val host = LocalSimMenu.current ?: return null
+    val list = host.phone.list
+    val slot = onlySlot(read, list) ?: return null
+    if (remember(list) { host.phone.control.route() } == SimControl.Route.NONE) return null
+    return remember(host, slot) { { bounds -> host.open(slot, bounds, true) } }
+}
+
+/** The slot of the one SIM shown without a switch: the one [read], else the [phone]'s first; null if the phone has no such SIM. */
+internal fun onlySlot(read: List<Int>, phone: List<SimControl.PhoneSim>): Int? =
+    if (switchSlots(read, phone).isNotEmpty()) null else (read.firstOrNull() ?: phone.firstOrNull()?.slot)?.takeIf { slot -> phone.any { it.slot == slot } }
+
+/** A title that opens the only SIM's menu by a tap or a hold; [press] shows on its [OnlySimLine], too low to aim at alone. */
+@Composable
+internal fun Modifier.opensOnlySim(open: ((Rect) -> Unit)?, press: MutableInteractionSource): Modifier {
+    // Read only on press, so kept out of composition state.
+    val bounds = remember { arrayOf(Rect.Zero) }
+    if (open == null) return this
+    return onGloballyPositioned { bounds[0] = it.boundsInRoot() }
+        .combinedClickable(press, null, role = Role.Button, onClickLabel = "SIM", onLongClick = { open(bounds[0]) }) { open(bounds[0]) }
+}
+
+/** A subtitle ([line]) that opens the only SIM's menu while [opens]: between a SIM and an arrow, which ease in and out. */
+@Composable
+internal fun OnlySimLine(opens: Boolean, press: MutableInteractionSource, modifier: Modifier = Modifier, line: @Composable () -> Unit) {
+    val colors = appColors
+    val enter = fadeIn(tween(VOICE_IN_MS)) + expandHorizontally(tween(VOICE_SIZE_MS))
+    val exit = fadeOut(tween(VOICE_OUT_MS)) + shrinkHorizontally(tween(VOICE_SIZE_MS))
+    Row(
+        // The press tint reaches past the line, whose place stays that of a plain subtitle.
+        modifier.layout { measurable, constraints ->
+            val side = TINT_SIDE.roundToPx()
+            val end = TINT_END.roundToPx()
+            val placeable = measurable.measure(constraints.offset(2 * side, 2 * end))
+            layout(constraints.constrainWidth(placeable.width - 2 * side), constraints.constrainHeight(placeable.height - 2 * end)) { placeable.place(-side, -end) }
+        }.clip(RoundedCornerShape(6.dp)).then(if (opens) Modifier.indication(press, pressTint()) else Modifier).padding(horizontal = TINT_SIDE, vertical = TINT_END),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AnimatedVisibility(opens, enter = enter, exit = exit) { AppIcon(R.drawable.ic_sim, Modifier.padding(end = 4.dp), tint = colors.mutedForeground, size = 13.dp) }
+        Box(Modifier.weight(1f, fill = false)) { line() }
+        AnimatedVisibility(opens, enter = enter, exit = exit) { AppIcon(R.drawable.ic_arrow_down, Modifier.padding(start = 3.dp), tint = colors.mutedForeground, size = 13.dp) }
+    }
+}
+
+/** How far the press tint of [OnlySimLine] reaches past its text. */
+private val TINT_SIDE = 6.dp
+private val TINT_END = 3.dp
+
+/**
+ * [SimSwitch] by the slots read; [icon] false leaves out the SIM icon (28 dp) where the row is short of room. It opens and
+ * folds as the second SIM comes and goes, in step with [OnlySimLine].
+ */
 @Composable
 internal fun SimSlotSwitch(read: List<Int>, picked: Int, onSim: (Int) -> Unit, modifier: Modifier = Modifier, icon: Boolean = true) {
-    if (read.isEmpty()) return
+    val slots = switchSlots(read, LocalSimMenu.current?.phone?.list.orEmpty())
+    // While it folds away, it keeps the SIMs it had.
+    val last = remember { arrayOf(slots to read) }
+    if (slots.isNotEmpty()) last[0] = slots to read
+    AnimatedVisibility(
+        slots.isNotEmpty(),
+        enter = fadeIn(tween(VOICE_IN_MS)) + expandHorizontally(tween(VOICE_SIZE_MS), expandFrom = Alignment.End),
+        exit = fadeOut(tween(VOICE_OUT_MS)) + shrinkHorizontally(tween(VOICE_SIZE_MS), shrinkTowards = Alignment.End),
+    ) {
+        val (kept, keptRead) = last[0]
+        if (kept.isNotEmpty()) SlotSwitch(kept, keptRead, picked, onSim, modifier, icon)
+    }
+}
+
+/** The switch between [slots], of which [read] are on. */
+@Composable
+private fun SlotSwitch(slots: List<Int>, read: List<Int>, picked: Int, onSim: (Int) -> Unit, modifier: Modifier, icon: Boolean) {
     val colors = appColors
     val host = LocalSimMenu.current
-    val off = host?.phone?.list.orEmpty().filter { phone -> !phone.enabled && phone.slot !in read }.map { it.slot }
-    val slots = (read + off).distinct().sorted()
-    if (slots.size < 2) return
+    val off = slots - read.toSet()
     val shown = if (picked in read) picked else read.first()
     val logged = LocalLoggedDataSim.current
     val data = if (logged != null) logged.slot.takeIf { it >= 0 } else host?.phone?.list?.firstOrNull { it.data && it.dataOn }?.slot
@@ -250,11 +342,11 @@ internal fun SimSlotSwitch(read: List<Int>, picked: Int, onSim: (Int) -> Unit, m
         }
         fun take(slot: Int) {
             when {
-                slot in off -> host?.open?.invoke(slot, bounds[0])
+                slot in off -> host?.open?.invoke(slot, bounds[0], false)
                 slot != looked -> leading = slot
             }
         }
-        val menu: ((Any) -> Unit)? = host?.let { { key -> it.open(key as Int, bounds[0]) } }
+        val menu: ((Any) -> Unit)? = host?.let { { key -> it.open(key as Int, bounds[0], false) } }
         val quiet = colors.foreground.copy(alpha = 0.26f)
         val crossed = colors.foreground.copy(alpha = 0.4f)
         val arrows = iconPaths(R.drawable.ic_mobile_data)

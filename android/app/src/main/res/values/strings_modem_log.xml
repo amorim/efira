@@ -130,12 +130,14 @@
     <string name="modem_log_anonymous_save">Save anonymous copy</string>
     <string name="modem_log_anonymous_name">Anonymous log</string>
     <string name="modem_log_anonymous_making">Making the copy… %1$d%%</string>
-    <!-- Raw diagnostics export. %1$s: qmdl, sdmraw or muxraw. -->
+    <!-- Raw diagnostics export. %1$s: qmdl, sdmraw, muxraw or smpraw. -->
     <string name="modem_log_diag">Export as .%1$s</string>
     <string name="modem_log_diag_making">Converting… %1$d%%</string>
     <string name="modem_log_diag_hint">Raw DIAG for desktop log analyzers. Not anonymous.</string>
     <string name="modem_log_diag_hint_sdm">Raw DM log for desktop log analyzers. Not anonymous.</string>
+    <string name="modem_log_diag_hint_unisoc">The modem\'s raw log, as the phone\'s own logger writes it. Not anonymous.</string>
     <string name="modem_log_diag_hint_mtk">Raw logger frames for MediaTek\'s ELT. Not anonymous.</string>
+    <string name="modem_log_export_identities">Not anonymous.</string>
     <string name="modem_log_diag_stop">Stop</string>
     <string name="modem_log_collect">Collect its cells</string>
     <string name="modem_log_collect_hint">What your files lack: cells, PCI, channel, TAC, sites.</string>

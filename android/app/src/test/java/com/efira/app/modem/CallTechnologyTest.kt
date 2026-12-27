@@ -1,5 +1,8 @@
 package com.efira.app.modem
 
+import com.efira.app.modem.qc.DiagStats
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import org.junit.Assert.assertEquals
@@ -25,6 +28,10 @@ class CallTechnologyTest {
         // Android's LTE or NR is not taken: the serving cell decides.
         assertEquals(ImsVoice.NR, callTechnology(null, null, ImsVoice.LTE, nr = true))
         assertEquals(ImsVoice.LTE, callTechnology(null, null, ImsVoice.NR, nr = false))
+        // Without a cell nothing but Wi-Fi or the other SIM is left.
+        assertEquals(ImsVoice.WIFI, withoutCell(null))
+        assertEquals(ImsVoice.WIFI, withoutCell(ImsVoice.LTE))
+        assertEquals(ImsVoice.CROSS_SIM, withoutCell(ImsVoice.CROSS_SIM))
     }
 
     @Test
@@ -52,5 +59,48 @@ class CallTechnologyTest {
         // The handover to LTE: a re-INVITE naming the new access.
         tracker.on(sip(message("INVITE sip:x SIP/2.0", "w1", "2 INVITE", "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=25001123456789ab"), up = true))
         assertEquals(ImsVoice.LTE, tracker.of(0)!!.access)
+    }
+
+    private fun call(state: CallState, at: Long = 0) = VolteCall("a@b", "INVITE", null, state, false, emptyMap(), at, at)
+
+    private fun stream(packets: Int) = RtpStream(1_000, packets, 1_650, 0, 1, 33, 100, 3.0, 16_000, 100, 0)
+
+    @Test
+    fun rtpIsTheCallersOrTheSimsItIsCountedFor() {
+        val up = mapOf(0 to call(CallState.CONNECTED))
+        assertTrue(ownsRtp(0, up, 60_000, bySim = false))
+        assertFalse(ownsRtp(1, up, 60_000, bySim = true))
+        // Its SIP told of the end: what still comes is not its.
+        assertFalse(ownsRtp(0, mapOf(0 to call(CallState.ENDED)), 60_000, bySim = true))
+        // No SIP heard, as when the app starts during a call.
+        assertTrue(ownsRtp(0, emptyMap(), 60_000, bySim = true))
+        assertFalse(ownsRtp(0, emptyMap(), 60_000, bySim = false))
+        val talking = DiagStats(1_000, emptyList(), rtpDown = stream(50))
+        assertTrue(inCall(0, emptyMap(), talking, 60_000, bySim = true))
+        assertFalse(inCall(0, emptyMap(), talking.copy(rtpDown = null), 60_000, bySim = true))
+        assertTrue(inCall(0, up, null, 60_000, bySim = false))
+    }
+
+    @Test
+    fun theSdpNamesTheCodecOnceOneIsLeft() {
+        val offer = call(CallState.CALLING).copy(codecs = mapOf(104 to "AMR-WB/16000", 102 to "AMR/8000", 101 to "telephone-event/16000"))
+        assertNull(offer.agreedCodec)
+        val answer = offer.copy(state = CallState.CONNECTED, codecs = mapOf(104 to "AMR-WB/16000", 110 to "amr-wb/16000", 101 to "telephone-event/16000"))
+        assertEquals("AMR-WB", answer.agreedCodec)
+        assertNull(answer.copy(state = CallState.ENDED).agreedCodec)
+        assertNull(call(CallState.CONNECTED).agreedCodec)
+    }
+
+    @Test
+    fun aKeptReadingHasTheCallOfNow() {
+        val kept = DiagStats(1_000, emptyList(), lteRrcState = "Connected", rtpDown = stream(1), speech = SpeechCodecs("EVS-SWB 24.4", null))
+        val now = DiagStats(1_000, emptyList(), rtpDown = stream(50), speech = SpeechCodecs("AMR-WB 23.85", "AMR-WB 23.85"))
+        val both = kept.withCallOf(now)!!
+        assertEquals("Connected 50 AMR-WB 23.85", "${both.lteRrcState} ${both.rtpDown!!.packets} ${both.speech!!.down}")
+        // The kept call is over.
+        assertNull(kept.withCallOf(null)!!.rtpDown)
+        assertNull(kept.withCallOf(null)!!.speech)
+        assertEquals("AMR-WB 23.85", null.withCallOf(now)!!.speech!!.up)
+        assertNull(null.withCallOf(kept.copy(rtpDown = null, speech = null)))
     }
 }

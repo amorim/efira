@@ -211,10 +211,10 @@ internal class TypeForcing(private val radio: PhoneRadio, private val pause: sus
     }
 
     private companion object {
-        const val READS = 5
-        const val READ_GAP_MS = 500L
-        const val ARRIVAL_CHECKS = 10
-        const val ARRIVAL_GAP_MS = 1_000L
+        const val READS = 21
+        const val READ_GAP_MS = 100L
+        const val ARRIVAL_CHECKS = 37
+        const val ARRIVAL_GAP_MS = 250L
 
         /** How long the radio stays off before anything is sent. */
         const val RADIO_OFF_MS = 2_500L

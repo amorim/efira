@@ -131,14 +131,83 @@ static void b139(const uint8_t *p, int n) {
     }
 }
 
-/* LTE PUSCH Power Control: each record's transmit power, in whole dBm. */
+/* A block sent without a grant (B16E): whether it repeats one of the same HARQ process, whose turn comes every 8 subframes
+ * in FDD (TS 36.213, 8), by its size. A semi-persistent grant's new block comes without a grant too, but at least 10
+ * subframes after the one before, and never 16 or 24. */
+static int b16e_repeats(const struct lte_carrier *c, int subframe, int bytes, long now) {
+    for (int back = 8; back <= 24; back += 8) {
+        int before = (subframe - back + 10240) % 10240;
+        if (c->sent[before % UL_SENT].subframe == before && c->sent[before % UL_SENT].bytes == bytes
+            && fresh(c->sent[before % UL_SENT].at, now, LIVE_MS)) return 1;
+    }
+    return 0;
+}
+
+/* LTE PUSCH Power Control: each record's transmit power, in whole dBm, and in raw logs the block sent, where the version
+ * has it. */
 static void b16e(const uint8_t *p, int n) {
     const int32_t *L = n < 4 ? NULL : LAYOUT(B16E, p[0]);
     if (!L) return;
     int records = exact_records(p, n, L[B16E_RECORDS], L[B16E_FIRST], L[B16E_SIZE]);
     for (const uint8_t *rec = p + L[B16E_FIRST]; records-- > 0; rec += L[B16E_SIZE]) {
         unsigned carrier = f_get(rec, L[B16E_CARRIER]);
-        if (carrier < SLOTS) mean_add(&S->lte[carrier].win.pusch_power, f_sget(rec, L[B16E_POWER]));
+        if (carrier >= SLOTS) continue;
+        struct lte_carrier *c = &S->lte[carrier];
+        mean_add(&c->win.pusch_power, f_sget(rec, L[B16E_POWER]));
+        if (!modem_up.on || !f_has(L[B16E_BYTES])) continue;
+        int subframe = (int)(f_get(rec, L[B16E_SFN]) * 10 + f_get(rec, L[B16E_SUBFRAME])) % 10240, bytes = (int)f_get(rec, L[B16E_BYTES]);
+        long now = now_ms();
+        if (bytes) {
+            c->win.sent_blocks++;
+            c->win.sent_bytes += bytes;
+            mean_add(&c->win.sent_rbs, f_get(rec, L[B16E_RBS]));
+            if (f_get(rec, L[B16E_TPC]) == 7 && b16e_repeats(c, subframe, bytes, now)) c->win.sent_repeats++;
+        }
+        c->sent[subframe % UL_SENT].subframe = subframe;
+        c->sent[subframe % UL_SENT].bytes = bytes;
+        c->sent[subframe % UL_SENT].at = now;
+    }
+}
+
+/* LTE PUCCH Power Control, for raw logs without B16D: each record's transmit power, in whole dBm. PUCCH is the PCell's. */
+static void b16f(const uint8_t *p, int n) {
+    const int32_t *L = !modem_up.on || n < 4 ? NULL : LAYOUT(B16F, p[0]);
+    if (!L) return;
+    int records = exact_records(p, n, L[B16F_RECORDS], L[B16F_FIRST], L[B16F_SIZE]);
+    for (const uint8_t *rec = p + L[B16F_FIRST]; records-- > 0; rec += L[B16F_SIZE])
+        mean_add(&S->lte[0].win.pucch_sent_power, f_sget(rec, L[B16F_POWER]));
+}
+
+/* The next B16C record's head, with its uplink grants at [ups] and their count; NULL when it is truncated. */
+static const uint8_t *b16c_next(const int32_t *L, struct rest *log, int *ups) {
+    const uint8_t *head = take(log, L[B16C_HEAD]);
+    if (!head) return NULL;
+    *ups = (int)f_get(head, L[B16C_UPS]);
+    return take(log, *ups * L[B16C_UP_SIZE] + (int)f_get(head, L[B16C_DOWNS]) * L[B16C_DOWN_SIZE]);
+}
+
+static int scell_indexed(int index);
+
+/* LTE DCI Information Report, for raw logs without B16D: the uplink grants. Read in two passes, as B16D is. */
+static void b16c(const uint8_t *p, int n) {
+    const int32_t *L = !modem_up.on || n < 4 ? NULL : LAYOUT(B16C, p[0]);
+    if (!L) return;
+    struct rest log = { p, n };
+    int count = (int)f_get(p, L[B16C_RECORDS]), ups = 0;
+    take(&log, L[B16C_FIRST]);
+    const struct rest records = log;
+    for (int left = count; left > 0; left--) b16c_next(L, &log, &ups);
+    if (log.n != 0) return;
+    for (log = records; count > 0; count--) {
+        const uint8_t *up = b16c_next(L, &log, &ups);
+        for (; ups > 0; ups--, up += L[B16C_UP_SIZE]) {
+            struct lte_win *w = &S->lte[scell_indexed((int)f_get(up, L[B16C_INDEX]))].win;
+            unsigned mcs = f_get(up, L[B16C_MCS]), mod = f_get(up, L[B16C_MOD]);
+            if (mcs == 29 && !f_get(up, L[B16C_TBS])) continue;     /* a channel report alone (TS 36.213, 8.6.2) */
+            if (mcs > 28) { w->granted_repeats++; continue; }
+            mean_add(&w->granted_mcs, mcs);
+            if (mod < UL_MODS) w->granted_mod[mod]++;
+        }
     }
 }
 
@@ -175,6 +244,7 @@ static void b16d_record(const int32_t *L, const uint8_t *rec, int longer) {
 static void b16d(const uint8_t *p, int n) {
     const int32_t *L = n < 4 ? NULL : LAYOUT(B16D, p[0]);
     if (!L) return;
+    modem_up.reported = 1;
     struct rest log = { p, n };
     int count = (int)f_get(p, L[B16D_RECORDS]), longer = 0;
     take(&log, L[B16D_FIRST]);
@@ -517,6 +587,16 @@ static int scell_of(int index, struct cell cell) {
     return index;
 }
 
+/* The carrier of a log that gives RRC's index alone: the one found under it, else that of the cell B179 last named there. */
+static int scell_indexed(int index) {
+    if (index <= 0 || index >= SLOTS) return 0;
+    long now = now_ms();
+    for (int c = 1; c < SLOTS; c++)
+        if (fresh(S->lte[c].paired.at, now, SCELL_PAIR_MS) && S->lte[c].paired_index == index) return c;
+    const struct seen *cell = &S->rrc[index].cell;
+    return fresh(cell->at, now, LIVE_MS) ? scell_of(index, cell->cell) : index;
+}
+
 /* ── B193: serving cell measurements ───────────────────────────────────────────────────────────────────────── */
 
 /* One cell's values from a log record: its levels and each receiver's. A bit of `have` is a level kind (LTE_RSRP …);
@@ -800,17 +880,26 @@ static void b067(const uint8_t *p, int n) {
 
 /* Settles, before the SIMs' "stats", whether B139 has the uplink of the window that ends now: some recorders keep a few
  * subframes of it a second. A whole B139 has all of B067's bytes and the retransmissions; with less than half of them,
- * B067's stand for the window (put_lte_carrier, put_layers). Compared from one B067 record to another, not by the
- * window's ends, and without a record so new that the blocks it counts may still come. Called by the raw logs' reader. */
+ * B067's stand for the window (put_lte_up, put_layers), with the blocks of B16E and the grants of B16C where B16E has at
+ * least half of the bytes. Compared from one B067 record to another, not by the window's ends, and without a record so new
+ * that the blocks it counts may still come. Called by the raw logs' reader. */
 static inline void lte_up_settle(void) {
     double granted = 0;
     for (int i = 0; i < SIMS; i++) granted += modem_up.of[i].granted;
     if (fresh(modem_up.last.at, now_ms(), UP_LATE_MS)) granted -= modem_up.last.granted;
     const int thinned = 2 * (modem_up.sent + modem_up.since) < granted;
+    modem_up.asked /= 2;
+    modem_up.logged /= 2;
+    for (int i = 0; i < SIMS; i++) {
+        modem_up.asked += modem_up.of[i].granted;
+        for (int c = 0; c < SLOTS; c++) modem_up.logged += sims[i].lte[c].win.sent_bytes;
+    }
     for (int i = 0; i < SIMS; i++) {
         double sent = 0;
-        for (int c = 0; c < SLOTS; c++) sent += sims[i].lte[c].win.ul_bytes;
+        long blocks = 0;
+        for (int c = 0; c < SLOTS; c++) sent += sims[i].lte[c].win.ul_bytes, blocks += sims[i].lte[c].win.sent_blocks;
         sims[i].lte_up.known = thinned && modem_up.of[i].granted > sent;
+        sims[i].lte_up.blocks = sims[i].lte_up.known && blocks && 2 * modem_up.logged >= modem_up.asked;
         sims[i].lte_up.bytes = modem_up.of[i];
         modem_up.of[i] = (struct lte_grants){ 0, 0 };
     }

@@ -131,14 +131,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     /** Opens the menu's "Network Setting" and selects the SIM ([slot] from 0). */
     fun open(slot: Int): EngScreen {
         val request = opening(NETWORK_SETTING).page()
-        var screen = try {
-            ask(request)
-        } catch (failure: IOException) {
-            // The helper exits after an idle minute while the connection stays open: retry from the start.
-            if (failure is com.efira.app.modem.qc.RootFailure) throw failure
-            menuHelper.ensure()
-            ask(request)
-        }
+        var screen = opened(request)
         // The first screen may be a stale one (the menu was just closed) or a late page from the step before instead
         // of the SIM choice: ask again.
         var again = 0
@@ -156,6 +149,43 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
         }
     }
 
+    /**
+     * The first screen of a menu being opened. None within [OPEN_MS]: the menu may have been left open on the diagnostic
+     * port by a program stopped there. The modem keeps one menu and goes on drawing it where it was opened, so it is
+     * taken back ([freeFromPort]) and opened again.
+     */
+    private fun opened(request: JSONObject): EngScreen {
+        fun first(): EngScreen = try {
+            ask(request)
+        } catch (failure: IOException) {
+            // The helper exits after an idle minute while the connection stays open: retry from the start.
+            if (failure is com.efira.app.modem.qc.RootFailure) throw failure
+            menuHelper.ensure()
+            ask(request)
+        }
+        if (onPort) return first()
+        request.put("wait", OPEN_MS)
+        val screen = first()
+        request.remove("wait")
+        return if (screen.stale && freeFromPort()) first() else screen
+    }
+
+    /**
+     * Opens the menu on the diagnostic port and closes it, which releases one left open there (Exynos 5400). Closing and
+     * opening it through the engineering HAL does not, nor does a new client of the HAL.
+     */
+    private fun freeFromPort(): Boolean {
+        val freed = runCatching {
+            port.ensure()
+            val screen = port.request(JSONObject().put("cmd", "menu_open").put("part", NETWORK_SETTING).put("wait", OPEN_MS))
+            port.request(JSONObject().put("cmd", "menu_close"))
+            screen.optBoolean("ok") && !screen.optBoolean("stale")
+        }.getOrDefault(false)
+        port.close()
+        com.efira.app.modem.ModemJournal.add("Engineering menu: no screen came; " + if (freed) "it was left open on the diagnostic port, now closed there" else "the diagnostic port has none either")
+        return freed
+    }
+
     /** Whether the menu answers at all (not while the modem restarts): first screen within [waitMs], then closed. */
     fun answers(waitMs: Long = 800): Boolean {
         val screen = ask(opening(NETWORK_SETTING).put("wait", waitMs))
@@ -167,16 +197,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
      * Opens a part of the menu by the vendor's numbering (0 "Menu", 1 "Network Setting", 2 "Monitoring") on its first
      * screen (the SIM choice), for manual browsing. Over the diagnostic port "Monitoring" is not there.
      */
-    fun openPart(part: Int): EngScreen {
-        val request = opening(part)
-        return try {
-            ask(request)
-        } catch (failure: IOException) {
-            if (failure is com.efira.app.modem.qc.RootFailure) throw failure
-            menuHelper.ensure()
-            ask(request)
-        }
-    }
+    fun openPart(part: Int): EngScreen = opened(opening(part))
 
     /** The parts [openPart] can open now. */
     fun parts(): List<Int> = if (overPort()) listOf(0, NETWORK_SETTING) else listOf(0, NETWORK_SETTING, 2)
@@ -379,6 +400,9 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
          * after the step, and the caller knows it by its title. Settings are given the helper's default.
          */
         const val PAGE_QUIET_MS = 8L
+
+        /** How long the first screen of an opened menu is waited for: it comes in 5–100 ms, or not at all. */
+        private const val OPEN_MS = 1_500L
 
         /** [reach]'s requests that change nothing. */
         private val READS = setOf("lock", "plmn")

@@ -31,6 +31,7 @@ internal class FakeRadio : PhoneRadio {
     }
 
     override fun networkType(subId: Int): Int? = networkType
+    override fun service(subId: Int): android.telephony.ServiceState? = null
 
     // ── System selection ──
     override var searchable = true

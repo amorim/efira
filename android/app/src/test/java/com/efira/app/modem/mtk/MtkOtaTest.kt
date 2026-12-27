@@ -39,6 +39,29 @@ class MtkOtaTest {
     }
 
     @Test
+    fun simByTheTracesNumber() {
+        // A Dimensity 700's measurement report, and a Dimensity 8400's messages of either SIM.
+        assertEquals(2, MtkSignal.simOfTrace(0x2D6006C8, 727))
+        assertEquals(1, MtkSignal.simOfTrace(0x2D6006C8, 726))
+        assertEquals(1, MtkSignal.simOfTrace(0x3F200023, 1010))
+        assertEquals(2, MtkSignal.simOfTrace(0x3F200023, 1011))
+        assertEquals(2, MtkSignal.simOfTrace(0x0D40002A, 213))
+        // Neighbouring modules of one family are told apart: 793 | 794, 795 | 796, 797 | 798.
+        assertEquals(1, MtkSignal.simOfTrace(0x31B0071B, 795))
+        assertEquals(1, MtkSignal.simOfTrace(0x31D00004, 797))
+        assertNull(MtkSignal.simOfTrace(0x31D00004, 795))
+        assertNull(MtkSignal.simOfTrace(0xFFF00001, 12))
+    }
+
+    @Test
+    fun detachRequestFromEitherSide() {
+        assertEquals(true, message(801, "", "07451b0bf600f110800101c0000001")!!.uplink)
+        assertEquals(false, message(801, "", "074501")!!.uplink)
+        assertEquals(false, message(801, "", "0745015302")!!.uplink)
+        assertNull(message(801, "", "0746")!!.uplink)
+    }
+
+    @Test
     fun nrRrc() {
         // NR-ARFCN 372750, PCI 248 (a vodafone.de n3 cell).
         val release = message(1301, "0eb00500f800", "1004")!!

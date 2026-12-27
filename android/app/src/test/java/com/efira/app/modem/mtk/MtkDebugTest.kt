@@ -55,7 +55,9 @@ class MtkDebugTest {
     fun whatIsOldIsNotShown() {
         val old = more.map { MtkNr.Record(it.code, it.ageMs + 6_000, it.body, it.protocol, it.timeMs) }
         // Nothing fresh: no output.
-        assertNull(MtkDebug.nr(nr + old, MtkNr.statistics(nr + old)!!.getJSONArray("nr")))
+        // The second's DCI counts are of the fresh ones: MtkDciFormatsTest.
+        val rest = nr.filter { it.code != MtkNrLayouts.DCI } + old
+        assertNull(MtkDebug.nr(rest, MtkNr.statistics(nr + old)!!.getJSONArray("nr")))
         assertNull(MtkDebug.nr(emptyList(), JSONArray()))
     }
 

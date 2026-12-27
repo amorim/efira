@@ -14,6 +14,12 @@
     <string name="nvram_lid_described">fields named</string>
     <string name="nvram_guarded">Kind</string>
     <string name="nvram_guarded_note">Calibration, identity, security or power limits: read only</string>
+    <string name="nvram_filter_title">NVRAM needs Efira\u2019s filter</string>
+    <string name="nvram_filter_why">Without root, Efira asks the modem for these records through the phone\u2019s logger, in its own filter file. The values appear once the logger uses it.</string>
+    <string name="nvram_memory_note">Without root, records are read and written through the logger\u2019s memory: the live log pauses for several seconds each time.</string>
+    <string name="nvram_filter_flushes">On this phone the log itself comes out of the logger\u2019s memory: without root NVRAM can\u2019t be read here.</string>
+    <string name="nvram_filter_making">Getting the filter ready\u2026</string>
+    <string name="nvram_filter_unable">This phone\u2019s logger gave no filter to start from: without root NVRAM can\u2019t be read here.</string>
     <string name="nvram_reading">Reading record %d…</string>
     <string name="nvram_no_fields">The modem\'s database has no layout for this record: bytes only.</string>
     <string name="nvram_field_search">Field, value or note</string>
@@ -30,6 +36,7 @@
     <string name="nvram_unlock_risk_signal">One wrong value can leave the phone without signal or keep the modem from starting.</string>
     <string name="nvram_unlock_risk_apply">The modem reads its settings when it starts: a change applies after the phone restarts.</string>
     <string name="nvram_unlock_risk_undo">The old values are kept under Changed, but they can be put back only while the modem still answers.</string>
+    <string name="nvram_unlock_risk_no_backup">Without root there is no partition backup. Old values are kept under Changed: they can be put back only while the modem still answers, and uninstalling the app deletes them.</string>
     <string name="nvram_backup_first_note">Strongly recommended: if NVRAM breaks, this may be the only way to repair it. One zip with the modem\'s partitions.</string>
     <string name="nvram_unlock_hint">Unlock above to change the fields.</string>
     <string name="nvram_field_kept">Not changed here: power limit, identity or lock</string>
@@ -39,6 +46,7 @@
     <string name="nvram_set">Set</string>
     <string name="nvram_written">Written and read back.</string>
     <string name="nvram_not_written">Not written: %1$s</string>
+    <string name="nvram_not_confirmed">Not confirmed, may still be written: %1$s</string>
     <string name="nvram_restart_note">The modem reads these settings when it starts: restart the phone to apply them.</string>
     <string name="nvram_changed_none">Nothing to put back. Before the first write to a record, its old values are kept here.</string>
     <string name="nvram_changed_note">Records written here, with the old values of the fields that changed. Putting back restores only those bits.</string>

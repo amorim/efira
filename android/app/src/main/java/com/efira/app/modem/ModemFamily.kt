@@ -1,6 +1,13 @@
 package com.efira.app.modem
 
 import com.efira.app.modem.qc.RootFailure
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.takeWhile
 
 /**
  * The modem family the root path reads, in the order it is decided: Shannon, MediaTek, UNISOC, else Qualcomm. The
@@ -41,9 +48,17 @@ internal enum class AfterRootFailure {
  */
 internal fun afterRootFailure(tried: SourceKind, unisocRuledOut: Boolean, reason: RootFailure.Reason): AfterRootFailure = when {
     tried == SourceKind.UNISOC && unisocRuledOut -> AfterRootFailure.OTHER_FAMILY
-    reason == RootFailure.Reason.BUSY || reason == RootFailure.Reason.LOST -> AfterRootFailure.RETRY
+    reason.passing -> AfterRootFailure.RETRY
     else -> AfterRootFailure.GIVE_UP
 }
+
+/**
+ * These readings, standing in for root's, until [starts] (the modem's starts) moves on from [seen]; none where it has
+ * already: the modem may come up while root is being tried in vain.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <T : Any> Flow<T>.untilPast(starts: StateFlow<Int>, seen: Int): Flow<T> =
+    starts.flatMapLatest { now -> if (now == seen) this else flowOf(null) }.takeWhile { it != null }.filterNotNull()
 
 /**
  * Forcing goes through Android's radio interface with root lending the shell user: on a rooted Shannon phone without the
@@ -52,3 +67,17 @@ internal fun afterRootFailure(tried: SourceKind, unisocRuledOut: Boolean, reason
  */
 internal inline fun rootShellForcing(menuless: Boolean, viaShizuku: Boolean, family: () -> SourceKind): Boolean =
     menuless || !viaShizuku && family() == SourceKind.UNISOC
+
+/**
+ * Forcing uses root rather than Shizuku, by the [source] last read (null: nothing yet) and the last root reading's
+ * [problem]. With root [granted], a lost or busy helper or a silent modem is no reason for Shizuku, though Android's
+ * readings stand in meanwhile (a modem restart may take the helper away): the change restarts the helper or names the
+ * app holding the modem.
+ * [readsWithoutRoot]: a rooted family read through Shizuku; [heldByRoot]: [ModemMonitor.heldByRoot].
+ */
+internal fun forcesByRoot(source: SourceKind?, readsWithoutRoot: Boolean, heldByRoot: Boolean, granted: Boolean, problem: RootFailure.Reason?): Boolean = when {
+    heldByRoot -> true
+    granted && problem?.passing == true -> true
+    source != null -> source.forcible && !readsWithoutRoot
+    else -> granted && problem == null
+}

@@ -75,6 +75,71 @@ static int opened(int soc, int external, int remote, int listed, int beside) {
     return started && as_said ? got : -1;
 }
 
+/* The session of the last diag_start ended, and what it left undone. */
+static void session_undone(void) {
+    md_finish();
+    external_alone = session_denied = md_only = md_refused = 0;
+    md_started_ms = 0;
+}
+
+/* Whether an external modem is left to the helper's own session: nothing open over DCI, the external one's client never.
+ * The session stays as it is (session_undone). */
+static int alone(int soc, int external, int remote) {
+    const int before = lib_opened[EXTERNAL];
+    return opened(soc, external, remote, 0, 0) == -1 && external_alone && md_only && !session_denied && lib_opened[EXTERNAL] == before;
+}
+
+static int main_state_is(const char *prefix, int ms) {
+    for (int t = 0; t <= ms; t += 10) {
+        pthread_mutex_lock(&lock);
+        const int yes = !strncmp(md_state, prefix, strlen(prefix));
+        pthread_mutex_unlock(&lock);
+        if (yes) return 1;
+        usleep(10 * 1000);
+    }
+    printf("     state: %s\n", md_state);
+    return 0;
+}
+
+/* An external modem on a phone that denies the session, whose session another reader holds, or that is silent at first. */
+static void sessions_not_had(void) {
+    session_allowed = 1;
+    const int before = lib_opened[EXTERNAL];
+    switch_result = -EACCES;
+    check(opened(0, 1, 1, 0, 0) == 2 && lib_opened[EXTERNAL] == before + 1, "the phone denies the session: over DCI, the external modem's client");
+    check(session_denied && !external_alone && !md_only && md_pid <= 0, "... nothing left of the session");
+    check(session_processor("external") == -1 && session_processor("auto") == -1, "... and none tried again beside DCI");
+    session_undone();
+
+    switch_result = -EINVAL;
+    check(alone(0, 1, 1), "another process holds it, not named (EINVAL): no DCI beside it");
+    check(main_state_is("busy: another process holds processor 1", 1000) && !md_refused, "... said as busy, no refusal");
+    switch_result = 0;
+    md_start(session_processor("external"));
+    check(main_state_is("on: processor 1", 4000), "... let go of: the next session is had");
+    session_undone();
+    switch_result = -EEXIST;
+    check(alone(0, 1, 1) && main_state_is("busy:", 1000), "... EEXIST too");
+    switch_result = 0;
+    session_undone();
+    holder_pid = 777;
+    check(alone(0, 1, 1) && main_state_is("busy: pid 777", 1000), "... and a holder the kernel names");
+    holder_pid = 0;
+    session_undone();
+
+    silent = 1;
+    check(alone(0, 1, 1), "the modem answers nothing yet: still the session's, not DCI's");
+    for (int t = 0; t < 800 && !md_refused; t++) usleep(10 * 1000);
+    check(md_refused == MD_SILENT, "... the helper told so");
+    session_refused();
+    check(md_only && external_alone && !qrtr.on && !md_refused, "... and tries the session again, not commands alone");
+    silent = 0;
+    md_start(session_processor(NULL));
+    check(main_state_is("on: processor 1", 4000), "... until the modem answers");
+    session_undone();
+    session_allowed = 0;
+}
+
 static void put_text(const char *path, const char *text) {
     FILE *f = fopen(path, "w");
     fputs(text, f);
@@ -93,29 +158,49 @@ int main(void) {
 
     /* Which phone has one. */
     esoc_dir = "/nowhere";
-    check(!second_listed(), "no list of modems beside the chip: none");
+    check(!second_listed() && !external_listed(), "no list of modems beside the chip: none");
     esoc_dir = dir;
     check(!second_listed(), "an empty list: none");
     snprintf(at, sizeof at, "%s/esoc0", dir);
     mkdir(at, 0700);
     snprintf(at, sizeof at, "%s/esoc0/esoc_name", dir);
     put_text(at, "SDX55M");
-    check(!second_listed(), "an X55 is the phone's only modem: none");
+    check(!second_listed() && external_listed(), "an X55 is the phone's only modem: none, but an external one");
+    session_allowed = 1;
+    check(alone(-1, -1, 1), "a library that cannot say, but the kernel lists an X55: the session alone");
+    session_undone();
+    session_allowed = 0;
+    check(opened(-1, -1, 1, 0, 0) == 3, "... unless the session is not allowed (-md off): over DCI");
     put_text(at, "SDX50M\n");
-    check(second_listed() && !strcmp(second_modem.name, "SDX50M"), "an X50 is a second");
+    check(second_listed() && !external_listed() && !strcmp(second_modem.name, "SDX50M"), "an X50 is a second");
     unlink(at);
     snprintf(at, sizeof at, "%s/esoc0", dir);
     rmdir(at);
     rmdir(dir);
 
     check(opened(1, 0, 0, 0, 0) == 1, "a phone with the chip's modem alone: its client");
-    check(opened(0, 1, 1, 0, 0) == 2, "with an external one alone: that one's");
+    check(opened(0, 1, 1, 0, 0) == 2, "with an external one alone, the session not allowed: that one's");
+    session_allowed = 1;
+    check(alone(0, 1, 1), "... allowed: the session alone, no DCI client of the external modem");
+    check(main_state_is("on: processor 1", 4000), "... and it is on");
+    session_undone();
+    check(opened(1, 0, 0, 0, 0) == 1 && opened(1, 0, 1, 0, 0) == 1 && !external_alone, "the chip's modem keeps its client then too");
+    check(opened(0, 1, 1, 1, 1) == 3 && opened(1, 1, 1, 0, 1) == 3 && !external_alone, "... and the one beside an X50");
+    check(opened(-1, -1, 1, 0, 0) == 3 && !external_alone, "... and a phone neither the library nor the kernel tells about");
+    external_alone = md_only = 1;
+    check(session_processor(NULL) == 1 && session_processor("external") == 1 && session_processor("auto") == 1, "its session reads processor 1, whatever is chosen");
+    external_alone = 0;
+    check(session_processor("external") == 0, "without a DCI client otherwise: the chip's");
+    md_only = 0;
+    check(session_processor("external") == -1 && session_processor("auto") == 0, "over DCI the session is only for who asks");
+    sessions_not_had();
     check(opened(-1, -1, 1, 0, 0) == 3, "a library that cannot say, a remote device: both, the first heard is read");
     check(opened(1, 1, 1, 1, 1) == 3 && opened(1, 1, 1, 0, 1) == 3, "a modem on both processors: both, listed by the kernel or not");
     check(opened(1, 0, 0, 1, 1) == 1 && opened(-1, -1, 1, 1, 1) == 1, "an X50 libdiag does not have: the chip's client, the X50 by its session");
     check(opened(0, 1, 1, 1, 1) == 3, "beside an X50 the chip's client stays, its modem not joined yet");
 
-    /* Its session, while the modem is off and once it is on. */
+    /* Its session, while the modem is off and once it is on. The router's counts begin anew. */
+    switch_devices = masks_on = mask_equips = events_on = 0;
     second_modem.on = 1;
     remote_mask = 0;
     second_start();

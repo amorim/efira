@@ -1,6 +1,6 @@
 /*
  * release_test.c: how long NR carriers and NR neighbours are held after the modem stops measuring them
- * (nr_released(), nr_beams_hold() in diag_stats.h). Without this, an SM8850 (X85, SA n1 + n28) would keep the n28
+ * (nr_released(), nr_leg_silent(), nr_beams_hold() in diag_stats.h). Without this, an SM8850 (X85, SA n1 + n28) would keep the n28
  * SCell 4.7–6 s after each RRC Release, and NR cells measured from LTE 5 s after each burst. B825 3.0 and B97F 3.0
  * are built here from their layouts. Runs on the computer (in android/modemd):
  *   cc -w -I test/host -o /tmp/release_test test/release_test.c -lm && /tmp/release_test
@@ -118,6 +118,18 @@ static void connected(void) {
     for (int k = 0; k < 10; k++) { b97f_log(both, 2, 1, -90); test_ms += 100; }
 }
 
+static void anchor_measured(void) {
+    S->lte[0].seen = (struct seen){ { 1300, 453 }, now_ms() };
+    S->last_log = now_ms();
+}
+
+/* A log of the leg's too short to read: only that it came counts. */
+static void leg_log(uint16_t code) {
+    const uint8_t log[LOG_HEADER + 1] = { 0 };
+    S->last_log = now_ms();
+    read_log(code, 1, log, log + LOG_HEADER, 1);
+}
+
 int main(void) {
     const struct nr idle[1] = { N1 }, measured[2] = { { 0, 598, 372750, 3 }, { 1, 625, 628800, 78 } };
 
@@ -155,6 +167,57 @@ int main(void) {
     S->lte[0].seen.at = now_ms();
     stats();
     check("NSA leg released", "nr", "");
+    memset(&S->lte[0].seen, 0, sizeof S->lte[0].seen);
+
+    /* NSA leg released by an LTE handover without a new B825: gone once LTE is measured HOLD_MS after the leg's last log,
+     * and still gone when LTE pauses; back with its next measurement. */
+    const struct nr leg[1] = { N1 };
+    b825_log(leg, 1);
+    S->nr_mode = 1;
+    for (int k = 0; k < 10; k++) { b97f_log(leg, 1, 1, -90); anchor_measured(); test_ms += 100; }
+    stats();
+    check("NSA leg", "nr", "517");
+    for (int k = 0; k < 40; k++) { anchor_measured(); test_ms += 100; }
+    stats();
+    check("NSA leg silent for 4 s", "nr", "517");
+    for (int k = 0; k < 20; k++) { anchor_measured(); test_ms += 100; }
+    stats();
+    check("NSA leg silent for 6 s", "nr", "");
+    test_ms += LIVE_MS + 1000;
+    S->last_log = now_ms();
+    stats();
+    check("NSA leg silent, LTE pausing", "nr", "");
+    b97f_log(leg, 1, 1, -90);
+    anchor_measured();
+    stats();
+    check("NSA leg measured again", "nr", "517");
+
+    /* Data on the leg is a sign of it without measurements; NR neighbours measured from LTE are not. */
+    for (int k = 0; k < 70; k++) { if (k < 40) leg_log(0xB887); anchor_measured(); b97f_log(measured, 2, 0, -108); test_ms += 100; }
+    stats();
+    check("NSA leg 3 s after its data", "nr", "517");
+    for (int k = 0; k < 30; k++) { anchor_measured(); b97f_log(measured, 2, 0, -108); test_ms += 100; }
+    stats();
+    check("NSA leg silent, neighbours measured", "nr", "");
+
+    /* Both silent (nothing logged): no sign of a release. */
+    b825_log(leg, 1);
+    b97f_log(leg, 1, 1, -90);
+    anchor_measured();
+    test_ms += HOLD_MS + 2000;
+    S->last_log = now_ms();
+    stats();
+    check("NSA, both paused", "nr", "517");
+
+    /* A mask without the leg's logs: the configuration alone stands. */
+    memset(S->nr, 0, sizeof S->nr);
+    S->nr_heard_at = 0;
+    b825_log(leg, 1);
+    for (int k = 0; k < 100; k++) { anchor_measured(); test_ms += 100; }
+    stats();
+    check("NSA leg never logged", "nr", "517");
+    S->nr_mode = 0;
+    b825_log(NULL, 0);
     memset(&S->lte[0].seen, 0, sizeof S->lte[0].seen);
 
     /* Without a B825, a carrier is held HOLD_MS after its last measurement. */

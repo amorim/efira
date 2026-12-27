@@ -251,19 +251,15 @@ class ShannonNv(private val context: Context) {
     @Synchronized
     fun resetModem(): Boolean = at(listOf("AT+GOOGCPRESET"), waitSeconds = 5).firstOrNull()?.ok == true
 
-    /** Cycles the radio through flight mode (`AT+CFUN=4`) and back online (`AT+CFUN=1`). True when both answered OK. */
+    private val simAt = ShannonSimAt { commands, waitSeconds -> at(commands, waitSeconds) }
+
+    /** [ShannonSimAt.cycleRadio]; throws where the SIM's radio was not seen off and on. */
     @Synchronized
-    fun cycleRadio(): Boolean {
-        val off = at(listOf("AT+CFUN=4"), waitSeconds = 5).firstOrNull()?.ok == true
-        var on = false
-        try {
-            if (off) Thread.sleep(2_000)
-        } finally {
-            on = at(listOf("AT+CFUN=1"), waitSeconds = 10).firstOrNull()?.ok == true
-            if (!on) ModemJournal.add("Radio off/on: AT+CFUN=1 did not answer OK")
-        }
-        return off && on
-    }
+    fun cycleRadio(slot: Int, home: String?) = simAt.cycleRadio(slot, home)
+
+    /** [ShannonSimAt.reattach]; throws where the SIM did not detach and attach. */
+    @Synchronized
+    fun reattach(slot: Int, home: String?) = simAt.reattach(slot, home)
 
     /** What the app changed on this firmware, newest first. */
     fun changes(): List<NvChange> = loadJournal().values.filterNotNull().filter { it.firmware == firmware }.sortedByDescending { it.at }
@@ -342,7 +338,10 @@ class ShannonNv(private val context: Context) {
         return com.efira.app.modem.qc.NetworkScanResult(cops(answer.lines), 0)
     }
 
-    /** Sends [commands] in one root shell, reading each answer up to OK or ERROR ([waitSeconds] at most per line). */
+    /**
+     * Sends [commands] in one root shell, reading each answer up to OK or ERROR ([waitSeconds] at most per line).
+     * [PAUSE] and a number of seconds in place of a command waits; its answer is empty.
+     */
     private fun at(commands: List<String>, waitSeconds: Int = 3, stopOnFailure: Boolean = false): List<Answer?> {
         val script = File(context.cacheDir, "nv_at.sh")
         script.writeText(AT_SCRIPT)
@@ -371,6 +370,9 @@ class ShannonNv(private val context: Context) {
         fun of(context: Context): ShannonNv =
             shared ?: synchronized(this) { shared ?: ShannonNv(context.applicationContext).also { shared = it } }
 
+        /** Starts a pause in a list of commands ([at]), before its seconds. */
+        internal const val PAUSE = "pause "
+
         /**
          * The AT channel in one shell: opens `/dev/umts_router` once for both directions, sends each command of the
          * file with a carriage return and reads its answer line by line up to OK or ERROR; prints `#n` before answer n.
@@ -386,6 +388,7 @@ class ShannonNv(private val context: Context) {
             i=0
             while IFS= read -r c; do
               echo "#${'$'}i"; i=${'$'}((i+1))
+              case "${'$'}c" in "$PAUSE"*) sleep "${'$'}{c#$PAUSE}"; continue;; esac
               printf '%s\r' "${'$'}c" >&3
               ok=0; done=0
               while IFS= read -r -t ${'$'}{2:-3} line <&3; do

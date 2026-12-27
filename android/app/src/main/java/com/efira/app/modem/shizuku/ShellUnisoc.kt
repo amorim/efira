@@ -1,5 +1,6 @@
 package com.efira.app.modem.shizuku
 
+import android.content.Context
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.RadioCell
@@ -17,13 +18,14 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * UNISOC / Spreadtrum modem measurements without root, queried as the shell user via Shizuku through the modem's
- * radio tools ([OemAt]: `irit`, `IToolControl`, `ILogControl` or vendor telephony AT calls). Polls `AT+SPENGMD`
- * (LTE serving + CA, LTE neighbours, 5G NR serving, GSM) with `AT+CESQ` fallback per active SIM slot
- * and merges fresh readings into [Reading.Cells] through [UnisocDecode] while keeping [SourceKind.SHIZUKU].
+ * UNISOC / Spreadtrum modem measurements without root, queried as the shell user via Shizuku through the log service
+ * ([OemAt] `log_service.sendAt` -> `srtd`) or the modem's radio tools (`irit`, `IToolControl`, `ILogControl`, vendor
+ * telephony AT calls). Polls `AT+SPENGMD` (LTE serving + CA, LTE neighbours, 5G NR serving, GSM) with `AT+CESQ` fallback
+ * per active SIM slot and merges fresh readings into [Reading.Cells] through [UnisocDecode] while keeping
+ * [SourceKind.SHIZUKU].
  */
 internal class ShellUnisoc(
-    private val transport: () -> Transport? = ::oemTransport,
+    private val transport: () -> Transport? = { oemTransport() },
     private val clock: () -> Long = System::currentTimeMillis,
     private val pollIntervalMs: Long = POLL_MS,
     private val refusedIntervalMs: Long = REFUSED_POLL_MS,
@@ -305,7 +307,7 @@ internal class ShellUnisoc(
 
     companion object {
         /** No UNISOC phone has been read this way yet. */
-        internal const val LABEL = "UNISOC AT · Not tested"
+        internal const val LABEL = "UNISOC AT"
         internal const val CMD_LTE = "AT+SPENGMD=0,6,0"
         internal const val CMD_LTE_NEIGHBORS = "AT+SPENGMD=0,6,6"
         internal const val CMD_NR = "AT+SPENGMD=0,14,1"
@@ -333,8 +335,14 @@ internal class ShellUnisoc(
                 line.startsWith("+CMS ERROR", ignoreCase = true)
         }
 
-        private fun oemTransport(): Transport? {
-            val at = OemAt(ShizukuGate, mediatek = false, subscription = { -1 })
+        internal fun oemTransport(context: Context? = null): Transport? {
+            val at = OemAt(
+                ShizukuGate,
+                mediatek = false,
+                subscription = { -1 },
+                log = { ModemJournal.add("$LABEL: $it") },
+                unisocShell = context?.let { UnisocShellAt.of(it) },
+            )
             if (!at.available) return null
             return object : Transport {
                 override val name: String get() = at.name ?: "AT"

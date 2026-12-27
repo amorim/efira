@@ -17,6 +17,9 @@ static uint64_t le_bytes(const uint8_t *p, int count) {
 static uint16_t le16(const uint8_t *p) { return (uint16_t)le_bytes(p, 2); }
 static uint32_t le32(const uint8_t *p) { return (uint32_t)le_bytes(p, 4); }
 
+/* A log's time in ms, by its modem's clock (its u64 counts 1.25 ms in the upper 48 bits). */
+static long long log_time_ms(const uint8_t *log) { return (long long)(le_bytes(log + 4, 8) >> 16) * 5 / 4; }
+
 /* Up to 32 bits from bit `at`, counted from the LSB of the first byte, as the modem packs its logs. Reads only the
  * bytes the run covers, so a caller that bounds-checked the run reads nothing else. */
 static uint32_t bits(const uint8_t *p, int at, int width) {

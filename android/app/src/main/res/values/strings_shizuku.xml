@@ -18,6 +18,7 @@
     <string name="shizuku_cells_hint">Channel only: Android\'s radio can\'t lock a PCI.</string>
     <string name="shizuku_cells_hint_qualcomm">Android\'s radio can\'t lock a PCI, and a Qualcomm modem usually locks only the channel\'s band, not the channel.</string>
     <string name="shizuku_stray_band">Camped on %1$s outside the band lock.</string>
+    <string name="shizuku_stray_leg">The NR lock holds for 5G SA. Beside LTE the network still adds %1$s, which this lock doesn\'t reach.</string>
     <string name="shizuku_stray_channel">Camped on %1$s outside the channel lock.</string>
     <string name="shizuku_too_old">This Shizuku is too old. Update Shizuku.</string>
     <string name="shizuku_denied_earlier">Shizuku access was denied earlier. Allow the app in Shizuku.</string>
@@ -77,6 +78,7 @@
     <string name="shizuku_blind_back">The phone found no cell on these bands, so the previous bands were restored.</string>
     <string name="shizuku_blind_stuck">The phone found no cell on these bands, and the previous bands couldn\'t be restored. «Clear all» brings service back.</string>
     <string name="shizuku_bands_left_out">The radio refused the lock with %1$s in it; the other bands are locked.</string>
+    <string name="shizuku_search_only">This modem follows the lock only while it searches for a network. In standby it may go back to a band the network prefers.</string>
     <string name="shizuku_with_channels">This phone needs the visible channels listed with the bands, so the lock was sent with them.</string>
     <!-- %1$s: LTE or NR; %2$s: the bands asked for, such as «B7» or «B3 and B7». -->
     <string name="shizuku_mtk_needs_channel">MediaTek\'s radio locks channels rather than bands, and no %1$s channel of %2$s has been seen on this network yet. Try again once one of its cells shows in the cell list: MediaTek lists neighbour cells only while no data moves.</string>
@@ -85,6 +87,7 @@
     <string name="shizuku_mtk_no_nr_lock">The radio refused the NR lock: MediaTek\'s radio takes LTE locks from Android, but not NR.</string>
     <string name="shizuku_mtk_lock_ignored">MediaTek\'s radio took the %1$s lock but kept the phone on %2$s even after a radio restart: on this phone it doesn\'t follow locks sent from Android, so the lock was taken back. Without root, bands can\'t be locked here.</string>
     <string name="shizuku_mtk_ignores_locks">MediaTek\'s radio on this phone doesn\'t follow band locks sent from Android: an earlier lock left the phone on its cell even after a radio restart. Without root, bands can\'t be locked here.</string>
+    <string name="shizuku_led_channels">With the bands alone the phone found no cell, so the lock holds the channels seen on this network: %1$s %2$s.</string>
     <string name="shizuku_fell_back">With bands alone the phone dropped to 2G or 3G, so the lock was resent with the visible channels, as it will be on this phone from now on.</string>
     <string name="shizuku_band_lock_ignored">Android took the %1$s lock, but the phone is still on %2$s: this modem seems not to follow such locks.</string>
     <string name="shizuku_samsung_hint">Samsung\'s own band menu may do it.</string>
@@ -112,6 +115,7 @@
     <string name="shizuku_usage_refused">Android did not keep the usage setting.</string>
     <string name="shizuku_samsung_no_mode">This phone doesn\'t let apps change the 5G mode.</string>
     <string name="shizuku_samsung_data_sim">On this phone the 5G mode is set for the mobile data SIM only: move mobile data to this SIM first.</string>
+    <string name="shizuku_mode_no_sa_alone">This phone\'s radio has no switch for NSA. For SA alone, leave only NR in Preferred network type.</string>
     <string name="shizuku_samsung_mode_refused">Samsung\'s telephony did not take that 5G mode.</string>
     <string name="shizuku_samsung_menu_denied">Samsung lets only its own apps open the band menu.</string>
     <string name="shizuku_samsung_menu_missing">The Samsung band menu was not found on this phone.</string>

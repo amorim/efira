@@ -12,6 +12,7 @@ class UnisocDetectTest {
     @Test
     fun unisocPhonesByPlatformOrMaker() {
         assertTrue(UnisocSource.likely(null, "ums9230")) // T606, Android 11
+        assertTrue(UnisocSource.likely(null, "ums9632")) // UMS9632, 5G
         assertTrue(UnisocSource.likely("Spreadtrum", "ums9230")) // T606 / T616, Android 12 and 13
         assertTrue(UnisocSource.likely(null, "sp9863a")) // SC9863A, Android 9 and 11
         assertTrue(UnisocSource.likely(null, "ums512")) // T610 / T618, Android 11

@@ -73,9 +73,9 @@ internal class OlderLocks(private val files: Files) {
         const val WCDMA_CHANNEL = "$WCDMA/wcdma_rrc_freq_lock_item"
         const val WCDMA_STAY = "$WCDMA/wcdma_rrc_enable_psc_lock"
 
-        /** Channels one GSM lock takes from the app; the modem reads up to 20 from the list. */
-        const val GSM_MAX = 6
-        private const val GSM_READ_MAX = 40
+        /** Channels the modem reads from the list. */
+        const val GSM_MAX = 20
+        private const val GSM_READ_MAX = GSM_MAX * 2
 
         /** An unused place in the GSM list. */
         private const val UNUSED = 0xFFFF

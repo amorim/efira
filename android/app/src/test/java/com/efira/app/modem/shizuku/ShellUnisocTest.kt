@@ -41,7 +41,7 @@ class ShellUnisocTest {
     fun reportsWhenNoRadioToolAnswers() {
         val reader = ShellUnisoc(transport = { null })
         runBlocking { reader.run(listOf(0)) }
-        assertEquals("UNISOC AT · Not tested: needs root here, no radio tool answered", reader.status)
+        assertEquals("UNISOC AT: needs root here, no radio tool answered", reader.status)
         assertFalse(reader.active)
         assertFalse(reader.hasFresh())
     }
@@ -68,7 +68,7 @@ class ShellUnisocTest {
         assertEquals(listOf(ShellUnisoc.CMD_LTE, ShellUnisoc.CMD_NR, "AT+SPENGMD=0,6,6"), transport.sent.map { it.second })
         assertTrue(reader.active)
         assertTrue(reader.hasFresh(now))
-        assertEquals("UNISOC AT · Not tested (irit.sendAtCmd): LTE B3 + n78", reader.status)
+        assertEquals("UNISOC AT (irit.sendAtCmd): LTE B3 + n78", reader.status)
 
         val merged = reader.apply(base)
         assertEquals(SourceKind.SHIZUKU, merged.snapshot.source)
@@ -107,7 +107,7 @@ class ShellUnisocTest {
         reader.observe(base)
         assertEquals(ShellUnisoc.PollOutcome.DATA, reader.pollOnce(transport, listOf(0)))
         assertEquals(listOf(0 to ShellUnisoc.CMD_NR), transport.sent)
-        assertEquals("UNISOC AT · Not tested (IToolControl #3): 5G n78", reader.status)
+        assertEquals("UNISOC AT (IToolControl #3): 5G n78", reader.status)
 
         val merged = reader.apply(base)
         assertEquals(SourceKind.SHIZUKU, merged.snapshot.source)
@@ -135,7 +135,7 @@ class ShellUnisocTest {
         reader.observe(base)
         assertEquals(ShellUnisoc.PollOutcome.DATA, reader.pollOnce(transport, listOf(0, 1)))
         assertTrue(transport.sent.none { "0,3," in it.second || it.second == "AT+SPENGMD=0,6,1" })
-        assertEquals("UNISOC AT · Not tested (irit.sendAtCmd): 2G 900", reader.status)
+        assertEquals("UNISOC AT (irit.sendAtCmd): 2G 900", reader.status)
 
         val merged = reader.apply(base)
         assertEquals(SourceKind.SHIZUKU, merged.snapshot.source)
@@ -202,7 +202,7 @@ class ShellUnisocTest {
         reader.observe(nsaReading)
         reader.pollOnce(transport, listOf(0))
         assertEquals(3, transport.sent.count { it.second == ShellUnisoc.CMD_NR })
-        assertEquals("UNISOC AT · Not tested (irit.sendAtCmd): LTE B3 + n78", reader.status)
+        assertEquals("UNISOC AT (irit.sendAtCmd): LTE B3 + n78", reader.status)
     }
 
     @Test
@@ -217,7 +217,7 @@ class ShellUnisocTest {
         assertEquals(ShellUnisoc.PollOutcome.DATA, reader.pollOnce(cesqOnly, listOf(0)))
         assertFalse(reader.active)
         assertTrue(reader.hasFresh(now))
-        assertEquals("UNISOC AT · Not tested (irit.sendAtCmd): +CESQ", reader.status)
+        assertEquals("UNISOC AT (irit.sendAtCmd): +CESQ", reader.status)
 
         val merged = reader.apply(base)
         assertEquals(-92.0, merged.snapshot.sims.single().primary!!.rsrp!!, 0.05)
@@ -227,7 +227,7 @@ class ShellUnisocTest {
         val refusedReader = ShellUnisoc(transport = { allRefused }, clock = { now })
         refusedReader.observe(base)
         assertEquals(ShellUnisoc.PollOutcome.REFUSED, refusedReader.pollOnce(allRefused, listOf(0)))
-        assertEquals("UNISOC AT · Not tested (irit.sendAtCmd): modem refused +SPENGMD", refusedReader.status)
+        assertEquals("UNISOC AT (irit.sendAtCmd): modem refused +SPENGMD", refusedReader.status)
     }
 
     @Test
@@ -272,6 +272,6 @@ class ShellUnisocTest {
         assertEquals(ShellUnisoc.PollOutcome.EMPTY, reader.pollOnce(broken, listOf(0)))
         assertEquals(ShellUnisoc.PollOutcome.EMPTY, reader.pollOnce(broken, listOf(0)))
         assertEquals(ShellUnisoc.PollOutcome.STOP, reader.pollOnce(broken, listOf(0)))
-        assertEquals("UNISOC AT · Not tested (ILogControl #1): stopped (binder dead)", reader.status)
+        assertEquals("UNISOC AT (ILogControl #1): stopped (binder dead)", reader.status)
     }
 }

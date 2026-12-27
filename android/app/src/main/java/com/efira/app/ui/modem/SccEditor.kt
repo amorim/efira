@@ -106,14 +106,10 @@ internal fun SccInkOption(state: InScope<SccColors>) {
                 if (open != 0) shown = open
                 SccSlotEditor(shown, value, name, dark, ::set)
             }
-            Text(
-                stringResource(R.string.modem_scc_templates), style = AppType.xsSemibold, color = colors.mutedForeground,
-                modifier = Modifier.padding(top = 10.dp, bottom = 8.dp),
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (pair in SccTemplate.entries.chunked(2)) {
+            Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (line in SccTemplate.entries.chunked(TEMPLATES_PER_ROW)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (each in pair) {
+                        for (each in line) {
                             SccTile(each, value, Modifier.weight(1f)) { if (each != value.template) set(value.copy(template = each)) }
                         }
                     }
@@ -122,6 +118,8 @@ internal fun SccInkOption(state: InScope<SccColors>) {
         }
     }
 }
+
+private const val TEMPLATES_PER_ROW = 4
 
 @get:StringRes
 private val SccTemplate.title: Int
@@ -264,21 +262,16 @@ private fun SccTile(template: SccTemplate, value: SccColors, modifier: Modifier,
             .clip(shape)
             .background(fill)
             .border(if (picked) 1.5.dp else 1.dp, frame, shape)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Canvas(Modifier.fillMaxWidth().height(14.dp).clip(RoundedCornerShape(4.dp))) {
+        Canvas(Modifier.fillMaxWidth().height(12.dp).clip(RoundedCornerShape(4.dp))) {
             val step = size.width / SCC_STEPS
             for (slot in 1..SCC_STEPS) drawRect(inks[slot], Offset(step * (slot - 1), 0f), Size(step + 1f, size.height))
         }
-        Row(Modifier.fillMaxWidth().height(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(stringResource(template.title), style = AppType.xsSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                if (changed) Box(Modifier.size(5.dp).background(colors.foreground, CircleShape))
-            }
-            AnimatedVisibility(picked, enter = fadeIn(tween(SCC_GLIDE_MS)), exit = fadeOut(tween(SCC_GLIDE_MS))) {
-                AppIcon(R.drawable.ic_check, tint = colors.primary, size = 14.dp)
-            }
+        Row(Modifier.fillMaxWidth().height(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(template.title), style = AppType.xsSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            AnimatedVisibility(changed, enter = fadeIn(tween(SCC_GLIDE_MS)), exit = fadeOut(tween(SCC_GLIDE_MS))) { Box(Modifier.size(5.dp).background(colors.foreground, CircleShape)) }
         }
     }
 }

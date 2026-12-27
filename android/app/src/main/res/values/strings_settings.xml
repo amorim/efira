@@ -7,51 +7,60 @@
 
     <string name="set_title">Settings</string>
     <string name="set_open">Open settings</string>
-    <string name="set_app_version">Efira for Android %1$s (build %2$d)</string>
     <string name="set_site">efira.app</string>
 
-    <!-- Appearance -->
-    <string name="set_group_appearance">Appearance</string>
+    <!-- Display -->
+    <string name="set_group_display">Display</string>
     <string name="set_theme">Theme</string>
-    <string name="set_theme_hint">Light, dark or follow the system.</string>
     <string name="set_theme_light">Light</string>
     <string name="set_theme_dark">Dark</string>
     <string name="set_theme_system">System</string>
     <string name="set_glass">Glass panels</string>
-    <string name="set_glass_hint">See-through, blurred panels. Turn off if the app feels slow.</string>
+    <string name="set_glass_hint">Turn off if the app feels slow.</string>
     <string name="set_splash">Launch animation</string>
-    <string name="set_splash_hint">The logo draws itself when the app opens.</string>
+    <string name="set_keep_screen">Keep the screen on</string>
+    <string name="set_keep_screen_hint">While the app is in front.</string>
+    <!-- In the speed test's options. -->
     <string name="set_bar_button_right">Start button on the right</string>
     <string name="set_bar_button_right_hint">In the speed test and script bars, for the right thumb.</string>
 
     <!-- How the DIAG helper reads a Qualcomm modem with root (QualcommSource). -->
     <string name="set_diag_mode">DIAG reading</string>
-    <string name="set_diag_mode_hint">Qualcomm with root. With DCI, other diagnostic apps can read the modem at the same time.</string>
+    <string name="set_diag_mode_hint">With DCI, other diagnostic apps can read the modem at the same time. A modem on a chip of its own (Snapdragon 865, 870) is always read as Memory device.</string>
     <string name="set_diag_dci">DCI</string>
     <string name="set_diag_memory_device">Memory device</string>
     <!-- Raw modem diagnostics in modem logs (Settings.modemRawDiag); off by default. -->
     <string name="set_raw_diag">Raw DIAG in logs</string>
-    <string name="set_raw_diag_hint">Qualcomm with root. Also saves the modem\'s diagnostic logs, to open as .qmdl in other tools.</string>
-    <string name="set_raw_diag_hint_mtk">MediaTek with root. Also saves the modem\'s own logs, as the modem sent them.</string>
-    <string name="set_raw_diag_hint_unisoc">UNISOC with root, not tested. Also saves the modem\'s log stream, as .smpraw for its maker\'s tools. The modem\'s log output is switched on only while this is on, and put back after.</string>
-    <string name="set_raw_diag_hint_shannon">Shannon with root. Also saves everything the modem sends, as .sdmraw for other tools. Logs grow dozens of times: about 40 MB an hour, hundreds of MB during fast data. Off is enough for everyday use.</string>
+    <string name="set_raw_diag_hint">Also saves the modem\'s diagnostic logs, to open as .qmdl in other tools.</string>
+    <string name="set_raw_diag_hint_qualcomm_log">Works while the modem\'s log is read through Shizuku. Also saves its diagnostic logs, to open as .qmdl in other tools.</string>
+    <string name="set_raw_diag_hint_mtk">MediaTek with root, or while the modem\'s log is read through Shizuku. Also saves the modem\'s own logs, as the modem sent them.</string>
+    <string name="set_raw_diag_hint_unisoc">UNISOC with root, or while the modem\'s log is read through Shizuku. Also saves that log, to export as .smpraw.</string>
+    <string name="set_raw_diag_hint_shannon">Saves all the modem sends, for other tools: about 40 MB an hour, hundreds during fast data.</string>
+    <!-- The same switch where the modem's log is read through Shizuku (SamsungSilentLog). -->
+    <string name="set_raw_diag_hint_silent_log">Works while the modem\'s log is read through Shizuku. Saves all of it, to export as .sdmraw: hundreds of MB an hour, a few GB during fast data.</string>
     <string name="set_raw_diag_off">Off</string>
     <string name="set_raw_diag_standard">Standard</string>
     <string name="set_raw_diag_all">Everything</string>
     <!-- Shannon: Forcing and the engineering menu over the modem's diagnostic port (Settings.shannonMenuOverPort). -->
     <string name="set_menu_over_port">Modem menu via diagnostic port</string>
-    <string name="set_menu_over_port_hint">Shannon with root, being tested. Forcing and the engineering menu reach the modem\'s own menu through its diagnostic port instead of the phone\'s engineering interface, which Galaxy phones lack. No cell locks this way.</string>
+    <string name="set_menu_over_port_hint">Being tested. Forcing without the phone\'s engineering interface; no cell locks.</string>
     <!-- Notes per raw DIAG level (RawDiagAll.kt). -->
     <string name="set_raw_diag_off_note">Recommended. Small logs with everything the app shows. Enough for everyday use.</string>
     <string name="set_raw_diag_standard_note">Adds the modem\'s diagnostic logs that drive-test apps record. Tens of MB an hour. For opening the logs in desktop log analyzers. Over DCI some modems restart during fast downloads: if yours does, set DIAG reading to Memory device.</string>
+    <string name="set_raw_diag_standard_note_log">Adds the modem\'s diagnostic logs that drive-test apps record. Tens of MB an hour. For opening the logs in desktop log analyzers.</string>
     <string name="set_raw_diag_standard_note_mtk">Adds the modem\'s records and messages that drive-test apps record. Tens of MB an hour.</string>
+    <string name="set_raw_diag_standard_note_unisoc">Adds the log of the modem\'s protocol stack: cells, signaling, speeds. 16 MB an hour in standby, up to 200 on a connection.</string>
+    <string name="set_raw_diag_all_note_unisoc">The whole log, the physical layer\'s traces too. Up to 3 GB an hour on a connection. Switch back once you have the capture.</string>
     <string name="set_raw_diag_all_note_mtk">All the modem sends, its L1 log too. About 7 GB an hour. Switch back once you have the capture.</string>
     <!-- The "Everything" level (RawDiagAll.kt). -->
     <string name="set_raw_diag_all_title">Record everything?</string>
     <string name="set_raw_diag_all_description">Standard already covers the usual analysis. Everything adds a few hundred log types on the modem\'s internals, for digging into a problem in a desktop log analyzer.</string>
     <string name="set_raw_diag_all_description_mtk">Standard already covers the usual analysis. Everything adds the modem\'s text traces and its L1 log, which only MediaTek\'s own tools read.</string>
+    <string name="set_raw_diag_all_description_unisoc">Standard already covers the usual analysis. Everything adds the physical layer\'s traces: an exported file then also gives each carrier\'s resource blocks, modulation and random access when it is opened.</string>
+    <string name="set_raw_diag_all_size_unisoc">On a connection the modem writes 5–10 MB a second: the log grows by up to 3 GB an hour.</string>
     <string name="set_raw_diag_all_size_mtk">The modem sends about 6 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
     <string name="set_raw_diag_all_size">On a connection the modem sends up to 8 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
+    <string name="set_raw_diag_all_restart">Samsung\'s logger starts over for it: the pages stand still for up to 10 seconds, now and when you switch back.</string>
     <string name="set_raw_diag_all_drops">At hundreds of Mbit/s the modem can\'t send it all and skips some logs: the pages then show less than the real speed.</string>
     <string name="set_raw_diag_all_dci">Over DCI some modems restart during fast downloads: if yours does, set DIAG reading to Memory device.</string>
     <string name="set_raw_diag_all_phone">The phone works harder, heats up and drains the battery faster.</string>
@@ -59,24 +68,22 @@
     <string name="set_raw_diag_all_record">Record everything</string>
     <string name="set_raw_diag_all_cancel">Cancel</string>
     <string name="set_raw_diag_all_note">All the modem has. Up to 7 GB an hour on a connection. Switch back once you have the capture.</string>
+    <string name="set_raw_diag_all_note_log">All the modem gives without root. Switch back once you have the capture.</string>
 
-    <!-- Battery saving -->
-    <string name="set_group_battery">Battery saving</string>
-    <string name="set_location_always">Location always</string>
-    <string name="set_location_always_hint">Location is also used in the background, for the modem track and distances to sites. Off: only while the map is open.</string>
-    <string name="set_keep_screen">Keep the screen on</string>
-    <string name="set_keep_screen_hint">The screen stays lit while the app is in front.</string>
+    <!-- In the Modem group (Settings.locationAlways). -->
+    <string name="set_location_always">Location in the background</string>
+    <string name="set_location_always_hint">For the track and distances to sites. Off: only while the map is open.</string>
     <!-- Privacy: hiding location-revealing identities (HiddenIds), always or only in screenshots and recordings. -->
     <string name="set_group_privacy">Privacy</string>
     <string name="set_hide_ids">Hide cell IDs</string>
-    <string name="set_hide_ids_hint">Shows a dash instead of cell IDs, PCI, TAC, TMSI and IP addresses. Or double-tap a PCI, TAC or cell ID on the modem page.</string>
+    <string name="set_hide_ids_hint">A dash instead of cell IDs, PCI, TAC, TMSI and IP addresses. Or double-tap one on the modem page.</string>
     <string name="set_hide_ids_shots">Hide in screenshots and recordings</string>
-    <string name="set_hide_ids_shots_hint">IDs stay visible on screen and are hidden only in captures.</string>
+    <string name="set_hide_ids_shots_hint">On the screen they stay visible.</string>
 
     <!-- Screenshots (ui/shot). -->
     <string name="set_group_screenshots">Screenshots</string>
     <string name="set_shot_button">Screenshot button</string>
-    <string name="set_shot_button_hint">Next to the floating bar. Captures the app without the bar, or the full page, and saves to Pictures › Efira.</string>
+    <string name="set_shot_button_hint">Next to the floating bar. Saves to Pictures › Efira.</string>
     <string name="set_shot_full_page">Full page by default</string>
     <string name="set_shot_full_page_hint">A page longer than the screen is captured whole right away, as Full page in the preview does. Of a very long one, 5 screens around where you are.</string>
     <string name="set_shot_trim">Trim empty space</string>
@@ -93,11 +100,12 @@
     <string name="set_shot_popup_script_hint">The bar of a running script.</string>
     <string name="set_shot_popups_note">The pop-ups kept move down into the place of those left out. Update and log loading bars are always left out.</string>
 
-    <!-- App updates from efira.app. -->
+    <!-- The app itself: its version, updates from efira.app, and the backup (strings_settings_file.xml). -->
+    <string name="set_group_app">App</string>
     <string name="update_title">Updates</string>
     <string name="update_version">Version</string>
     <string name="update_auto">Download updates automatically</string>
-    <string name="update_auto_hint">In the background, not when roaming. Installed when you close the app, or at once with Restart.</string>
+    <string name="update_auto_hint">In the background, not when roaming. Installed when you close the app.</string>
     <string name="update_bar_title">Update ready</string>
     <string name="update_bar_title_available">Update available</string>
     <string name="update_bar_download">Download</string>
@@ -114,7 +122,7 @@
     <string name="update_bar_later_hint">Later: installs next time you open Efira.</string>
     <string name="update_bar_later_hint_ask">Later: Android asks next time you open Efira.</string>
     <string name="update_bar_going">Efira opens again in the new version.</string>
-    <string name="update_bar_failed">Settings → Updates has the details.</string>
+    <string name="update_bar_failed">Details: Settings → Version.</string>
     <string name="update_check">Check for updates</string>
     <!-- Changelog from the channel's version.json. -->
     <string name="update_whats_new">What\'s new</string>

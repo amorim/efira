@@ -466,6 +466,23 @@ class CaCombosTest {
     }
 
     @Test
+    fun aShortListOfAnotherKindBetweenThePartsOfALongOneTakesNothingFromIt() {
+        // An X70 in the middle of its EN-DC and NR CA lists sends the shorter ones it has for the network.
+        fun lte(band: Int) = Band14(band, false, 1, 3, 1, 1)
+        val endc = listOf(1, 3, 7, 8).map { listOf(lte(it), n(78, up = true)) }
+        val nrca = listOf(1, 3, 28, 41).map { listOf(n(it, up = true), n(78)) }
+        val packets = listOf(
+            packet14(4, 0, CaCombos.KIND_ENDC, endc.take(2)), packet14(4, 0, CaCombos.KIND_NRCA, nrca.take(2)),
+            packet14(1, 0, 1, endc.takeLast(1)), packet14(1, 0, 1, nrca.takeLast(1)),
+            packet14(4, 2, CaCombos.KIND_ENDC, endc.drop(2)), packet14(4, 2, CaCombos.KIND_NRCA, nrca.drop(2)),
+        )
+        val set = CaComboSet.of(packets.mapIndexed { index, bytes -> nrLog(index + 1L, bytes) })!!
+        assertEquals(listOf("1A-n78A", "3A-n78A", "7A-n78A", "8A-n78A"), set.endc!!.map { it.notation })
+        assertEquals(4, set.nrca!!.size)
+        assertTrue(set.partial.isEmpty())
+    }
+
+    @Test
     fun anEmptyNrDcListSaysTheModemHasNone() {
         val ca = listOf(listOf(n(41, up = true), n(41)))
         val dc = listOf(listOf(n(78, up = true), Band14(261, true, 1, 2, 1, 1, 21)))

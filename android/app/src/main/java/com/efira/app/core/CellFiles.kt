@@ -66,6 +66,11 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     /** Cells the phone was on that the files lack, or have another PCI, channel or TAC for ([met]). */
     val collected: StateFlow<Map<CellKey, CollectedCell>> = found
 
+    private val known = MutableStateFlow<Map<CellKey, CellDetails>>(emptyMap())
+
+    /** How wide the cells the phone was on are, how many ports they have and where they look, whether or not the files have them. */
+    val details: StateFlow<Map<CellKey, CellDetails>> = known
+
     private val collectOn = MutableStateFlow(prefs.getBoolean("collect", false))
 
     /** Whether new ones are collected; those there are stay in use without it. */
@@ -77,6 +82,9 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     /** Where the phone was on cells of sites that no file has; only [seen]'s reader uses it, one after another. */
     private val finder = com.efira.app.modem.SiteFinder(File(dir, "sights"))
     private val seen = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+
+    /** Where the phone was on the cells no file has the azimuth of; for the same reader. */
+    private val spots = com.efira.app.modem.SpotKeeper(File(dir, "spots"))
 
     /** What was collected has been read, so that writing it loses nothing, and which files there are. */
     @Volatile
@@ -122,6 +130,12 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
                 found.drop(1).collect { cells ->
                     writeCollected(cells)
                     // The states in between are left out: on the move there is a new one every few seconds.
+                    delay(WRITE_EVERY_MS)
+                }
+            }
+            launch {
+                known.drop(1).collect { cells ->
+                    writeDetails(cells)
                     delay(WRITE_EVERY_MS)
                 }
             }
@@ -173,26 +187,97 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
             after
         }
         for (seen in log.seen) saw(seen.cell, seen.sights)
+        for (told in log.told) told(told.details, told.at)
         return changed
     }
 
     private fun dayOf(at: Long) = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
 
-    /** Where the phone was on [cell], after [met] for it: if no file has its site, the site's place is worked out from this. */
+    /** What the modem said of a cell the phone is on, besides who it is. */
+    fun told(what: com.efira.app.modem.DetailCollector.Told, at: Long) {
+        val key = CollectedCells.keyOf(what.cell) ?: return
+        val day = dayOf(at)
+        known.update { all ->
+            val was = all[key]
+            val now = (was ?: CellDetails(key, last = day)).told(what.width, what.ports, day)
+            if (now === was) all else all + (key to now)
+        }
+    }
+
+    /**
+     * Where the phone was on [cell], after [met] for it: where its antenna looks, unless a file says, and if no file has its
+     * site, the site's place are worked out from this.
+     */
     fun saw(cell: com.efira.app.modem.RadioCell, sights: List<com.efira.app.modem.Sight>) {
-        val kept = CollectedCells.keyOf(cell)?.let { found.value[it] } ?: return
+        val key = CollectedCells.keyOf(cell) ?: return
+        if ((index.value.rowOf(key)?.azimuth ?: -1) < 0) seen.trySend { if (spots.add(key, sights)) aim(listOf(key)) }
+        val kept = found.value[key] ?: return
         if (kept.exact || index.value.hasSiteOf(kept.key)) return
         val node = kept.nodeKey
         seen.trySend {
-            val place = finder.add(node, sights)
-            if (place != null) found.update { cells -> cells + cells.values.filter { it.nodeKey == node && !it.exact }.mapNotNull { was -> was.foundAt(place)?.let { was.key to it } } }
+            val mast = MastJoin.with(found.value.values, node)
+            val place = finder.add(node, sights, mast)
+            if (place != null) {
+                found.update { cells -> cells + cells.values.filter { it.nodeKey in mast && !it.exact }.mapNotNull { was -> was.foundAt(place)?.let { was.key to it } } }
+                aimAll(mast)
+            }
         }
     }
+
+    /** Works out anew where the cells [keys] look, from their sites' places as they are now. */
+    private fun aim(keys: Collection<CellKey>) {
+        val files = index.value
+        val now = keys.associateWith { key ->
+            val own = found.value[key]?.takeIf { it.placed }
+            val site = if (own == null) files.siteOf(key) else null
+            when {
+                own != null -> com.efira.app.modem.AntennaDirection.of(spots.of(key), own.lat, own.lon, own.accuracyM)
+                site != null -> com.efira.app.modem.AntennaDirection.of(spots.of(key), site.lat, site.lon, site.accuracyM)
+                else -> null
+            } ?: -1
+        }
+        known.update { all ->
+            val turned = now.filter { (key, azimuth) -> (all[key]?.azimuth ?: -1) != azimuth }
+            if (turned.isEmpty()) all else all + turned.map { (key, azimuth) -> key to (all[key] ?: CellDetails(key, last = java.time.LocalDate.now())).looking(azimuth) }
+        }
+    }
+
+    /** The same for all collected cells of [nodes], whose site stands elsewhere now. */
+    private fun aimAll(nodes: Set<NodeKey>) = aim(found.value.values.filter { it.nodeKey in nodes }.map { it.key })
 
     /** Puts a site no file has, with the eNBs and gNBs [nodes], where the person says it stands. */
     fun setPlace(nodes: Set<NodeKey>, lat: Double, lon: Double) {
         found.update { cells -> cells + cells.values.filter { it.nodeKey in nodes }.map { it.key to it.placedAt(lat, lon, 0) } }
-        seen.trySend { nodes.forEach(finder::forget) }
+        seen.trySend {
+            tidy()
+            aimAll(nodes)
+        }
+    }
+
+    /** Calls the mast of the collected eNBs and gNBs [nodes], which no file has, [name]; blank for their numbers again. */
+    fun setName(nodes: Set<NodeKey>, name: String) = found.update { MastJoin.named(it, nodes, name) }
+
+    /** The antennas of the collected cells [keys] look towards [azimuth], degrees, as the person says; −1 for what the phone works out itself. */
+    fun setAzimuth(keys: Set<CellKey>, azimuth: Int) = found.update { cells -> cells + keys.mapNotNull { key -> cells[key]?.let { key to it.aimed(azimuth) } } }
+
+    /** Puts the collected eNBs and gNBs [nodes] on one mast with [near]'s, until they are taken [apart]. */
+    fun join(nodes: Set<NodeKey>, near: MastJoin.Near) {
+        seen.trySend {
+            // Where the phone was on any of them tells of the one mast.
+            val place = if (near.nodes.isEmpty()) null else runCatching { finder.place(nodes + near.nodes) }.getOrNull()
+            found.update { if (near.nodes.isEmpty()) MastJoin.onFile(it, nodes, near.site) else MastJoin.join(it, nodes, near.nodes, place) }
+            aimAll(nodes + near.nodes)
+        }
+    }
+
+    /** Each of [nodes] on a mast of its own again. */
+    fun apart(nodes: Set<NodeKey>) {
+        seen.trySend {
+            val places = nodes.associateWith { runCatching { finder.place(it) }.getOrNull() }
+            found.update { MastJoin.apart(it, nodes, places::get) }
+            tidy()
+            aimAll(nodes)
+        }
     }
 
     /** Takes the site with [nodes] off the map while it is being put in its place; none for none. */
@@ -221,16 +306,39 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     /** Forgets a collected cell, or all of them without [keys]. */
     fun forget(keys: Set<CellKey>? = null) {
         found.update { if (keys == null) emptyMap() else it - keys }
-        seen.trySend(::tidy)
+        known.update { if (keys == null) emptyMap() else it - keys }
+        seen.trySend {
+            tidy()
+            if (keys == null) spots.clear() else spots.forget(keys)
+        }
     }
 
-    /** Leaves where the phone was only for the sites still to be found. */
-    private fun tidy() = finder.keep(found.value.values.filter { !it.exact }.mapTo(HashSet()) { it.nodeKey })
+    /** Leaves where the phone was only for the sites still to be found, and those that may be again ([apart]). */
+    private fun tidy() = finder.keep(found.value.values.filter { !it.exact || it.joined != null }.mapTo(HashSet()) { it.nodeKey })
 
-    /** The collected cells as a file, the newest first; «changed» are those the files have with another PCI, channel or TAC. */
-    fun writeCollected(out: Appendable, cells: Collection<CollectedCell> = found.value.values.filter { it.placed }) {
+    /**
+     * The collected cells as a file, the newest first; «changed» are those the files have with another PCI, channel or TAC,
+     * «known» those they have as they are, for the sake of their [details].
+     */
+    fun writeCollected(out: Appendable) {
+        val cells = found.value
+        val files = index.value
+        val more = known.value
+        writeCollected(out, cells.values.filter { it.placed } + more.values.filter { it.any && it.key !in cells }.mapNotNull { files.asCollected(it.key, it.last) }, joins = false)
+    }
+
+    private fun writeCollected(out: Appendable, cells: Collection<CollectedCell>, joins: Boolean) {
         val changed = index.value.collected.filter { it.was != null }.map { it.cell.key }.toSet()
-        CollectedCells.write(out, cells.sortedWith(compareByDescending<CollectedCell> { it.last }.thenBy { it.site }.thenBy { it.id })) { if (it.key in changed) "changed" else "new" }
+        val collected = found.value
+        CollectedCells.write(
+            out, cells.sortedWith(compareByDescending<CollectedCell> { it.last }.thenBy { it.site }.thenBy { it.id }), joins, if (joins) { _ -> null } else known.value::get,
+        ) { if (it.key in changed) "changed" else if (it.key in collected) "new" else "known" }
+    }
+
+    /** What [merge] would write into a file: [cells], and [details] of these and of others the file has as they are. */
+    class ToMerge(val cells: List<com.efira.app.modem.CollectedOnSite>, val details: Map<CellKey, CellDetails>) {
+        val adds: Int = cells.count { it.was == null }
+        val changes: Int = (cells.filter { it.was != null }.map { it.cell.key } + (details.keys - cells.map { it.cell.key }.toSet())).size
     }
 
     /** What [merge] has done to [file]; [read] is false if it did not fit the memory beside the old one and is read at the next start. */
@@ -238,9 +346,10 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
 
     /**
      * The files [merge] would change, with the collected cells it would write into each. A CLF has no place for a PCI. A
-     * site no file has goes into the one with the most sites of its network, once it stands where it does for certain.
+     * site no file has goes into the one with the most sites of its network, once it stands where it does for certain. An
+     * azimuth set by hand is written where the file has none, an estimated one is not, as an approximate site is not.
      */
-    fun mergeable(index: com.efira.app.modem.FileCellIndex): Map<Entry, List<com.efira.app.modem.CollectedOnSite>> {
+    fun mergeable(index: com.efira.app.modem.FileCellIndex, details: Map<CellKey, CellDetails>): Map<Entry, ToMerge> {
         val files = index.entries.filter { it.enabled && it.data?.format == CellFileFormat.CSV }
         val own = HashMap<Int, Entry?>()
         val out = LinkedHashMap<Entry, ArrayList<com.efira.app.modem.CollectedOnSite>>()
@@ -251,7 +360,11 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
             }
             if (into != null) out.getOrPut(into) { ArrayList() } += on
         }
-        return out
+        val lacking = index.lacking(details.values)
+        return (out.keys + lacking.keys).associateWith { entry ->
+            val cells = out[entry].orEmpty()
+            ToMerge(cells, (lacking[entry].orEmpty() + cells.mapNotNull { details[it.cell.key] }.filter { it.widthKhz >= 0 || it.portCount >= 0 }).associateBy { it.key })
+        }
     }
 
     /**
@@ -259,8 +372,9 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
      * those were added from stay as they are. [progress] gets the share done, 0–1. Stopped, it leaves all as it was.
      */
     suspend fun merge(progress: (Float) -> Unit = {}): List<Merged> = withContext(Dispatchers.IO) {
-        val files = mergeable(index.value)
-        files.entries.mapIndexed { at, (entry, cells) ->
+        val files = mergeable(index.value, known.value)
+        files.entries.mapIndexed { at, (entry, all) ->
+            val cells = all.cells
             fun done(share: Float) = progress((at + share) / files.size)
             val table = entry.data!!.table
             val kept = File(dir, entry.id)
@@ -270,7 +384,7 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
                 val result = next.outputStream().buffered(1 shl 16).use { out ->
                     CellFileMerge.merge(
                         { kept.inputStream() }, out, network, cells.filter { it.was != null }.map { it.cell }, cells.filter { it.was == null }.map { it.cell },
-                        bandOf = { tech, channel -> (0 until table.cellCount).firstOrNull { table.channel(it) == channel && table.tech(it) == tech }?.let(table::band) },
+                        bandOf = { tech, channel -> (0 until table.cellCount).firstOrNull { table.channel(it) == channel && table.tech(it) == tech }?.let(table::band) }, all.details,
                     ) {
                         ensureActive()
                         done(it * WRITING_SHARE)
@@ -304,14 +418,25 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     private fun readCollected() {
         val file = File(dir, COLLECTED)
         if (file.isFile) runCatching { file.useLines { lines -> found.value = CollectedCells.read(lines).associateBy { it.key } } }
+        val more = File(dir, DETAILS)
+        if (more.isFile) runCatching { more.useLines { lines -> known.value = CellDetails.read(lines) } }
         seen.trySend(::tidy)
+    }
+
+    private fun writeDetails(cells: Map<CellKey, CellDetails>) {
+        runCatching {
+            dir.mkdirs()
+            val next = File(dir, DETAILS + NEXT)
+            next.bufferedWriter().use { CellDetails.write(it, cells.values) }
+            if (!next.renameTo(File(dir, DETAILS))) throw IOException("not renamed")
+        }
     }
 
     private fun writeCollected(cells: Map<CellKey, CollectedCell>) {
         runCatching {
             dir.mkdirs()
             val next = File(dir, COLLECTED + NEXT)
-            next.bufferedWriter().use { writeCollected(it, cells.values) }
+            next.bufferedWriter().use { writeCollected(it, cells.values, joins = true) }
             if (!next.renameTo(File(dir, COLLECTED))) throw IOException("not renamed")
         }
     }
@@ -457,6 +582,7 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
 
         /** The collected cells' own file, and how often it is written at most. */
         private const val COLLECTED = "collected.csv"
+        private const val DETAILS = "details"
         private const val WRITE_EVERY_MS = 5_000L
         private const val READY_EVERY_MS = 200L
 

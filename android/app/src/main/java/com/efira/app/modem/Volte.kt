@@ -1,6 +1,7 @@
 package com.efira.app.modem
 
 import com.efira.app.modem.asn1.AsnNode
+import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 
@@ -103,9 +104,10 @@ fun payloadSize(stream: RtpStream?, call: VolteCall?): Int? = stream?.payloadByt
 
 enum class CallState(val label: String) { CALLING("Calling"), RINGING("Ringing"), CONNECTED("Connected"), ENDED("Ended"), FAILED("Failed") }
 
-/** A call's SIP dialog state by Call-ID: last request and response, and what its SDP offered. */
+/** A call's SIP dialog state: last request and response, and what its SDP offered. */
 data class VolteCall(
-    val callId: String,
+    /** Null where the phone's log names SIP messages by their first lines alone ([SipText.opens]). */
+    val callId: String?,
     /** The last request of the dialog, as SIP names it ("INVITE", "BYE"), and the last response ("200 OK"). */
     val request: String?,
     val response: String?,
@@ -125,6 +127,11 @@ data class VolteCall(
     /** PDCP header size of the call's bearer, bytes, where RRC set it up with RoHC; null without RoHC or before that. */
     val rohcPdcpBytes: Int? = null,
 ) {
+    /** The speech codec the SDP leaves no choice about ("AMR-WB"), while the call is on; null where it names several. */
+    val agreedCodec: String?
+        get() = if (state == CallState.ENDED || state == CallState.FAILED) null
+            else codecs.values.map { it.substringBefore('/').trim().uppercase() }.filter { it != "TELEPHONE-EVENT" }.distinct().singleOrNull()
+
     /** True while the call is up or just ended, so its RTP belongs to this SIM. */
     fun live(now: Long): Boolean = state == CallState.CALLING || state == CallState.RINGING || state == CallState.CONNECTED || now - updatedAt < LINGER_MS
 
@@ -134,12 +141,38 @@ data class VolteCall(
 }
 
 /**
+ * Whether the RTP reported with the SIM in [slot] is of its own call: the call its SIP told of ([calls]) is up or, with no
+ * SIP of any call heard (the app was started during one), the source counts RTP by SIM ([bySim]; Shannon's names none).
+ */
+fun ownsRtp(slot: Int, calls: Map<Int, VolteCall>, now: Long, bySim: Boolean): Boolean =
+    calls[slot]?.live(now) ?: (bySim && calls.values.none { it.live(now) })
+
+/** Whether the SIM in [slot] is in a call: by its SIP, or by RTP of its own in [diag] ([ownsRtp]). */
+fun inCall(slot: Int, calls: Map<Int, VolteCall>, diag: DiagStats?, now: Long, bySim: Boolean): Boolean =
+    calls[slot]?.live(now) == true || (diag?.rtpDown != null || diag?.rtpUp != null) && ownsRtp(slot, calls, now, bySim)
+
+/** The call's figures of these statistics alone; null without a call. */
+fun DiagStats.callAlone(): DiagStats? =
+    if (rtpDown == null && rtpUp == null && speech == null) null
+    else DiagStats(windowMs, emptyList(), rtpDown = rtpDown, rtpUp = rtpUp, speech = speech, callLink = callLink, ratesMeasured = ratesMeasured)
+
+/**
+ * A kept reading's statistics with the call of the SIM's reading [now]: a call over Wi-Fi goes on, and begins, without a
+ * serving cell, and the kept one may be over.
+ */
+fun DiagStats?.withCallOf(now: DiagStats?): DiagStats? =
+    if (this == null) now?.callAlone() else copy(rtpDown = now?.rtpDown, rtpUp = now?.rtpUp, speech = now?.speech, callLink = now?.callLink)
+
+/**
  * What a call runs over, from the best source there is: the modem's tag on its RTP ([rtp]: Qualcomm), the access its
  * SIP last named ([sip]), Android's IMS registration where that is over Wi-Fi or the other SIM ([registered]); else the
  * serving cell, an NR one (SA) for VoNR. LTE / NR from Android itself is not used ([ImsVoice.labelOn]).
  */
 fun callTechnology(rtp: ImsVoice?, sip: ImsVoice?, registered: ImsVoice?, nr: Boolean): ImsVoice =
     rtp ?: sip ?: registered?.takeIf { it == ImsVoice.WIFI || it == ImsVoice.CROSS_SIM } ?: if (nr) ImsVoice.NR else ImsVoice.LTE
+
+/** What carries the IMS call of a SIM without an LTE or NR cell: Wi-Fi, or the other SIM's data where Android [registered] it over that. */
+fun withoutCell(registered: ImsVoice?): ImsVoice = if (registered == ImsVoice.CROSS_SIM) ImsVoice.CROSS_SIM else ImsVoice.WIFI
 
 /**
  * The codec and rate of an RTP payload of [bytes] that holds one speech frame of [encoding] (the SDP's, "AMR-WB/16000"),
@@ -225,6 +258,15 @@ class SipText(text: String) {
     }?.substringAfter(':')?.trim()
 
     val callId: String? = header("Call-ID", "i")
+
+    private val cseq: Int? = header("CSeq")?.substringBefore(' ')?.toIntOrNull()
+
+    /**
+     * Whether an INVITE without a Call-ID ([up]: from the phone) begins another call than the one that is on
+     * ([connected]). The phone numbers its requests from 1 in each dialog; from the other side one within a call that is
+     * up is a change of that call.
+     */
+    fun opens(up: Boolean, connected: Boolean): Boolean = method == "INVITE" && if (up) cseq == 1 else !connected
 
     /** The CSeq method, i.e. what a response answers. */
     val cseqMethod: String? = header("CSeq")?.split(' ')?.getOrNull(1)
@@ -315,11 +357,15 @@ class VolteTracker(private val decode: (L3Message) -> AsnNode? = { null }) {
         if (message.layer == L3Layer.LTE_RRC || message.layer == L3Layer.NR_RRC) return onBearer(message)
         if (message.layer != L3Layer.SIP) return false
         val sip = SipText(String(message.pdu, Charsets.UTF_8))
-        val callId = sip.callId ?: return false
+        val callId = sip.callId
         val method = sip.method ?: sip.cseqMethod ?: return false
         if (method !in CALL_METHODS) return false
         val slot = message.sim - 1
-        val before = calls[slot]?.takeIf { it.callId == callId }
+        val before = calls[slot]?.takeIf {
+            it.callId == callId && (callId != null || !sip.opens(message.uplink == true, connected = it.state == CallState.CONNECTED))
+        }
+        // Without a Call-ID, what is not an INVITE's begins no call: it may be of a dialog long over.
+        if (before == null && callId == null && method != "INVITE") return false
         val start = before ?: VolteCall(callId, null, null, CallState.CALLING, false, emptyMap(), message.at, message.at)
         var state = start.state
         val status = sip.status

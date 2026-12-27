@@ -426,10 +426,16 @@ class SdmOlderInterfaceTest {
         assertEquals(NetworkMode.LTE_CA, released.mode)
         assertTrue(released.diag!!.nr.isEmpty())
 
-        // On ICD 9.00, 0xF2 126 and 141 are ignored.
-        val modern = sim(raw(900, 0x20, base))
-        assertEquals(NetworkMode.LTE_CA, modern.mode)
-        assertTrue(modern.diag!!.nr.isEmpty())
+        // On ICD 9.00, 0xF2 126 and 141 are ignored: with its list not sent yet the leg is known by its MAC and
+        // measurement alone, without the width of 141 and whatever 126 says of a release.
+        for (list in listOf(serving622, released622)) {
+            val modern = sim(raw(900, 0x20, base + (metric2(126) to item(list, age = 100))))
+            assertEquals(NetworkMode.NR_NSA, modern.mode)
+            assertNull(modern.cells.single { it.rat == Rat.NR }.bandwidthKhz)
+        }
+        val quiet = sim(raw(900, 0x20, base - metric(13)))
+        assertEquals(NetworkMode.LTE_CA, quiet.mode)
+        assertTrue(quiet.diag!!.nr.isEmpty())
     }
 
     @Test
@@ -643,6 +649,7 @@ class SdmOlderInterfaceTest {
     @Test
     fun gsmDedicatedChannelFromSignallingAndEdgeServing() {
         val state = SdmState()
+        var now = 1_000L
         fun rr(uplink: Boolean, vararg bytes: Int) {
             val payload = ByteArray(5 + bytes.size)
             payload[0] = 0x20 // KIND_GSM_RR
@@ -671,7 +678,7 @@ class SdmOlderInterfaceTest {
         }
         fun readGsm(serving: ByteArray): com.efira.app.modem.qc.GsmDedicatedChannel? {
             val items = mapOf(SdmRaw.key(0x03, 0x05) to item(serving, age = 10))
-            return (SdmDecode.reading(raw(900, 0x10, items), state) as Reading.Cells).snapshot.sims.single().diag!!.gsm!!.dedicated
+            return (SdmDecode.reading(SdmRaw(now, 900, raw(900, 0x10, items).sims), state) as Reading.Cells).snapshot.sims.single().diag!!.gsm!!.dedicated
         }
 
         // 1. Immediate Assignment (0x3F on CCCH): SDCCH/8 subchannel 3, TN 2, TSC 5, ARFCN 62 (non-hopping).
@@ -706,11 +713,14 @@ class SdmOlderInterfaceTest {
         assertEquals(0x41, tch.mode)
         assertEquals(4, tch.timingAdvance)
 
-        // Cipher Ind == 0 (CipherOff) overrides cipher to null.
-        assertNull(readGsm(edgeServing(chType = 1, chMode = 7, cipherInd = 0))!!.cipher)
+        // Byte 27 is 0 on ciphered channels too: the network's command stands.
+        assertEquals(2, readGsm(edgeServing(chType = 1, chMode = 7, cipherInd = 0))!!.cipher)
+        assertEquals(false, tch.cipherUnknown)
 
-        // 4. Channel Release (0x0D) clears OTA state; EDGE 0x05 bytes 22..24 act as fallback when mid-call.
+        // 4. Channel Release (0x0D) ends the state heard, for records after it; EDGE 0x05 bytes 22..24 act as fallback when mid-call.
         rr(false, 0x06, 0x0D, 0x00)
+        assertEquals(2, readGsm(edgeServing(chType = 1, chMode = 7, cipherInd = 0))!!.cipher)
+        now = 2_000
         // Fallback Channel Description: TCH/H subchannel 1 (kind=3), TN=5 -> 0x1D; TSC=2, non-hopping ARFCN=512 (0x200) -> 0x42, 0x00.
         val fb = readGsm(edgeServing(chType = 2, chMode = 1, cipherInd = 0, desc = intArrayOf(0x1D, 0x42, 0x00)))!!
         assertEquals(1, fb.type)
@@ -719,7 +729,36 @@ class SdmOlderInterfaceTest {
         assertEquals(2, fb.tsc)
         assertEquals(false, fb.hopping)
         assertEquals(512, fb.arfcn)
+        // Nothing was heard of this channel's ciphering: that is not «off».
         assertNull(fb.cipher)
+        assertEquals(true, fb.cipherUnknown)
+    }
+
+    /** A call on an Exynos 2200 (interface 7.00): the messages as the modem gave them, its byte 27 always 0. */
+    @Test
+    fun gsmCipheringIsWhatTheNetworkCommanded() {
+        val state = SdmState()
+        fun heard(at: Long, message: String) = SdmDecode.log(com.efira.app.modem.qc.QcLogRaw(1, at, 1, SdmRaw.signalCode(0x01, 0x03), hex(message)), state)
+        fun channel(at: Long, type: Int): com.efira.app.modem.qc.GsmDedicatedChannel? {
+            val b = ByteArray(36)
+            b[0] = 4; b[2] = 33; b[3] = 29; b[7] = 0x62; b[8] = 0xF2.toByte(); b[9] = 0x20; b[25] = 7; b[26] = type.toByte(); b[29] = 1
+            return (SdmDecode.reading(SdmRaw(at, 700, raw(700, 0x10, mapOf(SdmRaw.key(0x03, 0x05) to item(b, age = 0))).sims), state) as Reading.Cells).snapshot.sims.single().diag!!.gsm!!.dedicated
+        }
+        // Read from files, the messages of some seconds come before the records of those seconds.
+        heard(19_334, "20ff020300063517")
+        heard(20_536, "20ff022100062e0eb0f10505100000000000000000000001f000000fc06382030549070f25cc")
+        assertNull(channel(19_000, 0))
+        assertEquals(3, channel(20_000, 4)!!.cipher)
+        assertEquals(3, channel(21_000, 1)!!.cipher)
+        // Released, told ahead of a record from before it; the next connection starts without a word on ciphering.
+        heard(38_021, "20ff020400060d00c1")
+        assertEquals(3, channel(37_500, 1)!!.cipher)
+        assertEquals(true, channel(39_000, 1)!!.cipherUnknown)
+        // «No ciphering» commanded: off, and known to be.
+        heard(40_000, "20ff020300063510")
+        val off = channel(40_500, 1)!!
+        assertNull(off.cipher)
+        assertEquals(false, off.cipherUnknown)
     }
 
     @Test

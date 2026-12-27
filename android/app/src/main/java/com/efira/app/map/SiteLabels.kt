@@ -22,9 +22,15 @@ internal object SiteLabels {
         return rest.trimStart { !it.isLetterOrDigit() }.ifEmpty { text }
     }
 
-    fun short(names: List<String>): String = if (names.size == 1) line(names[0], SHORT) else lines(names, SHORT)
+    fun short(names: List<String>): String = names.map(::numbered).let { if (it.size == 1) line(it[0], SHORT) else lines(it, SHORT) }
 
     fun whole(names: List<String>): String = if (names.size == 1) whole(names[0]) else lines(names, LINE)
+
+    /**
+     * «eNB 100000 (19–24)», a mast with some of an eNB's cells, without the «eNB»: with it the line has no room for the
+     * number, and the cells alone are the same at every such eNB.
+     */
+    private fun numbered(name: String): String = name.replace(PART_OF_ENB, "$1$2")
 
     /** A line for each name; past [LINES] of them the last line counts the rest. */
     private fun lines(names: List<String>, room: Int): String {
@@ -126,6 +132,7 @@ internal object SiteLabels {
     private fun wide(text: String): Int = text.codePoints().map { if (it in 0x1100..0x115F || it in 0x2E80..0xD7A3 || it in 0xF900..0xFAFF || it in 0xFF00..0xFF60 || it >= 0x1F300) 2 else 1 }.sum()
 
     private val SPACES = Regex("\\s+")
+    private val PART_OF_ENB = Regex("^(~?)eNB (\\d+ \\(\\d+–\\d+\\))$")
 
     /** Of a shortened name: the most its first part is owed, and the end of a name without parts. */
     private const val HEAD = 6

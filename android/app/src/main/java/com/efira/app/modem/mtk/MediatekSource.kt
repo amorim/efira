@@ -1,7 +1,9 @@
 package com.efira.app.modem.mtk
 
 import android.content.Context
+import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.telephony.SubscriptionManager
 import com.efira.app.modem.AndroidSource
 import com.efira.app.modem.CellRole
@@ -9,6 +11,8 @@ import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
 import com.efira.app.modem.SimRadio
+import com.efira.app.modem.SimSlots
+import com.efira.app.modem.callAlone
 import com.efira.app.modem.ordered
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.Forcing
@@ -16,11 +20,15 @@ import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SourceKind
+import com.efira.app.modem.qc.HelperLink
 import com.efira.app.modem.qc.RootHelper
 import com.efira.app.modem.qc.hexToBytes
 import com.efira.app.modem.qc.soleNrBand
+import com.efira.app.modem.shizuku.ShellHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import org.json.JSONObject
@@ -49,6 +57,8 @@ data class MediatekStatus(
     val software: String = "",
     /** What startup did with the filters, in one line ("trace: 3 ranges, 3 set, 0 unanswered, 0 on; …"). */
     val start: String = "",
+    /** What startup is busy with until it is over ([started]), then its last step. */
+    val step: String = "",
     /** Frames and records split out of the log, and the distinct ICD logcodes kept. */
     val frames: Long = 0,
     val records: Long = 0,
@@ -63,7 +73,77 @@ data class MediatekStatus(
      * True if the modem's logging agent answered (Dimensity): its records and over-the-air messages come in the log.
      */
     val agent: Boolean = false,
-)
+    /** Without root and without the agent: the layout made of the modem's database ("making", "ready", "missing"), and why it is missing. */
+    val layout: String = "",
+    val layoutWhy: String = "",
+    /** Without root: the logger was asked for the log, and no file came; it warns the person first; its folder is closed to the shell user. */
+    val noFile: Boolean = false,
+    val asks: Boolean = false,
+    val closed: Boolean = false,
+    /** Without root: the folder of the logger's files. */
+    val folder: String = "",
+    /** Without root: the logger gives its memory out every 2.7 s, instead of a file that grows. */
+    val flushes: Boolean = false,
+) {
+    /** Whether the modem has the logging agent (Dimensity) or not (Helio); null until its log has told. */
+    val hasAgent: Boolean? get() = if (agent) true else if (classic) false else null
+}
+
+/**
+ * What the phone's logger gives the modem as its filter, without root (the helper's "filter"). The phone's own may leave
+ * records out; the app's is a file the user chooses once in the logger's settings, its contents the helper's.
+ */
+data class LogFilter(
+    val state: State,
+    /** The other file's name. */
+    val other: String = "",
+    /** Of a modem without the logging agent (Helio): the app's file orders engineering messages there. */
+    val classic: Boolean = false,
+) {
+    enum class State(val key: String) {
+        /** Not known, or the file to choose is not there yet. */
+        MAKING("making"),
+        /** The phone's own filter. */
+        PHONE("phone"),
+        OTHER("other"),
+        SETTING("setting"),
+        FULL("full"),
+        /** The modem did not take the app's: the phone's own set stays in force. */
+        SILENT("silent"),
+        /** This phone gives out nothing to begin the file with, or its logger can't be given one. */
+        UNABLE("unable"),
+        /** The helper is choosing it through the logger's Dynamic Settings. */
+        SELECTING("selecting"),
+        /** Nothing can be chosen, but a Helio can be given its order in one recording the logger asks the person about. */
+        ONCE("once"),
+        /** The logger asks about that recording. */
+        ASKING("asking"),
+    }
+
+    /** How NVRAM can be asked for without root (the helper's "nvram"). */
+    enum class Nvram(val key: String) {
+        NONE(""),
+        /** Over the app's filter, in force. */
+        FILTER("filter"),
+        /** In one recording into the logger's memory: the log pauses for some seconds each time. */
+        MEMORY("memory");
+
+        companion object {
+            fun of(key: String): Nvram = entries.firstOrNull { it.key == key } ?: NONE
+        }
+    }
+
+    /** The app's file is there and could be chosen. */
+    val choosable: Boolean get() = state == State.PHONE || state == State.OTHER
+    /** The person can do something for more records. */
+    val offered: Boolean get() = choosable || state == State.ONCE || state == State.ASKING
+
+    companion object {
+        fun of(key: String, other: String, classic: Boolean = false): LogFilter = State.entries.firstOrNull { it.key == key }.let { state ->
+            LogFilter(state ?: State.MAKING, if (state == State.OTHER) other else "", classic)
+        }
+    }
+}
 
 /**
  * A phone with a MediaTek modem (Dimensity, Helio), read with root. On Helio the helper first uses MediaTek's own
@@ -82,8 +162,14 @@ data class MediatekStatus(
  *
  * [readings] throws [com.efira.app.modem.qc.RootFailure] when there is no root or the helper cannot start.
  */
-class MediatekSource(private val context: Context, private val android: AndroidSource, private val rawDiag: () -> Int = { 0 }) {
-    private val helper = RootHelper(
+class MediatekSource internal constructor(
+    private val context: Context,
+    private val android: AndroidSource,
+    private val rawDiag: () -> Int = { 0 },
+    /** Without root: the helper as the shell user, reading the files of the phone's logger ([overShell]). */
+    private val shell: ShellHelper? = null,
+) {
+    private val helper: HelperLink = shell ?: RootHelper(
         context,
         asset = if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) "modem/efira-mtkd-arm" else "modem/efira-mtkd",
         process = "efira-mtkd",
@@ -117,25 +203,25 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         poll()
         ModemJournal.add("MediaTek: AT ${atPath.ifEmpty { "none" }}, the modem log is being started")
         try {
-            // A Pixel: its modem log is unknown. If none is found, readings are Android's (plus Shizuku's, which has
-            // more) and root only drives forcing.
-            if (onTensor()) {
+            // A Pixel may have no modem log: readings are then Android's (plus Shizuku's, which has more) and root only
+            // drives forcing. Only a startup that is over tells: a slow one (it waits up to a minute for the helper
+            // before it) goes on beside Android's readings, as the helper would exit if nobody asked it meanwhile.
+            val pixel = onTensor()
+            if (pixel) {
                 val until = System.currentTimeMillis() + TENSOR_LOG_MS
-                while (status?.started != true && System.currentTimeMillis() < until) {
+                while (logStart(status) == LogStart.OPENING && System.currentTimeMillis() < until) {
                     kotlinx.coroutines.delay(300)
                     poll()
                 }
-                status?.takeIf { it.mode == "none" }?.let { none ->
-                    heldOnly = atPath.isNotEmpty()
-                    throw com.efira.app.modem.qc.RootFailure(
-                        com.efira.app.modem.qc.RootFailure.Reason.NO_HELPER,
-                        "a Pixel's MediaTek modem: ${none.error.ifEmpty { "no modem log" }}" + if (heldOnly) "; Forcing through $atPath" else "",
-                    )
+                heldWithoutLog()?.let { throw it }
+                if (logStart(status) == LogStart.OPENING) {
+                    ModemJournal.add("MediaTek: the modem log is still being started (${status?.step.orEmpty().ifEmpty { "no answer" }}); Android's readings meanwhile")
                 }
             }
             android.readings(intervalMs).collect { reading ->
                 // Polled every round: keeps the helper alive (it exits once nobody asks) and the status current.
                 poll()
+                if (pixel) heldWithoutLog()?.let { throw it }
                 // The raw stream, whichever way the helper reads the modem (the agent, md_monitor, the classic trace).
                 runCatching {
                     val level = rawDiag()
@@ -157,10 +243,212 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         }
     }.flowOn(Dispatchers.IO)
 
+    // ── Without root: the files of the phone's logger ──
+
+    /** How reading the logger's files goes. */
+    sealed interface LogState {
+        data object Off : LogState
+        /** Wanted, but Shizuku is not running or has not allowed the app. */
+        data object NoShizuku : LogState
+        data object Starting : LogState
+        /** The layout of a modem without the agent is being made (once per firmware). */
+        data object Preparing : LogState
+        data object Reading : LogState
+        /** The logger was asked and records nothing; its file is still waited for. */
+        data object NoFile : LogState
+        /** The same, with the modem off. */
+        data object Airplane : LogState
+        /** The logger warns the person on the screen and waits for the answer. */
+        data object Asks : LogState
+        /** This firmware keeps the logger's folder closed to the shell user. */
+        data object Closed : LogState
+        /** The logger's app is turned off, or removed for this user. */
+        data class NoLogger(val removed: Boolean) : LogState
+        class Problem(val why: String) : LogState
+    }
+
+    private val log = MutableStateFlow<LogState>(LogState.Off)
+    val logState: StateFlow<LogState> get() = log
+
+    private val filter = MutableStateFlow(LogFilter(LogFilter.State.MAKING))
+    /** The logger's filter as last told; kept while the log starts over. */
+    val filterState: StateFlow<LogFilter> get() = filter
+    private val nvram = MutableStateFlow(LogFilter.Nvram.NONE)
+    val nvramWay: StateFlow<LogFilter.Nvram> get() = nvram
+
+    /** The readings are the modem's own, out of the logger's files. */
+    val readsLog: Boolean get() = log.value == LogState.Reading
+
+    /** The helper's start the state kept here belongs to; when the next one may be tried (elapsed ms). */
+    private var startSeen = 0
+    private var startedAt = 0L
+    private var againAt = 0L
+    /** When the logger was last asked anew (elapsed ms): the helper says "no file" of the time before for a moment. */
+    @Volatile
+    private var askedAt = 0L
+
+    /** This helper's log had the modem's records: a pause in them is no sign of a modem without. */
+    private var recordsCame = false
+
+    /**
+     * [base] (Android's readings) with the modem's own figures while [wanted], as root gives them ([readings]); passed on
+     * unchanged until they come and whenever they don't. Where the log comes in batches ([LogBatches]), one that is there
+     * before the next of [base]'s readings, [rateMs] apart, is not left to wait for it: the last is given again with it.
+     */
+    fun overShell(base: Flow<Reading>, rateMs: () -> Long = { 1_000 }, allowed: () -> Boolean, wanted: () -> Boolean): Flow<Reading> = flow {
+        readingSince = System.currentTimeMillis()
+        pastStepMs = rateMs
+        try {
+            base.collect { reading ->
+                when {
+                    !wanted() -> {
+                        if (log.value != LogState.Off) helper.stop()
+                        againAt = 0
+                        log.value = LogState.Off
+                        filter.value = LogFilter(LogFilter.State.MAKING)
+                        nvram.value = LogFilter.Nvram.NONE
+                        emit(reading)
+                    }
+                    !allowed() -> {
+                        log.value = LogState.NoShizuku
+                        emit(reading)
+                    }
+                    else -> {
+                        fun round(on: Reading) = runCatching { logRound(on) }.getOrElse { if (it is kotlinx.coroutines.CancellationException) throw it else on }
+                        emit(round(reading))
+                        if (reading is Reading.Cells && log.value == LogState.Reading && status?.flushes == true) {
+                            val left = rateMs() - (System.currentTimeMillis() - reading.snapshot.takenAt) - ROUND_END_MS
+                            if (runCatching { batches.comes(left) }.getOrDefault(false)) emit(round(reading.copy(snapshot = reading.snapshot.copy(takenAt = System.currentTimeMillis()))))
+                        }
+                    }
+                }
+            }
+        } finally {
+            // The helper stays a little, for a reading that begins again soon, then leaves and stops the logger.
+            log.value = LogState.Off
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun logRound(reading: Reading): Reading {
+        val link = shell ?: return reading
+        val now = SystemClock.elapsedRealtime()
+        if (!link.running) {
+            val presence = MtkLogger.app(context)?.second
+            if (presence != null && presence != MtkLogger.Presence.HERE) {
+                val gone = LogState.NoLogger(removed = presence == MtkLogger.Presence.REMOVED)
+                if (log.value != gone) ModemJournal.add("MediaTek: the phone's logger is ${presence.name.lowercase()}")
+                log.value = gone
+                againAt = 0
+                return reading
+            }
+            if (now < againAt) {
+                // Nothing is read between a helper that ended and the next one.
+                if (log.value !is LogState.Problem && log.value != LogState.Closed) log.value = LogState.Starting
+                return reading
+            }
+            againAt = now + LOG_AGAIN_MS
+            log.value = LogState.Starting
+            try {
+                link.ensure()
+            } catch (failure: IOException) {
+                return logProblem(failure.message ?: "the helper did not start", reading)
+            }
+        }
+        if (link.starts != startSeen) {
+            startSeen = link.starts
+            startedAt = now
+            recordsCame = false
+            // A new helper counts from the beginning.
+            otaSince = 0
+            eventsSince = 0
+            combosSince = 0
+            batches.forget()
+            startSaid = ""
+            flowing = null
+            log.value = LogState.Starting
+            askedAt = 0
+            ModemJournal.add("MediaTek: the phone's logger is asked for the modem log, as the shell user: ${MtkLogger.describe(context)}")
+        }
+        poll()
+        val told = status ?: return reading
+        val classicFlows = told.classic && told.ageMs in 0..QUIET_MS
+        recordsCame = recordsCame || told.agent || classicFlows
+        if (!told.agent && !classicFlows) {
+            when {
+                // That stays so on this firmware: not asked again until the reading is turned on anew.
+                told.closed -> {
+                    quiet(LogState.Closed, told)
+                    againAt = Long.MAX_VALUE
+                    link.stop()
+                }
+                told.asks -> quiet(LogState.Asks, told)
+                told.noFile && askedAt > 0 && now - askedAt < ASKED_ANEW_MS -> log.value = LogState.Starting
+                told.noFile && MtkLogger.airplane(context) -> quiet(LogState.Airplane, told)
+                // The modem is on again: the logger, which did not start without it, now can.
+                told.noFile && log.value == LogState.Airplane -> { log.value = LogState.NoFile; askLogger() }
+                told.noFile -> quiet(LogState.NoFile, told)
+                told.error.isNotEmpty() -> logProblem(told.error, reading)
+                told.layout == "making" -> log.value = LogState.Preparing
+                // A log without the agent's records, and nothing that describes the ones it has.
+                !recordsCame && (told.layout == "missing" || told.bytes > LOG_ENOUGH_BYTES && now - startedAt > LOG_AGAIN_MS) -> {
+                    logProblem("this modem's log needs root" + if (told.layoutWhy.isEmpty()) "" else ": ${told.layoutWhy}", reading)
+                    againAt = Long.MAX_VALUE
+                    link.stop()
+                }
+                log.value !is LogState.Problem -> log.value = LogState.Starting
+            }
+            return reading
+        }
+        log.value = LogState.Reading
+        runCatching {
+            val level = rawDiag()
+            rawStream.pull(helper, level > 0, all = level >= 2, sink = onDiag)
+        }
+        val tagged = if (reading is Reading.Cells) reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.MEDIATEK)) else reading
+        return if (told.agent) agentRound(tagged) else classicRound(tagged)
+    }
+
+    /** Nothing is read, and the person can do something about it or should know why. */
+    private fun quiet(state: LogState, told: MediatekStatus) {
+        if (log.value != state) ModemJournal.add("MediaTek: no log ($state) · ${told.start}")
+        log.value = state
+    }
+
+    private fun logProblem(why: String, reading: Reading): Reading {
+        if ((log.value as? LogState.Problem)?.why != why) ModemJournal.add("MediaTek: the logger's files are not read: $why")
+        log.value = LogState.Problem(why)
+        return reading
+    }
+
+    /** Something was done about a silent logger (its app opened): it is asked for the log once more, by the helper, which goes on while this app is behind. */
+    fun askLogger() {
+        if (log.value != LogState.NoFile) return
+        askedAt = SystemClock.elapsedRealtime()
+        Thread { runCatching { request(JSONObject().put("cmd", "log_start")) } }.start()
+    }
+
+    /** The engineering messages are ordered in a recording of their own ([LogFilter.State.ONCE]); the logger asks about it first. */
+    fun orderReports() {
+        if (filter.value.state != LogFilter.State.ONCE) return
+        filter.value = filter.value.copy(state = LogFilter.State.ASKING)
+        ModemJournal.add("MediaTek: the modem's reports are being ordered in a log on the public storage")
+        Thread { runCatching { request(JSONObject().put("cmd", "order_start")) } }.start()
+    }
+
     /** Root reaches this modem's AT channel but no log (a Pixel): readings come without root, forcing with it. */
     @Volatile
     var heldOnly = false
         private set
+
+    /** Why root reads nothing on a Pixel once the helper's startup ended without a log ([heldOnly] is set); else null. */
+    private fun heldWithoutLog(): com.efira.app.modem.qc.RootFailure? {
+        val now = status?.takeIf { logStart(it) == LogStart.NONE } ?: return null
+        heldOnly = atPath.isNotEmpty()
+        return com.efira.app.modem.qc.RootFailure(
+            com.efira.app.modem.qc.RootFailure.Reason.NO_HELPER,
+            "a Pixel's MediaTek modem: ${now.error.ifEmpty { "no modem log" }}" + if (heldOnly) "; Forcing through $atPath" else "",
+        )
+    }
 
     fun shutdown() {
         Thread { runCatching { synchronized(helper) { helper.stop() } } }.start()
@@ -176,7 +464,30 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         }
     }
 
-    // ── The modem's own messages (Helio: md_monitor, else the classic trace), read by md1_mdmlayout ──
+    // ── The modem's own messages (Helio: md_monitor, else the classic trace), read by md1_mdmlayout; without root, by what
+    // the helper makes of the modem's database beside the logger's files ──
+
+    /** The band combinations the modem's log is searched for (agent's log), with where they go. */
+    @Volatile
+    var combos: MtkComboLists? = null
+    private var combosSince = 0L
+
+    /** Takes what the helper kept of the modem's combination lists; a build of them is a few answers long. */
+    private fun agentCombos() {
+        val lists = combos ?: return
+        val format = lists.format ?: return
+        val ask = JSONObject().put("cmd", "combos").put("dhl", format.dhl).put("messages", org.json.JSONArray(format.lte.map { it.number }))
+        if (format.hasNr) ask.put("module", format.nrModules[0]).put("traces", org.json.JSONArray(format.traces.map { it.number }))
+        val raws = ArrayList<MtkCombos.Raw>()
+        for (part in 0 until COMBO_PARTS) {
+            val reply = request(ask.put("since", combosSince))
+            val messages = reply.optJSONArray("msgs") ?: break
+            combosSince = reply.optLong("last", combosSince)
+            for (index in 0 until messages.length()) messages.optJSONObject(index)?.let { raws += MtkCombos.Raw(it.optLong("t"), hexToBytes(it.optString("hex"))) }
+            if (!reply.optBoolean("more")) break
+        }
+        if (raws.isNotEmpty()) lists.on(raws)
+    }
 
     /** Raw signalling and random access, passed on like the other root sources' (ModemMonitor's log). */
     @Volatile
@@ -193,10 +504,11 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** The source modules seen in each trace and message family, for a layout that doesn't list SIM 2's. */
     private val familyModules = HashMap<String, HashSet<Int>>()
 
-    /**
-     * Recent messages (code, content) → time: two traces of one message (ERRC_RRC_SIB1, ERRC_SYS_SIB1_PEER) go once.
-     */
+    /** Recent broadcast messages of the agent (code, content) → time: they may come as two traces. */
     private val lately = LinkedHashMap<Pair<Int, Int>, Long>()
+
+    /** The same for the classic trace's messages. */
+    private val repeats = MtkSignal.Repeats()
 
     /** Each SIM's random access as its steps come, and the TA its last answer gave (cell → TA). */
     private val accesses = HashMap<Int, MtkRach.Builder>()
@@ -242,6 +554,14 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             layoutLoading = true
             Thread {
                 val started = System.nanoTime()
+                if (shell != null && classic) {
+                    layout = runCatching { MtkLayout.parse(told("layout").inputStream().bufferedReader(Charsets.ISO_8859_1).lineSequence()) }.getOrNull()?.takeIf { it.ota.isNotEmpty() }?.also {
+                        ModemJournal.add("MediaTek: the layout out of the modem's database read in ${(System.nanoTime() - started) / 1_000_000} ms")
+                    }
+                    layoutTried = true
+                    layoutLoading = false
+                    return@Thread
+                }
                 val extract = java.io.File(context.filesDir, "modem/md1_mdmlayout.app.txt")
                 val whole = java.io.File(context.filesDir, "modem/md1_mdmlayout.bin")
                 val file = when {
@@ -259,28 +579,54 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         return null
     }
 
+    /** The bytes the helper answers [command] with. */
+    private fun told(command: String): ByteArray = requestBytes(JSONObject().put("cmd", command)).second
+
+    /** A reply line followed by as many bytes as its "bytes" says; a helper that exited meanwhile is started again. */
+    private fun requestBytes(body: JSONObject): Pair<JSONObject, ByteArray> = synchronized(helper) {
+        try {
+            helper.requestBytes(body)
+        } catch (_: IOException) {
+            helper.ensure()
+            helper.requestBytes(body)
+        }
+    }
+
     /**
      * A modem with the logging agent (Dimensity): its over-the-air messages, and cells as its physical layer and RRC
      * report them ([withRecords]).
      */
     private fun agentRound(reading: Reading): Reading {
-        runCatching { agentSignalling() }
-        runCatching { agentEvents() }
+        // Asked for one after the other but made in the same stretch of time: they go into the log by when each was made.
+        val told = ArrayList<QcLogRaw>()
+        runCatching { agentSignalling(told) }
+        runCatching { agentEvents(told) }
+        runCatching { agentCombos() }
+        if (told.isNotEmpty()) onLogs?.invoke(told.sortedBy { it.at })
         if (reading !is Reading.Cells || reading.snapshot.sims.isEmpty()) return reading
         val speech = layout?.let { l -> l.idOf(MtkCall.SPEECH)?.let { id -> id to l.message(id)!! } }
         // The registered cell's, GSM, 3G and C2K engineering messages: the last of each, as the modem sent them (by
         // layout, else MtkEmFallback).
         val gsmMessages = layout?.let { l -> (MtkGsm.MESSAGES + MtkWcdma.MESSAGES + MtkCdma.MESSAGES + MtkPlaces.MESSAGE).mapNotNull { name -> l.idOf(name)?.let { it to l.message(it)!! } }.toMap() }.orEmpty()
         val codes = MtkNr.CODES + MtkLte.CODES + listOfNotNull(speech?.first) + gsmMessages.keys
-        val reply = request(
-            JSONObject().put("cmd", "records")
-                .put("codes", org.json.JSONArray(codes))
-                .put("em", org.json.JSONArray(MtkEmFallback.RECORD_EM_INFOS)),
-        )
+        val ask = JSONObject().put("cmd", "records")
+            .put("codes", org.json.JSONArray(codes))
+            .put("em", org.json.JSONArray(MtkEmFallback.RECORD_EM_INFOS))
+        fun cells(of: Reading.Cells, reply: JSONObject) = cellsOf(of, reply, speech, gsmMessages)
+        if (status?.flushes == true) return batches.round(reading, ask, ::cells)
+        batches.forget()
+        return cells(reading, request(ask))
+    }
+
+    private var pastStepMs: () -> Long = { 1_000 }
+    private val batches = LogBatches(::request) { pastStepMs() }
+
+    /** [reading] with the cells as the records in [reply] have them. */
+    private fun cellsOf(reading: Reading.Cells, reply: JSONObject, speech: Pair<Int, MtkLayout.Message>?, gsmMessages: Map<Int, MtkLayout.Message>): Reading.Cells {
         val list = reply.optJSONArray("records") ?: return reading
         val gsm = HashMap<Int, HashMap<String, Pair<MtkLayout.Message, ByteArray>>>()
         val selectedAt = HashMap<Int, Long>()
-        val now = System.currentTimeMillis()
+        val now = LogBatches.momentOf(reply)
         fun known(bytes: ByteArray): MtkLayout.Message? {
             if (bytes.size < 28) return null
             val msgId = MtkSignal.u32(bytes, 20).toInt()
@@ -326,7 +672,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         for ((sim, at) in selectedAt) gsm[sim]?.let { selections.getOrPut(sim) { MtkGsm.Selected() }.check(it, at) }
         for (record in records) stacks.measured(record.protocol, record.code)
         val cells = withRecords(reading, records, nrAdvance, timingAdvance, heard, stacksFromZero, ims, calls, now, measured = measurings, legEnded = legEnded, identities = identities)
-        return placed(withCdma(withWcdma(withGsm(cells, gsm, calls, now), gsm, calls, now), gsm, calls, now))
+        return placed(withCalls(withCdma(withWcdma(withGsm(cells, gsm, calls, now), gsm, calls, now), gsm, calls, now), calls, now))
     }
 
     /** [reading] with the serving cells that have no identity named by NAS ([places]). */
@@ -348,9 +694,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** True if the modem passes NR paging messages themselves: its paging events are then skipped. */
     private var nrPagingTraced = false
 
-    /** The agent's over-the-air messages since the last round (MtkSignal.OTA). */
-    private fun agentSignalling() {
-        val listener = onLogs ?: return
+    /** The agent's over-the-air messages since the last round (MtkSignal.OTA), added to [into]. */
+    private fun agentSignalling(into: MutableList<QcLogRaw>) {
+        if (onLogs == null) return
         // Channel numbers are per modem build: its layout gives them, read shortly (the helper keeps the messages).
         val layout = layout()
         if (layout == null && !layoutTried) return
@@ -365,13 +711,14 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             val item = messages.optJSONObject(index) ?: continue
             if (item.optLong("t") < readingSince - BACKLOG_MS) continue
             val channel = item.optInt("ch")
-            val id = MtkSignal.channel(channel, layout?.channels?.get(channel)) ?: continue
+            val names = if (layout != null) layout.channels[channel] else MtkSignal.namesOf(channel, status?.software.orEmpty())
+            val id = MtkSignal.channel(channel, names) ?: continue
             val pdu = runCatching { hexToBytes(item.optString("hex")) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
             val before = runCatching { hexToBytes(item.optString("pre")) }.getOrNull() ?: ByteArray(0)
             val payload = MtkSignal.otaPayload(id, before, pdu)
             // A fragment that can't be decoded (a GSM RR message cut to its header) is dropped.
             val told = MtkSignal.log(QcLogRaw(0, 0, 1, MtkSignal.OTA, payload)) ?: continue
-            val sim = agentSim(id, item.optInt("mod"))
+            val sim = agentSim(id, item.optLong("id"), item.optInt("mod"))
             // The end of an NR leg beside LTE, as signalled: the connection released, the secondary group failed.
             if (told.layer == com.efira.app.modem.qc.L3Layer.LTE_RRC && told.name in LEG_ENDS) legEnded[sim] = maxOf(legEnded[sim] ?: 0, item.optLong("t"))
             if (told.layer == com.efira.app.modem.qc.L3Layer.NR_RRC && told.channel == "PCCH") nrPagingTraced = true
@@ -386,7 +733,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             }
             fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), sim, MtkSignal.OTA, payload)
         }
-        if (fresh.isNotEmpty()) listener(fresh)
+        into += fresh
     }
 
     /** When each SIM's (1, 2) NR leg was last ended by the modem's signalling (wall ms; [LEG_ENDS], withModemLeg). */
@@ -413,7 +760,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     private val selections = HashMap<Int, MtkGsm.Selected>()
 
     /** Records handled one by one as they pass: random access (MtkAccess) as RACH logs, SIP and NR paging as signalling. */
-    private fun agentEvents() {
+    private fun agentEvents(into: MutableList<QcLogRaw>) {
         val sip = layout?.let { l -> l.idOf(MtkSignal.SIP_MESSAGE)?.let { id -> id to l.message(id)!! } }
         val registrations = layout?.let { l -> MtkDebug.Ims.MESSAGES.mapNotNull { name -> l.idOf(name)?.let { it to l.message(it)!! } }.toMap() }.orEmpty()
         if (registrations.isNotEmpty()) earlierRegistration(registrations)
@@ -468,10 +815,11 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             }
             for ((code, json) in agentAccesses.getOrPut(sim) { MtkAccess() }.on(record.code, record.body)) fresh += rachLog(sim, item.optLong("t"), code, json)
         }
-        if (fresh.isNotEmpty()) onLogs?.invoke(fresh)
+        into += fresh
         // A call's packets as the helper counts them (bytes the modem's own events don't report during the call).
-        val now = System.currentTimeMillis()
-        val counted = runCatching { MtkCall.countedOf(request(JSONObject().put("cmd", "rtp"))) }.getOrDefault(emptyMap())
+        val told = runCatching { request(JSONObject().put("cmd", "rtp")) }.getOrNull() ?: JSONObject()
+        val now = LogBatches.momentOf(told)
+        val counted = runCatching { MtkCall.countedOf(told) }.getOrDefault(emptyMap())
         for ((stack, streams) in counted) call(if (MtkNr.slotOf(stack, stacksFromZero) == 1) 2 else 1).counted(streams, now)
         for ((sim, call) in calls) if (counted.none { (stack, _) -> (if (MtkNr.slotOf(stack, stacksFromZero) == 1) 2 else 1) == sim }) call.counted(emptyList(), now)
     }
@@ -513,12 +861,13 @@ class MediatekSource(private val context: Context, private val android: AndroidS
      */
     private fun earlierRegistration(registrations: Map<Int, MtkLayout.Message>) {
         if (earlierRegistrationRead) return
-        val list = request(JSONObject().put("cmd", "records").put("codes", org.json.JSONArray(registrations.keys))).optJSONArray("records") ?: return
+        val reply = request(JSONObject().put("cmd", "records").put("codes", org.json.JSONArray(registrations.keys)))
+        val list = reply.optJSONArray("records") ?: return
         earlierRegistrationRead = true
         for (k in 0 until list.length()) {
             val item = list.optJSONObject(k) ?: continue
             val bytes = runCatching { hexToBytes(item.optString("hex")) }.getOrNull() ?: continue
-            if (bytes.firstOrNull()?.toInt() == EM_RECORD) registration(registrations, bytes, System.currentTimeMillis() - item.optLong("age"))
+            if (bytes.firstOrNull()?.toInt() == EM_RECORD) registration(registrations, bytes, LogBatches.momentOf(reply) - item.optLong("age"))
         }
     }
 
@@ -527,10 +876,13 @@ class MediatekSource(private val context: Context, private val android: AndroidS
      */
     private val nrAdvance = HashMap<Int, Pair<Int?, Int>>()
 
-    /** 1 or 2: the SIM a message of OTA [id] from source module [module] serves, by the modem's own list if any. */
-    private fun agentSim(id: Int, module: Int): Int {
+    /**
+     * 1 or 2: the SIM a message of OTA [id] from source module [module] serves, by the modem's own list if any, else by
+     * the number of its trace ([trace], [MtkSignal.simOfTrace]).
+     */
+    private fun agentSim(id: Int, trace: Long, module: Int): Int {
         layout()?.takeIf { it.knowsSims }?.let { return it.simOf(module) }
-        return simOfFamily("OTA ${id / 100}", module)
+        return MtkSignal.simOfTrace(trace, module) ?: simOfFamily("OTA ${id / 100}", module)
     }
 
     private fun classicRound(reading: Reading): Reading {
@@ -546,7 +898,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         val got = HashMap<Int, HashMap<String, ByteArray>>()
         val whole = HashSet<Pair<Int, String>>()
         val selectedAt = HashMap<Int, Long>()
-        val now = System.currentTimeMillis()
+        val now = LogBatches.momentOf(reply)
         for (index in 0 until list.length()) {
             val item = list.optJSONObject(index) ?: continue
             val name = names[item.optInt("m")] ?: continue
@@ -576,14 +928,14 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             got.getOrPut(sim) { HashMap() }[name] = bytes
             if (name == MtkGsm.CELL_SELECT) selectedAt[sim] = now - item.optLong("age")
         }
-        if (got.isEmpty()) return placed(reading)
+        if (got.isEmpty()) return placed(withCalls(reading, calls, now))
         // 2G, 3G and C2K by the same layout, like the agent's (withGsm, withWcdma, withCdma).
         val legacy = got.mapValues { (_, mine) ->
             mine.filterKeys { it in MtkGsm.MESSAGES || it in MtkWcdma.MESSAGES || it in MtkCdma.MESSAGES }
                 .mapNotNull { (name, bytes) -> layout.idOf(name)?.let(layout::message)?.let { name to (it to bytes) } }.toMap(HashMap())
         }
         for ((sim, at) in selectedAt) legacy[sim]?.let { selections.getOrPut(sim) { MtkGsm.Selected() }.check(it, at) }
-        return placed(withCdma(withWcdma(withGsm(withEm(reading, layout, got, timingAdvance), legacy, calls, now), legacy, calls, now), legacy, calls, now))
+        return placed(withCalls(withCdma(withWcdma(withGsm(withEm(reading, layout, got, timingAdvance), legacy, calls, now), legacy, calls, now), legacy, calls, now), calls, now))
     }
 
     /**
@@ -598,8 +950,6 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         val reply = runCatching { request(JSONObject().put("cmd", "ota").put("since", otaSince)) }.getOrNull() ?: return
         val messages = reply.optJSONArray("msgs") ?: return
         val fresh = ArrayList<QcLogRaw>()
-        val now = System.currentTimeMillis()
-        lately.entries.removeAll { now - it.value > DUPLICATE_MS }
         var skipped = 0
         for (index in 0 until messages.length()) {
             val item = messages.optJSONObject(index) ?: continue
@@ -618,9 +968,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 continue
             }
             val code = MtkSignal.code(name) ?: continue
-            val key = code to pdu.contentHashCode()
-            if (key in lately) continue
-            lately[key] = now
+            if (repeats.again(name, code, pdu, item.optLong("t"))) continue
             val sim = simOf(layout, name.split('_').take(2).joinToString("_"), item.optInt("mod"))
             fresh += QcLogRaw(item.optLong("n"), item.optLong("t"), sim, code, pdu)
         }
@@ -681,9 +1029,15 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             started = reply.optBoolean("started"),
             // The helper names them in the answer's order, but the software comes first there ("MOLY.NR15…", then "MT6853").
             hardware = reply.optString("sw").trim(), software = reply.optString("hw").trim(),
-            start = reply.optString("start"), frames = reply.optLong("frames"), records = reply.optLong("records"), codes = reply.optInt("codes"),
+            start = reply.optString("start"), step = reply.optString("step"), frames = reply.optLong("frames"), records = reply.optLong("records"), codes = reply.optInt("codes"),
             types = types, classic = classic, signalling = reply.optLong("ota"), engineering = reply.optLong("em"), agent = reply.optBoolean("agent"),
+            layout = reply.optString("layout"), layoutWhy = reply.optString("layout_why"),
+            noFile = reply.optBoolean("no_file"), asks = reply.optBoolean("asks"), closed = reply.optBoolean("closed"), folder = reply.optString("folder"), flushes = reply.optBoolean("pls"),
         )
+        if (shell != null) {
+            filter.value = LogFilter.of(reply.optString("filter"), reply.optString("filter_name"), classic)
+            nvram.value = LogFilter.Nvram.of(reply.optString("nvram"))
+        }
         status?.let(::journal)
     }
 
@@ -700,7 +1054,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     private fun journal(now: MediatekStatus) {
         if (!now.started) return
         val said = listOfNotNull(
-            "MediaTek: log ${now.mode}" + if (now.agent) ", the modem's agent answers" else "",
+            "MediaTek: log ${now.mode}" + if (now.agent && shell == null) ", the modem's agent answers" else "",
             listOf(now.software, now.hardware).filter { it.isNotEmpty() }.joinToString(" ").ifEmpty { null },
             now.start.ifEmpty { null },
             now.logger.joinToString(", ") { (command, answer) -> if (answer.startsWith("$command,")) answer else "$command: $answer" }.ifEmpty { null }?.let { "logger: $it" },
@@ -745,7 +1099,13 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     /** The helper's own account of itself as JSON, for the debug archive. */
     fun stateJson(): String? = runCatching {
         val version = request(JSONObject().put("cmd", "version"))
-        val state = request(JSONObject().put("cmd", "state"))
+        var state = request(JSONObject().put("cmd", "state"))
+        // Given up on, the helper has exited and is started by this request: its startup is what the archive is for.
+        val until = System.currentTimeMillis() + TENSOR_LOG_MS
+        while (heldOnly && !state.optBoolean("started") && System.currentTimeMillis() < until) {
+            Thread.sleep(300)
+            state = request(JSONObject().put("cmd", "state"))
+        }
         // "rtp": the call's counted packets, and the last such record whole, to verify the count against.
         val rtp = runCatching { request(JSONObject().put("cmd", "rtp")) }.getOrNull()
         JSONObject().put("version", version).put("state", state).put("rtp", rtp ?: JSONObject.NULL).put("props", props()).toString(2)
@@ -771,8 +1131,16 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     // ── NVRAM (MtkNvram) ──
 
-    /** The modem's database, restored by the helper beside itself from the modem's partition. */
+    /**
+     * The modem's database, restored by the helper beside itself from the modem's partition; without root a copy of the one
+     * the phone's logger leaves beside its log.
+     */
     fun database(): java.io.File {
+        if (shell != null) {
+            val bytes = told("database")
+            if (bytes.isEmpty()) throw IOException("the phone's logger left no modem database beside its log")
+            return java.io.File(context.filesDir, "modem/md1_mddb.edb").apply { parentFile?.mkdirs(); writeBytes(bytes) }
+        }
         val reply = request(JSONObject().put("cmd", "mddb"))
         if (!reply.optBoolean("ok")) throw IOException(reply.optString("error").ifEmpty { "no database" })
         return java.io.File(reply.getString("path"))
@@ -797,12 +1165,20 @@ class MediatekSource(private val context: Context, private val android: AndroidS
     // ── Forcing ──
 
     /** The modem's own commands through the helper's AT channel (MediatekForcing). */
-    private val forcing by lazy { MediatekForcing(if (onTensor()) TensorBands(::at, KeptMasks(context), ::subscription) else null, ::at) }
+    private val forcing by lazy {
+        val masks = KeptMasks(context)
+        MediatekForcing(if (onTensor()) TensorBands(::at, masks, { subscription(mainSlot()) }) else null, masks, { subscription(mainSlot()) }, ::at)
+    }
 
     /** The same for the other SIM's side, with the channel switched to it for each command. */
-    private val otherForcing by lazy { MediatekForcing { command -> at(command, 1) } }
+    private val otherForcing by lazy {
+        val masks = KeptMasks(context)
+        val other = { command: String -> at(command, 1) }
+        val sim = { subscription(1 - mainSlot()) }
+        MediatekForcing(if (onTensor()) TensorBands(other, masks, sim) else null, masks, sim, other)
+    }
 
-    /** The masks a Pixel's modem had before the app's first change (TensorBands), kept until restored. */
+    /** What the modem had before the app's first change, kept until restored. */
     private class KeptMasks(context: Context) : TensorBands.Kept {
         private val prefs = context.getSharedPreferences("mtk_masks", Context.MODE_PRIVATE)
         override fun get(key: String): String? = prefs.getString(key, null)
@@ -813,21 +1189,21 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         }
     }
 
-    /** The SIM the AT channel serves, which names the kept masks. */
-    private fun subscription(): String =
-        if (Build.VERSION.SDK_INT >= 34) runCatching { "sub" + SubscriptionManager.getSubscriptionId(mainSlot()) }.getOrDefault("slot${mainSlot()}") else "slot${mainSlot()}"
+    /** The SIM in [slot], which names what is kept. */
+    private fun subscription(slot: Int): String =
+        if (Build.VERSION.SDK_INT >= 34) runCatching { "sub" + SubscriptionManager.getSubscriptionId(slot) }.getOrDefault("slot$slot") else "slot$slot"
 
     /** Query-only commands and the modem's answers, for the debug archive. */
     fun answers(): String = buildString {
         runCatching { synchronized(helper) { helper.ensure() } }
         val version = runCatching { request(JSONObject().put("cmd", "version")) }.getOrNull()
         append("AT ").append(version?.optString("at")).append(", SIM ").append(version?.optString("atsim")).append("\n")
-        for (command in listOf("+EPBSE?", "+EPBSE=?", "+EPBSEH?", "+EPBSEH=?", "+ERAT?", "+ERAT=?", "+EMMCHLCK?", "+EMMCHLCK=?", "+ECASW?", "+ESUO?")) {
+        for (command in listOf("+EPBSE?", "+EPBSE=?", "+EPBSEH?", "+EPBSEH=?", "+ERAT?", "+ERAT=?", "+EMMCHLCK?", "+EMMCHLCK=?", "+E5GOPT?", "+E5GOPT=?", "+ECASW?", "+ESUO?")) {
             append("AT").append(command).append(" → ").append(runCatching { at("AT$command").ifEmpty { "OK" } }.getOrElse { it.message ?: it.javaClass.simpleName }).append("\n")
         }
         // The other SIM's side (channel switched for each): queries only.
         append("The other SIM's side (not SIM ").append(mainSlot() + 1).append("):\n")
-        for (command in listOf("+COPS?", "+ERAT?", "+EPBSEH?", "+EPBSE?", "+EMMCHLCK?", "+EMMCHLCK=?")) {
+        for (command in listOf("+COPS?", "+ERAT?", "+EPBSEH?", "+EPBSE?", "+EMMCHLCK?", "+EMMCHLCK=?", "+E5GOPT?")) {
             append("AT").append(command).append(" → ").append(runCatching { at("AT$command", 1).ifEmpty { "OK" } }.getOrElse { it.message ?: it.javaClass.simpleName }).append("\n")
         }
         home()
@@ -839,15 +1215,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         return try {
             synchronized(helper) { helper.ensure() }
             val version = runCatching { request(JSONObject().put("cmd", "version")) }.getOrNull()
-            // The RIL's socket serves the first SIM unless told otherwise: a change must not reach that side.
-            val other = version?.optString("atsim").orEmpty()
-            if (other.isNotEmpty() && other != "0") return null to "MediaTek: the AT channel is set to another SIM (persist.vendor.service.atci.sim = $other)"
-            // The RIL's sockets (atcid's, a Pixel's) pick the SIM themselves: only the modem's own channel is switched.
-            if (!main && version?.optString("at").orEmpty().startsWith("/dev/socket/")) {
-                return null to "MediaTek: SIM ${slot + 1} is not held from the app on this phone (its AT channel speaks for SIM ${mainSlot() + 1} alone)"
-            }
             val side = if (main) forcing else otherForcing
             try {
+                otherSimAnswers(slot, version)?.let { return null to it }
                 val failure = command?.let { runCatching { side.apply(it) }.exceptionOrNull()?.let { problem -> problem.message ?: problem.javaClass.simpleName } }
                 side.read() to failure
             } finally {
@@ -855,6 +1225,35 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             }
         } catch (failure: Exception) {
             null to (failure.message ?: failure.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * The RIL's sockets take the SIM from a property the helper sets, and a change must not reach the other SIM: null if
+     * the channel ([version]'s) answers for the SIM in [slot], else what to say.
+     */
+    private fun otherSimAnswers(slot: Int, version: JSONObject?): String? {
+        if (!version?.optString("at").orEmpty().startsWith("/dev/socket/")) return null
+        val stack = if (slot == mainSlot()) 0 else 1
+        val imsi = try {
+            at("AT+CIMI", stack)
+        } catch (failure: IOException) {
+            // No card to answer for, or the channel doesn't turn: a bare command tells which.
+            at("AT", stack)
+            ""
+        }
+        return if (answersFor(imsi, SimSlots.home(context, slot))) null else "MediaTek: the AT channel answers for another SIM than SIM ${slot + 1}, so nothing was asked or changed"
+    }
+
+    /** Detaches the SIM in [slot] from the packet network and attaches it again; null when done, else the error. */
+    fun reattach(slot: Int): String? {
+        synchronized(helper) { helper.ensure() }
+        val main = slot == mainSlot()
+        val version = runCatching { request(JSONObject().put("cmd", "version")) }.getOrNull()
+        return try {
+            otherSimAnswers(slot, version) ?: MediatekAt.reattach { command -> at(command, if (main) 0 else 1) }
+        } finally {
+            if (!main) home()
         }
     }
 
@@ -884,7 +1283,43 @@ class MediatekSource(private val context: Context, private val android: AndroidS
 
     companion object {
         /** modemd/efira-mtkd.c's VERSION. */
-        const val HELPER_VERSION = "39"
+        const val HELPER_VERSION = "86"
+
+        /** Answers of combination records taken in one round: a flagship's lists are some 600 KB. */
+        private const val COMBO_PARTS = 8
+
+        /** Pause before a helper that failed is started again, and how long a log may stay without records. */
+        private const val LOG_AGAIN_MS = 30_000L
+        private const val LOG_ENOUGH_BYTES = 4L shl 20
+
+        /** The helper asks 2 s after it was told to and looks for the file every second. */
+        private const val ASKED_ANEW_MS = 5_000L
+
+        /** The logger's own screen; null where the phone has no app of it. */
+        fun loggerScreen(context: Context): Intent? = MtkLogger.app(context)?.first?.let { Intent().setClassName(it, "$it.MainActivity") }
+
+        /**
+         * Whether the modem's log can be had without root on this phone: its logger can be asked for it, or its app only has
+         * to be brought back.
+         */
+        fun loggerHere(context: Context): Boolean = likely() && !onTensor() && MtkLogger.find(context) != null
+
+        /** What this phone's logger is, for the debug archive. */
+        fun loggerSaid(context: Context): String = MtkLogger.describe(context) + "\n" + MtkLogger.find(context)?.arguments?.joinToString(" ")
+
+        /** The helper that reads the logger's files, as the shell user. */
+        internal fun logHelper(context: Context) = ShellHelper(
+            context,
+            asset = if (Build.SUPPORTED_64_BIT_ABIS.isEmpty()) "modem/efira-mtkd-arm" else "modem/efira-mtkd",
+            process = "efira-mtkd", version = HELPER_VERSION,
+            arguments = { MtkLogger.find(context)?.arguments.orEmpty() },
+        )
+
+        /** Whether an `+CIMI` answer is of a SIM whose home network is [home] ("26202"); true where either is unknown. */
+        internal fun answersFor(imsi: String, home: String?): Boolean {
+            val number = Regex("\\d{14,15}").find(imsi)?.value ?: return true
+            return home.isNullOrEmpty() || number.startsWith(home)
+        }
 
         /** An engineering message older than this is a carrier the L1 no longer reports. */
         private const val EM_FRESH_MS = 5_000L
@@ -906,8 +1341,9 @@ class MediatekSource(private val context: Context, private val android: AndroidS
          * diagnostics. Serving cell, technology, neighbours and levels are the modem's ([withModemPrimary],
          * [withModemLeg]); Android's cells only fill in what the modem hasn't reported (a cell's identity until RRC
          * names it again, a reading without records). Records go to the SIM in the protocol stack's slot
-         * ([MtkNr.slotOf]) where that SIM is on the technology; else to the SIM Android has on it, else to that slot's,
-         * else the first.
+         * ([MtkNr.slotOf]), also where Android has no cells on it: after a change of the data SIM both register anew,
+         * and one of them has none for a second. Where Android has that SIM on another technology, or lists no such
+         * slot, they go to a SIM no other stack here is for: one on the technology, else (without the slot) the first.
          */
         internal fun withRecords(
             reading: Reading.Cells, records: List<MtkNr.Record>, nrAdvance: Map<Int, Pair<Int?, Int>> = emptyMap(), lteAdvance: Map<Int, Triple<Int, Int, Int>> = emptyMap(),
@@ -927,15 +1363,16 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             val stats = HashMap<Int, String>()
             // Counted from 1, a record of stack 0 is no SIM's: beside numbered ones it must not take a SIM.
             val owned = if (stacksFromZero || records.none { it.protocol > 0 }) records else records.filter { it.protocol > 0 }
-            for ((protocol, mine) in owned.groupBy { it.protocol }) {
+            val stacks = owned.groupBy { it.protocol }
+            val slots = stacks.keys.map { MtkNr.slotOf(it, stacksFromZero) }.toSet()
+            val served = stacks.mapValues { (_, theirs) -> MtkNr.served(theirs) }
+            for ((protocol, all) in stacks) {
+                val mine = MtkNr.withoutOthers(all, served.getValue(protocol), served.filterKeys { it != protocol }.values.flatten().toSet())
                 val seen = measured?.getOrPut(protocol) { MtkNr.Measurings() }?.also { it.on(mine, now) } ?: MtkNr.Measurings.of(mine, now)
                 val named = MtkLte.identityOf(mine, identities?.get(protocol))?.also { identities?.put(protocol, it) }?.second
                 val nr = MtkNr.statistics(mine, seen)
                 val lte = MtkLte.statistics(mine, seen)
                 fun on(rat: Rat, sim: SimRadio) = sim.cells.any { it.role == CellRole.PRIMARY && it.rat == rat }
-                // The SIM's technology per the modem's own measurements: LTE if it measures an LTE cell it is on (with
-                // or without NR), NR if it measures only NR. Android reported it 1–2 s late.
-                val rat = if (lte == null) Rat.NR else Rat.LTE
                 // 5G with an LTE anchor: one SIM's figures, LTE and NR carriers together; LTE alone: NR beams heard.
                 val json = when {
                     lte == null -> nr ?: continue
@@ -947,14 +1384,21 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                     }
                 }
                 val slot = MtkNr.slotOf(protocol, stacksFromZero)
-                // Only unclaimed SIMs: a previous stack in this loop already gave its SIM modem cells, which must not
-                // pull the next stack onto the same slot when Android had no cells on either.
-                val target = sims.indexOfFirst { it.diag == null && it.slot == slot && on(rat, it) }.takeIf { it >= 0 }
-                    ?: sims.indexOfFirst { it.diag == null && on(rat, it) }.takeIf { it >= 0 }
-                    ?: sims.indexOfFirst { it.diag == null && it.slot == slot }.takeIf { it >= 0 }
-                    ?: sims.indexOfFirst { it.diag == null }.takeIf { it >= 0 } ?: continue
+                // Only unclaimed SIMs: a previous stack in this loop already gave its SIM modem cells.
+                fun free(sim: SimRadio) = sim.diag == null && sim.slot !in slots
+                val measuredRat = if (lte == null) Rat.NR else Rat.LTE
+                val own = sims.indexOfFirst { it.diag == null && it.slot == slot }.takeIf { it >= 0 }
+                val target = own?.takeIf { k -> sims[k].primary == null || sims[k].cells.any { it.role != CellRole.NEIGHBOUR && it.rat == measuredRat } }
+                    ?: sims.indexOfFirst { free(it) && on(measuredRat, it) }.takeIf { it >= 0 }
+                    ?: own ?: sims.indexOfFirst { free(it) }.takeIf { it >= 0 } ?: continue
                 val number = sims[target].slot.takeIf { it in 0..1 }?.plus(1) ?: 1
                 val said = heard[number]
+                // While the other SIM has the radio, neither the anchor nor the leg is measured, and the anchor's last
+                // measurement may go stale first.
+                val paused = lte == null && on(Rat.LTE, sims[target]) && (said?.endc == true || seen.anchored())
+                // The SIM's technology per the modem's own measurements: LTE if it measures an LTE cell it is on (with
+                // or without NR), NR if it measures only NR. Android reported it 1–2 s late.
+                val rat = if (lte == null && !paused) Rat.NR else Rat.LTE
                 val cells = json.optJSONArray("nr")
                 val primary = cells?.optJSONObject(0)
                 // NR's TA as the modem last set it, else from its last access to this cell (an SCell's access gives
@@ -990,7 +1434,10 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 // The NR leg beside LTE as the modem reports it, where its log has NR at all (NR serving cell records
                 // of any age).
                 val ended = listOfNotNull(legEnded[number], said?.scgFailedAt?.takeIf { it > 0 }).maxOrNull()
-                if (rat == Rat.LTE && mine.any { it.code == MtkNrLayouts.SERVING }) radio = radio.withModemLeg(seen.leg(ended), diag)
+                if (rat == Rat.LTE && mine.any { it.code == MtkNrLayouts.SERVING }) {
+                    val elsewhere = reading.snapshot.sims.filter { it.slot != sims[target].slot }.mapNotNull { it.primary }.map { it.mcc to it.mnc }.toSet()
+                    radio = radio.withModemLeg(seen.leg(ended, paused), diag, elsewhere)
+                }
                 // LTE-A with an active SCell; 5G NSA as the leg says ([withModemLeg]), or as Android says where the log
                 // has no NR.
                 radio = radio.copy(mode = when {
@@ -1107,8 +1554,12 @@ class MediatekSource(private val context: Context, private val android: AndroidS
          * Dimensity 8400 these measurements come only with the leg or on NR alone (from 0.1 s after the secondary group
          * was added to 0.2 s before release, none in an LTE connection without it). Counting any NR record of a second
          * as the leg would include NR cells LTE merely measures.
+         *
+         * Android may give the leg without PCI and channel, by its levels alone: it is then the one the modem names. For
+         * a second or two after a change of the data SIM (Dimensity 800U) its leg names the other SIM's network, one of
+         * [elsewhere]: such an identity is left out.
          */
-        private fun SimRadio.withModemLeg(measured: Set<MtkNr.Measurings.Cell>, diag: com.efira.app.modem.qc.DiagStats): SimRadio {
+        private fun SimRadio.withModemLeg(measured: Set<MtkNr.Measurings.Cell>, diag: com.efira.app.modem.qc.DiagStats, elsewhere: Set<Pair<String?, String?>>): SimRadio {
             if (primary?.rat != Rat.LTE) return this
             val legs = measured.map { it.pci to it.channel }
             fun leg(cell: RadioCell) = cell.rat == Rat.NR && cell.pci != null && legs.any { (pci, channel) -> pci == cell.pci && (cell.arfcn == null || cell.arfcn.toLong() == channel) }
@@ -1123,11 +1574,17 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                 }
                 return copy(mode = if (mode == NetworkMode.NR_NSA) NetworkMode.LTE else mode, cells = kept.ordered())
             }
+            val anchor = primary?.let { it.mcc to it.mnc }
+            fun own(cell: RadioCell): RadioCell {
+                val network = cell.mcc to cell.mnc
+                return if (cell.mnc == null || network == anchor || network !in elsewhere) cell else cell.copy(mcc = null, mnc = null, tac = null, cellId = null)
+            }
             // Android's NR cells: the leg's are carriers; one it still calls the leg (the leg moved) is a neighbour.
-            val listed = cells.map { cell ->
+            val listed = cells.mapNotNull { cell ->
                 when {
-                    cell.rat != Rat.NR || cell.pci == null -> cell
-                    leg(cell) -> if (cell.role == CellRole.SECONDARY) cell else cell.copy(role = CellRole.SECONDARY)
+                    cell.rat != Rat.NR -> cell
+                    cell.pci == null -> cell.takeIf { it.role != CellRole.SECONDARY }
+                    leg(cell) -> own(if (cell.role == CellRole.SECONDARY) cell else cell.copy(role = CellRole.SECONDARY))
                     cell.role == CellRole.SECONDARY -> cell.copy(role = CellRole.NEIGHBOUR)
                     else -> cell
                 }
@@ -1186,7 +1643,7 @@ class MediatekSource(private val context: Context, private val android: AndroidS
          * The L1's own levels on the cells, and the aggregated carriers Android doesn't list. Its primary carrier wins
          * where Android names another LTE cell ([l1]: the L1 status, about once a second), since Android reports
          * handovers 1–2 s late; not where Android has the SIM on another technology (the last L1 status lingers for
-         * seconds after leaving LTE). LTE-A by the carriers it serves on.
+         * seconds after leaving LTE). One LTE primary cell is left, the modem's. LTE-A by the carriers it serves on.
          */
         private fun SimRadio.withCarriers(carriers: List<MtkEm.Carrier>, l1: Boolean): SimRadio {
             if (carriers.isEmpty()) return this
@@ -1216,6 +1673,10 @@ class MediatekSource(private val context: Context, private val android: AndroidS
                     )
                 }
             }
+            // Around a handover Android may list the cell left and the new one both as registered: the modem is on one.
+            fun modems(cell: RadioCell) = cell.pci == carriers[0].pci && cell.arfcn == carriers[0].earfcn
+            fun registered(cell: RadioCell) = cell.rat == Rat.LTE && cell.role == CellRole.PRIMARY
+            if (cells.any { registered(it) && modems(it) }) cells.removeAll { registered(it) && !modems(it) }
             val aggregated = l1 && cells.firstOrNull { it.role == CellRole.PRIMARY }?.rat == Rat.LTE && (mode == NetworkMode.LTE || mode == NetworkMode.LTE_CA)
             return copy(mode = if (aggregated) (if (carriers.size > 1) NetworkMode.LTE_CA else NetworkMode.LTE) else mode, cells = cells.ordered())
         }
@@ -1388,13 +1849,48 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         }
 
         /**
+         * The calls of SIMs without a serving cell (IMS over Wi-Fi), whose statistics hold nothing else: the others' came
+         * with their cells.
+         */
+        internal fun withCalls(reading: Reading.Cells, calls: Map<Int, MtkCall>, now: Long): Reading.Cells {
+            if (calls.isEmpty()) return reading
+            val stats = HashMap<Int, String>()
+            val sims = reading.snapshot.sims.map { sim ->
+                if (sim.primary != null || sim.diag != null) return@map sim
+                val call = calls[sim.slot.takeIf { it in 0..1 }?.plus(1) ?: 1] ?: return@map sim
+                val line = JSONObject().put("ms", 1_000).put("carriers", org.json.JSONArray()).also { call.put(it, now) }.toString()
+                val diag = runCatching { com.efira.app.modem.qc.DiagStats.parse(JSONObject(line)) }.getOrNull()?.callAlone() ?: return@map sim
+                stats[sim.slot] = line
+                sim.copy(diag = diag)
+            }
+            if (stats.isEmpty()) return reading
+            return reading.copy(snapshot = reading.snapshot.copy(sims = sims), stats = reading.stats + stats)
+        }
+
+        /**
          * LTE messages that end an NR leg at once: connection release (0.2 s after the leg's last measurement in one
          * log), secondary group failure. A leg released by reconfiguration ends by its measurement rhythm.
          */
         private val LEG_ENDS = setOf("RRC Connection Release", "SCG Failure Information NR")
 
-        /** How long to wait for a Pixel's modem log: the helper looks for md_monitor for five seconds first. */
+        /** How long readings wait for a Pixel's modem log to open (a second or two; more only when something is stuck). */
         private const val TENSOR_LOG_MS = 9_000L
+
+        /** How far the helper's startup of the log is. */
+        internal enum class LogStart {
+            /** Not over, and no log open yet (also before the helper's first answer). */
+            OPENING,
+            /** A log is open; the modem's agent may still be asked. */
+            OPEN,
+            /** Over without a log. */
+            NONE,
+        }
+
+        internal fun logStart(status: MediatekStatus?): LogStart = when {
+            status == null -> LogStart.OPENING
+            status.mode != "none" -> LogStart.OPEN
+            else -> if (status.started) LogStart.NONE else LogStart.OPENING
+        }
 
         /** The type of a record that holds an engineering message. */
         private const val EM_RECORD = 0x13
@@ -1408,18 +1904,21 @@ class MediatekSource(private val context: Context, private val android: AndroidS
         /** The modem log counts as quiet after this long. */
         private const val QUIET_MS = 10_000L
 
+        /** What a round takes at its end: a wait for the log leaves it before Android's next reading. */
+        private const val ROUND_END_MS = 60L
+
         /** How long before the readings began a helper message is still accepted. */
         private const val BACKLOG_MS = 30_000L
 
         val PROPS = listOf(
             "vendor.ril.mtk", "vendor.ril.mtkversion", "ro.vendor.mtk_protocol1_rat_config", "ro.vendor.mediatek.version.release",
-            "vendor.mtk.md1.status", "init.svc.emdlogger1", "init.svc.mdl_coll", "init.svc.atcid-daemon-u", "gsm.version.ril-impl",
+            "persist.vendor.radio.simswitch", "persist.vendor.service.atci.sim", "vendor.mtk.md1.status", "init.svc.emdlogger1", "init.svc.mdl_coll", "init.svc.atcid-daemon-u", "gsm.version.ril-impl",
         )
 
         /**
          * The other SIM's card: [sim]'s commands on the second protocol stack through [at] (command, stack), then [home]
          * turns the channel back. A bare `AT` there first, so a channel that doesn't turn fails at once rather than file
-         * by file: the RIL's sockets speak for one SIM, and a modem with one protocol stack has no other side.
+         * by file: a RIL may speak for one SIM only, and a modem with one protocol stack has no other side.
          */
         internal fun otherCard(at: (String, Int) -> String, home: () -> Unit): com.efira.app.modem.qc.SimFiles? {
             try {
@@ -1456,6 +1955,17 @@ class MediatekSource(private val context: Context, private val android: AndroidS
             }
             val board = (Build.HARDWARE + " " + Build.BOARD).lowercase()
             return board.startsWith("mt6") || board.startsWith("mt8") || board.contains(" mt6") || board.contains("mediatek")
+        }
+
+        /**
+         * [likely] for the phone a log was written on, by its chip and modem firmware as the log names them
+         * (com.efira.app.modem.log.LogMeta: "Mediatek MT6899", a Pixel's "Google Tensor G6"; a board name, "mt6893",
+         * before Android 12). False where the log names no chip.
+         */
+        fun likely(chip: String?, baseband: String?): Boolean {
+            val named = chip?.trim()?.lowercase() ?: return false
+            if (named.startsWith("google")) return mediatekRadio("", baseband.orEmpty(), chip.trim().substringAfter(' '))
+            return named.startsWith("mediatek") || named.startsWith("mtk") || named.startsWith("mt6") || named.startsWith("mt8")
         }
 
         /** [onTensor] once the radio software has reported. */

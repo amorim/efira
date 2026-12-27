@@ -210,7 +210,7 @@ class Iperf3(
         try {
             if (reverse) {
                 val stream: InputStream = socket.getInputStream()
-                val buffer = ByteArray(BLOCK)
+                val buffer = ByteArray(SOCKET_READ_BYTES)
                 while (!stop.get()) {
                     val read = stream.read(buffer)
                     if (read < 0) break

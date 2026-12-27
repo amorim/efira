@@ -16,8 +16,8 @@ class CarTripTest {
     /** One fix per second, about 11 m apart heading north. */
     private fun walk(count: Int, from: Long = 0): List<Timed<LatLon>> = List(count) { Timed(from + it * 1_000L, LatLon(50.44 + it * 0.0001, 30.52)) }
 
-    private fun sample(at: Long, cell: Long?, rsrp: Double?, sinr: Double? = null, rat: Rat = Rat.LTE, nrRsrp: Double? = null, nrSinr: Double? = null) = Sample(
-        at = at, cellId = cell, rsrp = rsrp, rsrq = null, sinr = sinr, rssi = null, s1Rsrp = null, s1Sinr = null, s1Rssi = null,
+    private fun sample(at: Long, cell: Long?, rsrp: Double?, sinr: Double? = null, rat: Rat = Rat.LTE, nrRsrp: Double? = null, nrSinr: Double? = null, rssi: Double? = null) = Sample(
+        at = at, cellId = cell, rsrp = rsrp, rsrq = null, sinr = sinr, rssi = rssi, s1Rsrp = null, s1Sinr = null, s1Rssi = null,
         pusch = null, down = null, up = null, rbs = null, mods = null, ulMods = null, ranks = null, nrRsrp = nrRsrp, nrSinr = nrSinr, rat = rat,
     )
 
@@ -38,6 +38,16 @@ class CarTripTest {
         assertEquals(20_000, sim.levelMs[Rat.LTE.ordinal][-110 - CarTrip.LEVEL_LOW])
         // Sixty steps of about 11.1 m.
         assertEquals(667.0, trip.metres, 3.0)
+    }
+
+    @Test
+    fun gsmHasItsTimeAtEachLevelButNoPartInTheMean() {
+        // Thirty seconds on LTE at −100, then thirty on GSM at an RxLev of −70.
+        val samples = List(60) { if (it < 30) sample(it * 1_000L, 1, -100.0) else sample(it * 1_000L, 2, null, rat = Rat.GSM, rssi = -70.0) }
+        val sim = CarTrip.of(emptyList(), mapOf(0 to samples), 0, 60_000).sims.getValue(0)
+        assertEquals(30_000, sim.levelMs[Rat.GSM.ordinal][-70 - CarTrip.LEVEL_LOW])
+        assertEquals(-100.0, sim.level!!, 0.001)
+        assertEquals(-100.0, sim.worst!!, 0.001)
     }
 
     @Test

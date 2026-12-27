@@ -23,6 +23,10 @@
  * 0xB842 0.2 and 0xB84D 0.3 (X50) end with places for 19 bearers, set up or not: the first ones, as many as counted, are
  * read. A bearer counted there several times is several readings of one counter, 100 ms apart: the last stands.
  *
+ * Other 0xB84D logs repeat a bearer too, after a break in logging: the readings kept meanwhile, a step (0.1–0.25 s) apart.
+ * They hold LAYER_BACKLOG records at most, the first ones after the break. A full one is not read: what came after its last
+ * reading is lost, so that one is old, and the next log, a step later, has the counters of the moment.
+ *
  * Left out on purpose: 0xB087 v48 and 0xB84D 0.2 (no byte counter), 0xB842 0.1 (a fixed array, seen in no log),
  * 0xB0A4 v56–60 (its fields there are the uplink's, unused).
  *
@@ -40,6 +44,7 @@ enum { LAYER_LTE_RLC_DL, LAYER_LTE_RLC_UL, LAYER_LTE_PDCP_DL, LAYER_NR_RLC_DL, L
 #define LAYER_PLAIN (-1)    /* sub: the log has no subpackets */
 #define LAYER_PLACES (-2)   /* start: the last 19 records, however many are counted */
 #define PLACES 19
+#define LAYER_BACKLOG 18
 
 struct layer_shape {
     uint16_t code;
@@ -189,9 +194,9 @@ static int layer_id(const struct layer_shape *s, const uint8_t *record) {
 }
 
 /* Passes the bearers in the n bytes at p (a whole log or one subpacket) to the sink; returns how many. None when the
- * records do not fill the bytes as the shape says. A bearer with two records in one log (an X52 writes the old and
- * new RLC entity side by side while a bearer is re-established) is given once, as their sum; given separately they
- * would look like a counter jumping back and forth. */
+ * records do not fill the bytes as the shape says, or are a full backlog. A repeated bearer is given once: its last
+ * reading, or the sum of two where the second is lower (an X52 writes the old and new RLC entity side by side while a
+ * bearer is re-established). */
 static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, layer_sink sink) {
     if (n <= s->count_at) return 0;
     int count = p[s->count_at] & ((1 << s->count_bits) - 1);
@@ -212,20 +217,25 @@ static int layer_records(const struct layer_shape *s, const uint8_t *p, int n, l
     }
     at += (places - count) * s->size;
     if (at > n || n - at > 3) return 0;
-    int given = 0;
+    int given = 0, repeats = 0;
+    for (int i = 1; i < count && !repeats; i++)
+        for (int k = 0; k < i && !repeats; k++) repeats = layer_id(s, records[k]) == layer_id(s, records[i]);
+    if (repeats && count >= LAYER_BACKLOG && s->start != LAYER_PLACES) return 0;
     for (int i = 0; i < count; i++) {
         int id = layer_id(s, records[i]), seen = 0;
         for (int k = 0; k < i && !seen; k++) seen = layer_id(s, records[k]) == id;
         if (seen) continue;
-        uint32_t value = 0;
+        uint32_t last = 0, sum = 0;
+        int times = 0, fell = 0;
         for (int k = i; k < count; k++) {
-            if (layer_id(s, records[k]) == id) {
-                if (s->start == LAYER_PLACES) value = 0;
-                value += layer_le32(records[k] + s->bytes_at);
-                if (b0a4_v40 && records[k][6] == 1) value += layer_le32(records[k] + 43);
-            }
+            if (layer_id(s, records[k]) != id) continue;
+            uint32_t value = layer_le32(records[k] + s->bytes_at);
+            if (b0a4_v40 && records[k][6] == 1) value += layer_le32(records[k] + 43);
+            fell |= times++ && value < last;
+            last = value;
+            sum += value;
         }
-        sink(s->layer, id, value);
+        sink(s->layer, id, times == 2 && fell && s->start != LAYER_PLACES ? sum : last);
         given++;
     }
     return given;

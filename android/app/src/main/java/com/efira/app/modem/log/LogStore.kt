@@ -1151,6 +1151,43 @@ class LogStore internal constructor(
         }
     }
 
+    /**
+     * What [entry] can be exported to besides its raw DIAG ([logExporters]), each with the string saying what its file
+     * would hold. Blocking the first time per log: it unpacks a few chunks.
+     */
+    fun exports(entry: Entry): List<Pair<LogExporter, Int>> {
+        if (entry.empty || logExporters.isEmpty()) return emptyList()
+        // A log being written may get its first reading with root, or its raw DIAG, any time.
+        val live = entry.file?.let { it.path in writing } == true
+        if (!live) exportKinds[entry.key]?.let { return it }
+        val found = channel(entry) { source ->
+            val opened = LogFormat.open(source)
+            logExporters.mapNotNull { exporter -> exporter.hint(source, opened)?.let { exporter to it } }
+        }
+        if (!live) exportKinds[entry.key] = found
+        return found
+    }
+
+    /** [exports]' cached answer for [entry]; empty if not read yet. */
+    fun knownExports(entry: Entry): List<Pair<LogExporter, Int>> = exportKinds[entry.key].orEmpty()
+
+    private val exportKinds = ConcurrentHashMap<String, List<Pair<LogExporter, Int>>>()
+
+    /** Exports [entry] as [exporter]'s file, as [diagFile] does. */
+    fun exportFile(entry: Entry, exporter: LogExporter, progress: (Float) -> Unit): File {
+        val place = sharedPlace()
+        try {
+            return channel(entry) { source ->
+                val target = File(place, "${clean(entry.name).ifEmpty { "log" }}.${exporter.extension}")
+                target.outputStream().use { exporter.write(source, LogFormat.open(source), it, progress) }
+                target
+            }
+        } catch (failure: Throwable) {
+            place.deleteRecursively()
+            throw failure
+        }
+    }
+
     /** A new folder for a file to share. Older ones go after a day (a raw DIAG file may be hundreds of MB). */
     private fun sharedPlace(): File {
         val shared = File(root, SHARED)

@@ -14,6 +14,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
@@ -31,31 +32,41 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
- * Update rows of Settings; the changelog row is in WhatsNew.kt, the bar over the modem pages in UpdateBar.kt. A tap on
- * the version row does the next step: check, download (on any network), or install now (Android may first ask for
- * permission to install apps).
+ * The app's version and update rows of Settings; the changelog row is in WhatsNew.kt, the card and the bar over the modem
+ * pages in UpdateBar.kt. A tap on the version row does the next step: check, download (on any network), or install now
+ * (Android may first ask for permission to install apps). A build that takes no updates only says its version.
  */
 @Composable
 internal fun UpdateRows(updater: Updater, settings: Settings) {
+    if (!updater.enabled) {
+        SettingsRow(stringResource(R.string.update_version), trailing = { VersionText(INSTALLED, appColors.mutedForeground) })
+        return
+    }
+    UpdateRow(updater)
     val auto by settings.autoUpdate.state.collectAsStateWithLifecycle()
     SwitchRow(stringResource(R.string.update_auto), stringResource(R.string.update_auto_hint), auto) {
         settings.autoUpdate.set(it)
         updater.autoChanged()
     }
-    UpdateRow(updater)
     WhatsNewRow(updater)
+}
+
+/** With the build number: builds of the same name differ only by it. */
+private const val INSTALLED = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+
+@Composable
+private fun VersionText(text: String, color: Color) {
+    Text(text, style = AppType.sm.copy(fontFeatureSettings = "tnum"), color = color, maxLines = 1)
 }
 
 @Composable
 private fun UpdateRow(updater: Updater) {
     val colors = appColors
     val status by updater.status.collectAsStateWithLifecycle()
-    // Includes the build number: builds with the same name differ only by it.
-    val current = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
     val (text, actionable) = when (val s = status) {
-        UpdateStatus.Idle -> current to false
+        UpdateStatus.Idle -> INSTALLED to false
         UpdateStatus.Checking -> stringResource(R.string.update_checking) to false
-        UpdateStatus.UpToDate -> stringResource(R.string.update_up_to_date, current) to false
+        UpdateStatus.UpToDate -> stringResource(R.string.update_up_to_date, INSTALLED) to false
         is UpdateStatus.Available -> stringResource(R.string.update_available, s.release.label) to true
         is UpdateStatus.Downloading -> stringResource(R.string.update_downloading, (s.fraction * 100).roundToInt().coerceIn(0, 99)) to false
         is UpdateStatus.Ready ->
@@ -88,12 +99,7 @@ private fun UpdateRow(updater: Updater) {
         stringResource(R.string.update_version),
         onClick = updater::act,
         trailing = {
-            Text(
-                text,
-                style = AppType.sm.copy(fontFeatureSettings = "tnum"),
-                color = if (actionable) colors.primary else colors.mutedForeground,
-                maxLines = 1,
-            )
+            VersionText(text, if (actionable) colors.primary else colors.mutedForeground)
             Box(Modifier.size(30.dp).background(colors.muted, CircleShape), contentAlignment = Alignment.Center) {
                 AppIcon(
                     if (download) R.drawable.ic_download else R.drawable.ic_refresh,

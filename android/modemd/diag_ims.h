@@ -61,6 +61,14 @@ static int rtp_rat[SIMS];
 static int evs_band_params[SIMS], evs_band_init[SIMS];
 static int rtp_live[SIMS];            /* a stream of the SIM was in the last answer */
 
+/* The audio HAL's VOICEMMODE1 and VOICEMMODE2: a voice session of each SIM. */
+#define VSID_SIM1 0x11C05000u
+#define VSID_SIM2 0x11DC5000u
+
+/* The SIM (index) of voice session [vsid]; [index] where it is neither SIM's. The voice service's logs and events may
+ * come without the header that names the SIM, or with SIM 1 in it for a call of either (seen on an SM8850). */
+static int vsid_sim(uint32_t vsid, int index) { return vsid == VSID_SIM1 ? 0 : vsid == VSID_SIM2 ? 1 : index; }
+
 /* An event report of SIM [index], payload [p]. Called with the lock held. */
 static void ims_event(int index, int id, const uint8_t *p, int n) {
     if (index < 0 || index >= SIMS) return;
@@ -276,8 +284,8 @@ static void rtcp_log(const uint8_t *p, int n) {
 /* ── 0x1914 / 0x1915 vocoder frames ───────────────────────────────
  * One log per 20 ms frame of a call's speech codec: 0x1914 encoded (sent), 0x1915 to decode (received). Phones whose IMS
  * stack runs outside the modem (Samsung) have these and no 0x1568. Layout: u16 record length, nested parts, the VSID at
- * 16, the frame's number in its direction (u32) at 24, the media ID (u32, VSS_MEDIA_ID_*) at 48, the frame header (one
- * byte) at 54, then the speech, as many bytes as the frame's rate takes. Headers:
+ * 16 (the call's SIM: vsid_sim), the frame's number in its direction (u32) at 24, the media ID (u32, VSS_MEDIA_ID_*) at
+ * 48, the frame header (one byte) at 54, then the speech, as many bytes as the frame's rate takes. Headers:
  *   AMR, AMR-WB: rate in bits 0–3, type in bits 4–7 (0–2 speech, 3 bad speech, 4 first SID, 5 SID, 6 bad SID, 7 nothing).
  *   EVS: rate in bits 0–3 as TS 26.445 numbers it (12 SID, 15 nothing), bit 4 set on a good frame, bit 5 AMR-WB IO.
  * On an SM8850 with 0x1568 the frames that carry speech or SID match its packets one for one in both directions; EVS
@@ -303,9 +311,9 @@ static const uint16_t EVS_BYTES[] = { 7, 18, 20, 24, 33, 41, 61, 80, 120, 160, 2
 #define AMR_SID_BYTES 5
 #define EVS_SID_BYTES 6
 
-/* A frame of the selected SIM with header [hdr], its record carrying [carried] bytes of speech. */
-static void voc_frame(int sent, uint32_t media, int hdr, int carried) {
-    struct voc_dir *v = &voc_s[sim][sent];
+/* A frame of SIM [of] with header [hdr], its record carrying [carried] bytes of speech. */
+static void voc_frame(int of, int sent, uint32_t media, int hdr, int carried) {
+    struct voc_dir *v = &voc_s[of][sent];
     const int codec = media == VOC_AMR ? 0 : media == VOC_AMR_WB ? 1 : media == VOC_EVS ? 7 : -1;
     if (!v->seen || codec != v->codec) { v->frame = -1; v->size = 0; }
     v->seen = 1; v->quiet = 0; v->codec = codec; v->frames++;
@@ -325,6 +333,7 @@ static void voc_frame(int sent, uint32_t media, int hdr, int carried) {
             bytes = frame < 0 ? 0 : codec == 0 ? AMR_BYTES[rate] : AMR_WB_BYTES[rate];
         } else if (type == 4 || type == 5) bytes = AMR_SID_BYTES;
     }
+    if (carried < bytes) { frame = -1; bytes = 0; }     /* an empty record as a call ends, header 0: no AMR 4.75 */
     if (frame >= 0) v->frame = frame;
     if (bytes) { v->size = bytes; v->bytes += bytes; }
 }
@@ -414,16 +423,17 @@ struct rtp_loss_state {
 static struct vocoder_state vocoder_s[SIMS];
 static struct rtp_loss_state rtp_loss_s[SIMS];
 
-/* One 0x1914 ([sent] 1) or 0x1915 of the selected SIM. Called with the lock held. */
+/* One 0x1914 ([sent] 1) or 0x1915, of its voice session's SIM. Called with the lock held. */
 static void vocoder_log(int sent, const uint8_t *p, int n) {
     if (n < VOC_HEAD || le32(p + 10) != 0x131E1u || le16(p) < VOC_HEAD) return;
-    struct vocoder_state *v = &vocoder_s[sim];
+    const int of = vsid_sim(le32(p + 16), sim);
+    struct vocoder_state *v = &vocoder_s[of];
     v->seen = v->has_mvs = 1;
     v->quiet = 0;
     v->media_id = le32(p + 48);
     v->frame_hdr = p[54];
     v->frames++;
-    voc_frame(sent, v->media_id, p[54], le16(p) - VOC_HEAD);
+    voc_frame(of, sent, v->media_id, p[54], le16(p) - VOC_HEAD);
 }
 
 static void umts_vocoder_log(int rx, const uint8_t *p, int n) {

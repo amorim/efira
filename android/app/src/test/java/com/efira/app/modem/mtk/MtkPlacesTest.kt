@@ -80,6 +80,10 @@ class MtkPlacesTest {
         assertSame(sim(cell(Rat.LTE, 1300, 77)).cells.size, 1)
         // The same cell, known by its number alone: its network and area are added.
         assertEquals("001 01 2021 1111", places.named(cell(Rat.LTE, 1849, 77, id = 1_111)))
+        // The same cell under another network that shares it: the SIM's own is the one it is registered in.
+        assertEquals("001 01 9 1111", places.named(cell(Rat.LTE, 1849, 77, id = 1_111).copy(mcc = "001", mnc = "02", tac = 9)))
+        val own = sim(cell(Rat.LTE, 1849, 77, id = 1_111).copy(mcc = "001", mnc = "01", tac = 9))
+        assertSame(own, places.fill(own))
     }
 
     /** NAS follows RRC by up to 0.8 s: right after a handover the last identity is still the old cell's. */

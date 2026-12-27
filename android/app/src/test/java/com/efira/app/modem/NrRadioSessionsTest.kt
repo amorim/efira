@@ -185,4 +185,16 @@ class NrRadioSessionsTest {
         on("RRC Release", node("message"))
         assertEquals("radio-1:1", saSessionItems(tracker.of(0))[2].id)
     }
+
+    @Test
+    fun aNewLogIsToldTheSameConnectionsAgain() {
+        val tracker = SessionTracker()
+        val ims = DataLink(id = 3, state = "CONNECTED", apn = "ims", name = null, types = listOf("ims"), network = "IWLAN", iface = "rmnet2")
+        assertTrue(tracker.on(ShellLinks(1, 1, 1, listOf(ims))))
+        assertFalse(tracker.on(ShellLinks(2, 2, 1, listOf(ims))))
+        tracker.logBegan()
+        assertTrue(tracker.on(ShellLinks(3, 3, 1, listOf(ims))))
+        assertFalse(tracker.on(ShellLinks(4, 4, 1, listOf(ims))))
+        assertEquals(listOf(ims), tracker.of(0)!!.links)
+    }
 }

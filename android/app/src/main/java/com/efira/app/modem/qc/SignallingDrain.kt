@@ -21,15 +21,18 @@ internal object SignallingDrain {
     /** [logs] oldest first; [last] the number to ask from next; [overwritten] how many the ring overwrote unread. */
     class Drained(val logs: List<QcLogRaw>, val last: Long, val overwritten: Long)
 
+    /** [drain] of the DIAG helper's ring. */
+    fun drain(since: Long, ask: (Long) -> JSONObject): Drained? = drain(since, REPLIES, ask)
+
     /**
-     * Everything kept after [since]; [ask] sends {"cmd":"l3","since":N} and returns the reply. Null when the first
-     * reply has no messages (the helper refused): the round continues as if not asked.
+     * Everything kept after [since], in [replies] at the most; [ask] sends {"cmd":"l3","since":N} and returns the reply.
+     * Null when the first reply has no messages (the helper refused): the round continues as if not asked.
      */
-    fun drain(since: Long, ask: (Long) -> JSONObject): Drained? {
+    fun drain(since: Long, replies: Int, ask: (Long) -> JSONObject): Drained? {
         var next = since
         var overwritten = 0L
         val logs = ArrayList<QcLogRaw>()
-        for (turn in 0 until REPLIES) {
+        for (turn in 0 until replies) {
             val reply = ask(next)
             val raw = reply.optJSONArray("msgs") ?: if (turn == 0) return null else break
             for (index in 0 until raw.length()) {

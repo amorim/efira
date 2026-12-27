@@ -145,13 +145,19 @@ object ShizukuAccess {
         return parts.joinToString("; ")
     }
 
-    /** Calls [changed] whenever Shizuku's service arrives or goes, with whether it is there now; returns the undo. */
+    /**
+     * Calls [changed] whenever Shizuku's service arrives or goes, with whether it is there now, and when it lets this app
+     * in, whichever part of the app asked; returns the undo.
+     */
     fun watch(changed: (running: Boolean) -> Unit): () -> Unit {
         val came = Shizuku.OnBinderReceivedListener { changed(true) }
         val went = Shizuku.OnBinderDeadListener { changed(false) }
+        val answered = Shizuku.OnRequestPermissionResultListener { _, result -> if (result == PackageManager.PERMISSION_GRANTED) changed(true) }
         Shizuku.addBinderReceivedListener(came)
         Shizuku.addBinderDeadListener(went)
+        Shizuku.addRequestPermissionResultListener(answered)
         return {
+            Shizuku.removeRequestPermissionResultListener(answered)
             Shizuku.removeBinderReceivedListener(came)
             Shizuku.removeBinderDeadListener(went)
         }

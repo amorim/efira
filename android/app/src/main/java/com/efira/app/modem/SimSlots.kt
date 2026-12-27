@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.telephony.SubscriptionInfo
 import android.telephony.SubscriptionManager
+import android.telephony.TelephonyManager
 
 /**
  * Maps SIM slots to subscriptions and back on every supported Android version. Android 10+ asks telephony directly
@@ -20,6 +21,12 @@ object SimSlots {
     fun subscription(manager: SubscriptionManager?, slot: Int): Int? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) manager?.getSubscriptionIds(slot)?.firstOrNull()
         else manager?.getActiveSubscriptionInfoForSimSlotIndex(slot)?.subscriptionId
+    }.getOrNull()
+
+    /** Home network of the SIM in [slot] as Android has it ("26202"); null when it doesn't say. */
+    fun home(context: Context, slot: Int): String? = runCatching {
+        subscription(context.getSystemService(SubscriptionManager::class.java), slot)
+            ?.let { context.getSystemService(TelephonyManager::class.java)?.createForSubscriptionId(it)?.simOperator }
     }.getOrNull()
 
     /**

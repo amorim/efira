@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
@@ -569,7 +570,7 @@ internal fun SignallingPage(
             val finding = searching && !view.shows(tab)
             // No gap between the two: the share button folds to nothing without the row's spacing jumping at the end.
             Row(verticalAlignment = Alignment.CenterVertically) {
-                AnimatedVisibility(view.shows(tab) && view.decoded?.overview != null, enter = ShareIn, exit = ShareOut, label = "message-share") {
+                AnimatedVisibility(view.shows(tab) && view.decoded?.overview?.combined == true, enter = ShareIn, exit = ShareOut, label = "message-share") {
                     RoundToggle(R.drawable.ic_share, false, stringResource(R.string.modem_caps_share)) { sharing = view }
                 }
                 RoundToggle(R.drawable.ic_search, finding, stringResource(R.string.modem_signalling_search)) {
@@ -733,12 +734,17 @@ private fun copyText(context: android.content.Context, open: OpenMessage, showOv
  */
 private const val CLIP_MAX = 200_000
 
-/** Puts [text] on the clipboard; false if it is too long or the system refused it. */
-private fun copied(context: Context, label: String, text: String): Boolean {
+/**
+ * Puts [text] on the clipboard; false if it is too long or the system refused it. Android 13+ leaves a [secret] text out
+ * of its preview.
+ */
+internal fun copied(context: Context, label: String, text: String, secret: Boolean = false): Boolean {
     if (text.length > CLIP_MAX) return false
     val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
     return try {
-        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+        val clip = ClipData.newPlainText(label, text)
+        if (secret) clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        clipboard.setPrimaryClip(clip)
         true
     } catch (_: RuntimeException) {
         false
@@ -1397,7 +1403,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.CapabilityOverview(ov
         "eutra-nr" in overview.rats -> ComboKind.ENDC
         else -> ComboKind.NRCA
     }
-    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold, onShown = onShown, first = first)
+    ComboTabs(overview.lte, overview.endc, overview.nrca, fold = fold, onShown = onShown, first = first, bands = overview.bands)
 }
 
 /** Hex dump, 16 bytes per line. */

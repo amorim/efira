@@ -20,7 +20,6 @@ import com.efira.app.core.Settings
 import com.efira.app.ui.components.GlassModalSheet
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.settings.CardRows
-import com.efira.app.ui.settings.SettingsGroup
 import com.efira.app.ui.settings.SettingsRow
 import com.efira.app.ui.settings.SwitchRow
 import com.efira.app.ui.settings.plain
@@ -28,8 +27,9 @@ import com.efira.app.ui.statistics.Hairline
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 
+/** What Car mode shows and does: a row naming what is off, over a sheet of switches. */
 @Composable
-internal fun CarSettingsGroup(settings: Settings) {
+internal fun CarSettingsRow(settings: Settings, title: String = stringResource(R.string.car_title)) {
     val colors = appColors
     val both by settings.carBothSims.state.collectAsStateWithLifecycle()
     val bands by settings.carBands.state.collectAsStateWithLifecycle()
@@ -49,14 +49,12 @@ internal fun CarSettingsGroup(settings: Settings) {
         stringResource(R.string.car_set_mark).takeUnless { mark },
         stringResource(R.string.car_set_summary).takeUnless { summary },
     )
-    SettingsGroup(stringResource(R.string.car_title)) {
-        SettingsRow(
-            stringResource(R.string.car_set_row),
-            plain(if (off.isEmpty()) stringResource(R.string.car_set_all_on) else stringResource(R.string.car_set_off, off.joinToString(", "))),
-            onClick = { open = true },
-            trailing = { AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 15.dp) },
-        )
-    }
+    SettingsRow(
+        title,
+        plain(if (off.isEmpty()) stringResource(R.string.car_set_all_on) else stringResource(R.string.car_set_off, off.joinToString(", "))),
+        onClick = { open = true },
+        trailing = { AppIcon(R.drawable.ic_arrow_right, tint = colors.mutedForeground, size = 15.dp) },
+    )
 
     GlassModalSheet(open, { open = false }, cornerRadius = 14.dp) {
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp)) {

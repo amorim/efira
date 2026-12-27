@@ -149,7 +149,10 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
         val channel = serving?.earfcn ?: camped?.earfcn ?: pcell?.earfcn
         // The serving cell's entry among its channel's cells has 0.1 dB; the signal info rounds to whole dB.
         val itself = serving?.cells?.firstOrNull { it.pci == serving.pci }
-        val plmn = serving?.network ?: common?.network ?: sys?.network
+        // On a cell several networks share, the cell location names the first one it lists, whichever the SIM is in; the
+        // system info names the SIM's.
+        val own = common?.takeIf { serving == null || it.cellId == serving.cellId }?.network
+        val plmn = own ?: serving?.network ?: common?.network ?: sys?.network
         // RF band info keeps the last in-service band through limited service (B7 on a B1 cell), so it is used only
         // for the cell's own channel, or without a channel while in service.
         val radio = rf.firstOrNull { it.radio == NasRadioBand.LTE }?.takeIf { if (channel != null) it.channel == channel.toLong() else !limited }
@@ -203,10 +206,14 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
     private fun nrAlone(out: MutableList<RadioCell>) {
         val serving = loc?.nr
         val channel = sys?.nrArfcn ?: channels?.nrServing?.firstOrNull() ?: loc?.nrArfcn
-        val plmn = serving?.network ?: sys?.camp(Rat.NR)?.network ?: sys?.network
+        // As on LTE; here each network may have its own TAC and cell identity on the cell (38.331, PLMN-IdentityInfo).
+        val named = sys?.camp(Rat.NR)?.network
+        val own = named?.takeIf { serving?.network != null && it != serving.network && sys?.nrPci == serving.pci }
+        val plmn = own ?: serving?.network ?: named ?: sys?.network
         out += RadioCell(
-            rat = Rat.NR, role = CellRole.PRIMARY, mcc = plmn?.mcc, mnc = plmn?.mnc, tac = serving?.tac ?: sys?.nrTac,
-            cellId = serving?.cellId ?: sys?.nrCellId, pci = serving?.pci ?: sys?.nrPci, arfcn = channel?.toInt(),
+            rat = Rat.NR, role = CellRole.PRIMARY, mcc = plmn?.mcc, mnc = plmn?.mnc,
+            tac = sys?.nrTac?.takeIf { own != null } ?: serving?.tac ?: sys?.nrTac,
+            cellId = sys?.nrCellId?.takeIf { own != null } ?: serving?.cellId ?: sys?.nrCellId, pci = serving?.pci ?: sys?.nrPci, arfcn = channel?.toInt(),
             band = channel?.let { soleNrBand(it) },
             rsrp = serving?.rsrp ?: sig?.nrRsrp?.toDouble(), rsrq = serving?.rsrq ?: sig?.nrRsrq?.toDouble(), sinr = serving?.snr ?: sig?.nrSnr,
         )

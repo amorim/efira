@@ -1,9 +1,12 @@
 package com.efira.app.map
 
+import com.efira.app.core.CellDetails
 import com.efira.app.core.CellFileParser
 import com.efira.app.core.CellFiles
+import com.efira.app.core.CellKey
 import com.efira.app.core.CellTech
 import com.efira.app.map.Sectors.Reach
+import com.efira.app.modem.Azimuth
 import com.efira.app.modem.CellRole
 import com.efira.app.modem.FileCellIndex
 import com.efira.app.modem.LatLon
@@ -64,7 +67,8 @@ class SectorsTest {
             """.trimIndent(),
         )
         val index = FileCellIndex.build(listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = file)))
-        fun cell(node: Long, number: Long) = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", cellId = node * 256 + number).let { ResolvedCell(it, null, index.resolve(it, null, null)) }
+        var details = emptyMap<CellKey, CellDetails>()
+        fun cell(node: Long, number: Long) = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", cellId = node * 256 + number).let { cell -> index.resolve(cell, null, null).let { ResolvedCell(cell, Azimuth.of(it, null, details), it) } }
         fun lit(primary: ResolvedCell, vararg carriers: ResolvedCell): String {
             val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(primary.cell)), null, primary, carriers.toList(), emptyList())
             return Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null)
@@ -79,7 +83,49 @@ class SectorsTest {
         assertEquals(listOf("0.28", "0.5"), Regex("\"f\":\"rgba\\([0-9]+,[0-9]+,[0-9]+,([0-9.]+)").findAll(apart).map { it.groupValues[1] }.toList())
         assertEquals("no azimuth in the file", MapEngine.EMPTY, lit(cell(2, 1)))
         assertEquals(MapEngine.EMPTY, Sectors.lit(null, null))
+        fun estimate(id: Long, azimuth: Int) = CellKey(262_002, CellTech.LTE, id).let { it to CellDetails(it, azimuth = azimuth, last = java.time.LocalDate.of(2026, 12, 25)) }
+        details = mapOf(estimate(2 * 256 + 1, 90), estimate(1 * 256 + 1, 10))
+        val guessed = lit(cell(2, 1))
+        assertEquals("but one worked out", listOf("~90°" to "left"), texts(guessed))
+        assertTrue("paler", "0.3)" in guessed)
+        assertEquals("the file's is taken first", listOf("118°" to "top-left"), texts(lit(cell(1, 1))))
         org.json.JSONObject(apart)
         assertFalse(apart.contains("NaN"))
+    }
+
+    @Test
+    fun estimatedDirectionsHavePetalsWhereTheFilesHaveNone() {
+        val file = CellFileParser.parse(
+            "tech;mcc;mnc;operator;site;lat;lon;node;cell;pci;earfcn;azimuth\n" +
+                "LTE;262;02;Acme;Mill;52.5;13.4;1;1;10;1300;120\nLTE;262;02;Acme;Mill;52.5;13.4;1;2;11;1300;\nLTE;262;02;Acme;Mill;52.5;13.4;1;3;12;1300;\nLTE;262;02;Acme;Mill;52.5;13.4;1;4;12;6300;",
+        )
+        val index = FileCellIndex.build(listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = file)))
+        fun petals(vararg azimuths: Pair<Long, Int>, techs: Int = CellTech.ALL, hidden: Set<String> = emptySet()): Int {
+            val details = azimuths.map { (cell, azimuth) -> CellDetails(CellKey(262_002, CellTech.LTE, 256 + cell), azimuth = azimuth, last = java.time.LocalDate.of(2026, 12, 25)) }
+            val json = Sectors.estimated(index, details, techs, hidden)
+            return if (json == MapEngine.EMPTY) 0 else org.json.JSONObject(json).getJSONArray("features").length()
+        }
+        assertEquals("the file has that direction", 0, petals(1L to 118, 2L to 130))
+        assertEquals("one for each reach of one direction", 2, petals(3L to 240, 4L to 250))
+        assertEquals(0, petals(3L to 240, techs = CellTech.NR.bit))
+        assertEquals(0, petals(3L to 240, hidden = setOf(index.entries[0].data!!.sites[0].network.key)))
+        assertEquals("a cell of no site", 0, petals(300L to 240))
+    }
+
+    @Test
+    fun directionsSetByHandAreOnTheFilesSitesToo() {
+        val file = CellFileParser.parse("tech;mcc;mnc;operator;site;lat;lon;node;cell;pci;earfcn;tac;azimuth\nLTE;262;02;Acme;Mill;52.5;13.4;1;1;10;1300;7;120\nLTE;262;02;Acme;Mill;52.5;13.4;1;2;11;1300;7;")
+        val day = java.time.LocalDate.of(2026, 12, 26)
+        val plain = CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = file)
+        val met = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", tac = 7, cellId = 258, pci = 11, arfcn = 1300)
+        fun index(azimuth: Int) = FileCellIndex.build(listOf(plain), listOf(com.efira.app.core.CollectedCell.ofItsOwnSite(met, 24, day)!!.placedAt(52.5, 13.4, 0).aimed(azimuth)))
+        val estimate = listOf(CellDetails(CellKey(262_002, CellTech.LTE, 258), azimuth = 250, last = day))
+        fun marks(json: String) = if (json == MapEngine.EMPTY) emptyList() else org.json.JSONObject(json).getJSONArray("features").let { all -> (0 until all.length()).map { all.getJSONObject(it).getJSONObject("properties").has("h") } }
+        assertEquals("instead of the one worked out", listOf(true), marks(Sectors.estimated(index(300), estimate, CellTech.ALL, emptySet())))
+        assertEquals("the file has that direction", emptyList<Boolean>(), marks(Sectors.estimated(index(110), estimate, CellTech.ALL, emptySet())))
+        val cell = index(300).resolve(met, null, null).let { ResolvedCell(met, Azimuth.of(it, null, emptyMap()), it) }
+        val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(met)), null, cell, emptyList(), emptyList())
+        val lit = Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null)
+        assertTrue("its own way, not the file's sector's", "\"t\":\"300°\",\"an\":\"bottom-right\"" in lit)
     }
 }

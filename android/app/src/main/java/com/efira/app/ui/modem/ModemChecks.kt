@@ -67,7 +67,7 @@ import java.util.Locale
 internal fun checksFail(access: RootAccess, problem: RootFailure?, heldByRoot: Boolean = false): Boolean =
     access == RootAccess.NO_SU || access == RootAccess.DENIED || problem?.reason.let {
         // A Pixel's MediaTek modem is locked with root and read without it: the best available.
-        it == RootFailure.Reason.NO_HELPER && !heldByRoot || it == RootFailure.Reason.BUSY || it == RootFailure.Reason.LOST
+        it == RootFailure.Reason.NO_HELPER && !heldByRoot || it?.passing == true
     }
 
 private enum class Mark { PASS, FAIL, WAIT, SKIP }
@@ -249,10 +249,8 @@ private fun CheckRows(services: EfiraApp.Services, source: SourceKind?, slot: In
     val held by modem.forcing.collectAsStateWithLifecycle()
     var forcingError by remember { mutableStateOf<String?>(null) }
     // Forcing is read wherever the app can lock the modem (MediaTek too, whose log isn't decoded yet); without root
-    // through Shizuku once connected (the modem page connects when access was granted before). A helper lost or taken
-    // by another app keeps forcing on root (as ModemMonitor.forcingViaShizuku), naming the app.
-    val helperOnly = access == RootAccess.GRANTED && problem?.reason.let { it == RootFailure.Reason.BUSY || it == RootFailure.Reason.LOST }
-    val rooted = modem.forcibleWithRoot(source) || helperOnly
+    // through Shizuku once connected (the modem page connects when access was granted before).
+    val rooted = modem.forcibleWithRoot(source)
     val shizuku by modem.shizuku.status.collectAsStateWithLifecycle()
     val viaShizuku = source != null && !rooted
     val shizukuReady = viaShizuku && shizuku.phase == com.efira.app.modem.shizuku.ShizukuForcing.Phase.READY
@@ -275,36 +273,33 @@ private fun CheckRows(services: EfiraApp.Services, source: SourceKind?, slot: In
     val found = when {
         // Without root, the shell-user data (carriers, sessions, events) comes with the cells.
         source == SourceKind.SHIZUKU -> Check(modemTitle, Mark.PASS, stringResource(R.string.modem_source_shizuku), modem.shellStatus)
+        // The modem's log out of the files of the phone's logger, through Shizuku.
+        source == SourceKind.MEDIATEK && modem.readsWithoutRoot -> Check(modemTitle, Mark.PASS, stringResource(R.string.modem_source_mediatek_shizuku), modem.mediatekStatus?.let { "log ${it.mode}, ${it.bytes} B" })
+        // The modem's log out of the files of Samsung's own logger, through Shizuku.
+        (source == SourceKind.QUALCOMM || source == SourceKind.SHANNON) && modem.readsWithoutRoot ->
+            Check(modemTitle, Mark.PASS, stringResource(if (source == SourceKind.QUALCOMM) R.string.modem_source_qualcomm_shizuku else R.string.modem_source_shannon_shizuku))
         // A Pixel's MediaTek modem: locked with root, read without it.
         modem.heldByRoot -> Check(modemTitle, Mark.PASS, "MediaTek · Not tested", problem?.message)
         access != RootAccess.GRANTED -> Check(modemTitle, Mark.SKIP, skipped)
         source == SourceKind.QUALCOMM -> Check(modemTitle, Mark.PASS, "Qualcomm", modem.diagProblem?.let { "DIAG: $it" })
         source == SourceKind.SHANNON -> Check(modemTitle, Mark.PASS, "Shannon (Exynos)", modem.shannonFirmware)
-        // Only Helio via MediaTek's md_monitor is tested (Helio A22, MT6761).
         source == SourceKind.MEDIATEK -> modem.mediatekStatus.let { status ->
             Check(
-                modemTitle, Mark.PASS, if (status?.mode == "monitor") "MediaTek" else "MediaTek · Not tested",
+                modemTitle, Mark.PASS, "MediaTek",
                 status?.let { it.error.ifEmpty { if (it.mode == "monitor") "md_monitor · EM ${it.engineering}, signalling ${it.signalling}" else "log ${it.mode}, ${it.bytes} B" } },
             )
         }
-        source == SourceKind.UNISOC -> modem.unisocStatus.let { status ->
-            Check(
-                modemTitle, Mark.PASS, stringResource(R.string.modem_source_unisoc_untested),
-                status?.let { s ->
-                    s.error.ifEmpty {
-                        listOfNotNull(
-                            s.mode.takeIf { it.isNotEmpty() },
-                            s.firmware.takeIf { it.isNotEmpty() },
-                            if (s.bytes > 0) "log ${s.bytes} B" else null,
-                            s.logError.takeIf { it.isNotEmpty() }?.let { "log: $it" },
-                        ).joinToString(" · ").ifEmpty { null }
-                    }
-                },
-            )
-        }
+        source == SourceKind.UNISOC -> Check(
+            modemTitle, Mark.PASS, stringResource(R.string.modem_source_unisoc_untested),
+            listOfNotNull(
+                modem.unisocStatus?.let { it.error.ifEmpty { listOf(it.mode, it.firmware).filter(String::isNotEmpty).joinToString(" · ") } }?.ifEmpty { null },
+                modem.shellStatus,
+            ).joinToString("; ").ifEmpty { null },
+        )
         problem?.reason == RootFailure.Reason.NO_HELPER -> Check(modemTitle, Mark.FAIL, stringResource(R.string.modem_check_modem_none), problem?.message)
         problem?.reason == RootFailure.Reason.BUSY -> Check(modemTitle, Mark.FAIL, stringResource(R.string.modem_check_modem_busy), problem?.message)
         problem?.reason == RootFailure.Reason.LOST -> Check(modemTitle, Mark.WAIT, stringResource(R.string.modem_check_modem_lost), problem?.message)
+        problem?.reason == RootFailure.Reason.SILENT -> Check(modemTitle, Mark.WAIT, stringResource(R.string.modem_check_modem_silent), problem?.message)
         else -> Check(modemTitle, Mark.WAIT, waiting)
     }
     val forcingTitle = stringResource(R.string.modem_check_forcing)

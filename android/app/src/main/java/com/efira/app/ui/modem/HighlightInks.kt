@@ -11,6 +11,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import com.efira.app.core.CellFileParser
+import com.efira.app.core.CellTech
+import com.efira.app.core.FileCell
 import com.efira.app.core.Highlight
 import com.efira.app.core.HighlightPlace
 import com.efira.app.core.Highlights
@@ -143,4 +146,20 @@ internal fun channelKey(cell: RadioCell): String? = when (cell.rat) {
     Rat.LTE -> Highlights.earfcn(cell.arfcn?.toLong())
     Rat.NR -> Highlights.nrArfcn(cell.arfcn?.toLong())
     else -> null
+}
+
+/** Band keys of a cell file's cell: the bands the file names, or else those its channel lies in. */
+internal fun bandKeys(cell: FileCell): List<String> {
+    val nr = cell.tech == CellTech.NR
+    if (!nr && cell.tech != CellTech.LTE) return emptyList()
+    return Highlights.namedBands(cell.band, nr).ifEmpty { Highlights.namedBands(CellFileParser.bandOf(cell.tech, cell.channel), nr) }
+}
+
+internal fun channelKey(cell: FileCell): String? {
+    val channel = cell.channel.takeIf { it >= 0 }?.toLong()
+    return when (cell.tech) {
+        CellTech.LTE -> Highlights.earfcn(channel)
+        CellTech.NR -> Highlights.nrArfcn(channel)
+        else -> null
+    }
 }

@@ -39,6 +39,7 @@ internal object AccessMask {
                 set("path_loss", log.pathLoss)
                 set("config", log.config?.let(::config))
                 if (log.retry) put("retry", true)
+                if (log.before) put("before", true)
             }
             is RachMsg1 -> json(MtkRach.CODE_MSG1) {
                 set("preamble", log.preamble)

@@ -1,6 +1,11 @@
 package com.efira.app.modem
 
-enum class NrMode(val label: String) { BOTH("SA+NSA"), NSA("NSA"), SA("SA") }
+enum class NrMode(val label: String) {
+    BOTH("SA+NSA"), NSA("NSA"), SA("SA");
+
+    /** Whether a SIM may be on [primary] in this mode: NSA has an LTE cell for its primary, SA an NR one; with both, any. */
+    fun allows(primary: Rat): Boolean = this == BOTH || (primary == Rat.NR) == (this == SA)
+}
 
 /** The UE's usage setting (3GPP). Voice-centric leaves LTE for 3G/2G (and SA for LTE) where voice is unavailable. */
 enum class UsageSetting(val label: String) { VOICE("Voice-centric"), DATA("Data-centric") }
@@ -133,6 +138,8 @@ data class Forcing(
     val plmn: PlmnLock? = null,
     /** True when cell locks take effect and are released only after a reboot (Shannon). */
     val lockOnRestart: Boolean = false,
+    /** The modem follows a lock of a whole LTE channel at once, with no restart ([lockOnRestart]). */
+    val channelAtOnce: Boolean = false,
     /** The app sets technologies, bands, the NR mode and the network in one go ([ForcingCommand.Choice]). */
     val choiceAtOnce: Boolean = false,
     /** A cell lock was set or released since boot; it takes effect after the next reboot. */
@@ -142,8 +149,12 @@ data class Forcing(
      * modem: about a minute without service on both SIMs.
      */
     val channelRestart: Boolean = false,
-    /** Whether the app can set the NR mode (without root, only through Samsung's own control). */
+    /** Whether the app can set the NR mode (without root, only through the phone maker's own control). */
     val nrModeSettable: Boolean = true,
+    /** The modes it can be set to; a radio without an EN-DC switch has no SA alone. */
+    val nrModes: List<NrMode> = NrMode.entries,
+    /** The modem may take a new NR mode only once the SIM registers again (MediaTek). */
+    val modeAtRegistration: Boolean = false,
     /** False when a cell lock can only hold the channel, not a PCI (Android's radio HAL). */
     val pciLock: Boolean = true,
     /** The modem usually treats a channel lock as a band lock (Qualcomm via Android's radio HAL, without root). */
@@ -173,8 +184,8 @@ data class Forcing(
      */
     val androidOff: Set<Rat> = emptySet(),
     /**
-     * Default bands where the modem lists more than it uses (a Pixel's MediaTek modem): releasing a lock restores
-     * these, and any other set counts as a lock. A family absent here uses all of [hardware].
+     * Default bands where the modem lists more than the phone uses (MediaTek): releasing a lock restores these, and any
+     * other set counts as a lock. A family absent here uses all of [hardware].
      */
     val own: Map<BandFamily, Set<Int>> = emptyMap(),
     /** The SIM's usage setting where the app can read and set it (Qualcomm; Shannon via Android 13+); else null. */
@@ -199,7 +210,7 @@ data class Forcing(
     val androidBandMenu: Boolean = false,
     /** Said in the 2G and 3G band editors: such a lock may not be taken back fully on this path; else null. */
     val legacyBandsNote: String? = null,
-    /** Bands the modem has off with no lock on their family: the access path can't name them (GSM 1800). */
+    /** Bands off with no lock on their family: the access path can't name them (GSM 1800), or the phone leaves them out. */
     val off: Map<BandFamily, Set<Int>> = emptyMap(),
     /**
      * Why bands and technologies can't be set: the modem's menu lacks the page the app sets them through (Shannon
@@ -293,7 +304,8 @@ data class Forcing(
 }
 
 sealed class ForcingCommand {
-    data class Technologies(val technologies: Set<Rat>) : ForcingCommand()
+    /** [byPhone]: a set without NR is the phone's own ([Forcing.technologiesByPhone]), given back, not a forcing. */
+    data class Technologies(val technologies: Set<Rat>, val byPhone: Boolean = false) : ForcingCommand()
     data class Bands(val family: BandFamily, val bands: Set<Int>) : ForcingCommand()
     data class Mode(val mode: NrMode) : ForcingCommand()
 

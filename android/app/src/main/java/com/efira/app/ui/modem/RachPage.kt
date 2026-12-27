@@ -36,6 +36,8 @@ import com.efira.app.modem.RtpStream
 import com.efira.app.modem.SpeechCodecs
 import com.efira.app.modem.VolteCall
 import com.efira.app.modem.callTechnology
+import com.efira.app.modem.withoutCell
+import com.efira.app.modem.nrTaMetres
 import com.efira.app.modem.payloadSize
 import com.efira.app.modem.qc.RadioTick
 import com.efira.app.modem.rohcRate
@@ -265,7 +267,7 @@ internal fun SaAccessPage(
                 ),
             )
             val answer = when {
-                last.timingAdvance != null -> listOf("TA ${last.timingAdvance}" + (nrTaMetres(last.timingAdvance, scsKhz)?.let { " ($it m)" } ?: ""))
+                last.timingAdvance != null -> listOf("TA ${last.timingAdvance}" + (nrTaMetres(last.timingAdvance, scsKhz)?.let { " (${it.roundToInt()} m)" } ?: ""))
                 last.result == RachResult.NO_RESPONSE -> listOf("No response")
                 else -> emptyList()
             }
@@ -302,6 +304,9 @@ internal fun SaAccessPage(
 /** Earlier attempts shown for a long failed access. */
 private const val EARLIER_SHOWN = 5
 
+/** A gap of more than half the cell's clock (10.24 s) is a message stamped a moment before the one it follows. */
+private const val HALF_CLOCK_MS = 5_120
+
 /**
  * Preamble format of a PRACH configuration index ("FORMAT_0"), from TS 38.211 tables 6.3.3.2-2 (FR1 paired) and
  * 6.3.3.2-3 (FR1 unpaired). Null for FR2 (its own table) and for an unknown band.
@@ -325,12 +330,6 @@ private val PRACH_UNPAIRED = listOf(
     225 to "A1/B1", 240 to "A2/B2", 255 to "A3/B3",
 )
 
-/** Distance of an NR timing advance: 16·64 Tc per step at 15 kHz SCS, halved with each doubling of the SCS. */
-private fun nrTaMetres(ta: Int, scsKhz: Int?): Int? {
-    val scale = when (scsKhz) { 15 -> 1; 30 -> 2; 60 -> 4; 120 -> 8; else -> return null }
-    return (ta * RadioCell.LTE_TA_STEP_M / scale).roundToInt()
-}
-
 private fun dbmTenths(tenths: Int): String = String.format(Locale.US, "%.1f dBm", tenths / 10.0).replace('-', '−')
 
 @Composable
@@ -344,7 +343,7 @@ private fun Message(name: String, at: RadioTick?, after: RadioTick?, facts: List
         Text(name, style = AppType.xsSemibold, color = if (at != null) colors.foreground else colors.mutedForeground, modifier = Modifier.width(36.dp))
         Text(at?.toString() ?: "–", style = AppType.monoXs.copy(fontWeight = FontWeight(400)), color = colors.mutedForeground, textAlign = TextAlign.End, modifier = Modifier.width(50.dp))
         Text(
-            if (at != null && after != null) "+${at.since(after)} ms" else "", style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground,
+            if (at != null && after != null) at.since(after).takeIf { it < HALF_CLOCK_MS }?.let { "+$it ms" }.orEmpty() else "", style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground,
             textAlign = TextAlign.End, modifier = Modifier.width(44.dp),
         )
         Text(facts.joinToString(" · ").ifEmpty { "–" }, style = AppType.xs, color = if (facts.isEmpty()) colors.mutedForeground else ModemInk.value, modifier = Modifier.weight(1f))
@@ -373,16 +372,18 @@ private fun signed(value: Int): String = (if (value > 0) "+$value" else value.to
 private fun clock(at: Long): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(at))
 
 /**
- * An IMS call as a source without its SIP and RTP tells of it (no root): all [ModemPage.RACH] has there, and only during a
- * call.
+ * An IMS call without root: all [ModemPage.RACH] has there, and only during a call. Whole where the source reads the call's
+ * packets ([down], [up]) and SIP ([call]); else what it tells of the codec.
  */
 @Composable
-internal fun CallPage(speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?) {
+internal fun CallPage(speech: SpeechCodecs?, link: CallLink?, nr: Boolean, registered: ImsVoice?, call: VolteCall? = null, down: RtpStream? = null, up: RtpStream? = null) {
+    if (down != null || up != null) return VolteSection(call, down, up, speech, link, nr, registered)
     val technology = callTechnology(link?.access, null, registered, nr)
     PageHeading(callHeading(technology))
     Card {
         Spacer(Modifier.height(4.dp))
         Facts("Technology", technology.label, "Direction".takeIf { link?.outgoing != null }, link?.outgoing?.let { if (it) "Outgoing" else "Incoming" })
+        link?.latencyMs?.let { Facts("Latency", "$it ms", null, null) }
         PartLine()
         MatrixTitles(listOf("Downlink", "Uplink"))
         MatrixLine("Codec", 2) { FitPlain((if (it == 0) speech?.down else speech?.up)?.let(::kbpsNamed)) }
@@ -390,12 +391,18 @@ internal fun CallPage(speech: SpeechCodecs?, link: CallLink?, nr: Boolean, regis
     }
 }
 
+/** A call on a SIM without a serving cell, or on 2G or 3G, whose own pages have none of it: IMS over Wi-Fi. */
+@Composable
+internal fun WifiCallPage(call: VolteCall?, rtpDown: RtpStream?, rtpUp: RtpStream?, speech: SpeechCodecs?, link: CallLink?, registered: ImsVoice?) =
+    VolteSection(call, rtpDown, rtpUp, speech, link, nr = false, withoutCell(registered))
+
 private fun callHeading(technology: ImsVoice): String = if (technology == ImsVoice.NR) "VoNR Analysis" else "VxLTE Analysis"
 
 /**
  * The call's SIP dialog and its RTP each way over the last second. Latency is half the RTCP round trip ([link]); jitter
  * is RFC 3550, of the received stream; the codec is the modem's ([speech]), else the SDP's for the payload type, its
- * rate from the speech packets' size where the modem gives no rate ([speechBySize]). The technology is
+ * rate from the speech packets' size where the modem gives no rate ([speechBySize]); without RTP, the one codec the SDP
+ * leaves ([VolteCall.agreedCodec]). The technology is
  * [callTechnology]'s: [nr] (the serving cell is NR SA) and [registered] (Android's IMS registration) only where the
  * modem and SIP say nothing.
  */
@@ -405,7 +412,7 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
     PageHeading(callHeading(technology))
     val colors = appColors
     fun codec(stream: RtpStream?): String? {
-        val type = stream?.payloadType?.takeIf { it >= 0 } ?: return null
+        val type = stream?.payloadType?.takeIf { it >= 0 } ?: return call?.agreedCodec
         val sdp = call ?: return "PT $type"
         val encoding = sdp.codecs[type] ?: return "PT $type"
         val sized = stream.speechBytes?.let { speechBySize(encoding, it, type in sdp.headerFull) }
@@ -422,7 +429,7 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
         Facts("SIP Request", call?.request, "SIP Response", call?.response)
         // The call state gets its own row: a third of the width cannot fit "487 Request Terminated".
         Facts(
-            "Technology", technology.label, "Call Type", call?.let { if (it.video) "Video" else "Voice" },
+            "Technology", technology.label, "Call Type", call?.takeIf { it.callId != null }?.let { if (it.video) "Video" else "Voice" }, // by the SDP
             "Latency", link?.latencyMs?.let { "$it ms" }, "State", call?.state?.label,
         )
         Facts(

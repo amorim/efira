@@ -121,6 +121,14 @@ fun gsmBand(arfcn: Int?, mcc: String?): String? = when (arfcn) {
     else -> null
 }
 
+/** Whether an ARFCN is in the part of E-GSM 900 outside P-GSM: 975–1023 and 0. */
+fun extendedGsm(arfcn: Int): Boolean = arfcn == 0 || arfcn in 975..1023
+
+/** Up to [most] of the E-GSM channels among [heard] (ARFCN to level, dBm), the strongest first. */
+fun extendedGsmChannels(heard: List<Pair<Int, Double?>>, most: Int): List<Int> =
+    heard.filter { (arfcn, _) -> extendedGsm(arfcn) }.sortedByDescending { (_, level) -> level ?: Double.NEGATIVE_INFINITY }
+        .map { it.first }.distinct().take(most)
+
 /** Converts a power control level to dBm (TS 45.005 §4.1.1) for the band of [arfcn]. */
 fun gsmPowerDbm(level: Int, arfcn: Int?, mcc: String?): Int? {
     val band = gsmBand(arfcn, mcc) ?: return null

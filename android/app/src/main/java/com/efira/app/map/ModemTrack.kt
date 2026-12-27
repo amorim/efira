@@ -460,7 +460,8 @@ object ModemTrack {
             TrackMetric.SINR -> sample.sinr
             TrackMetric.RSSI -> sample.rssi
             TrackMetric.TX_POWER -> sample.pusch
-            else -> sample.rsrp
+            // GSM has no RSRP: its RxLev is in [Sample.rssi].
+            else -> sample.rsrp ?: sample.rssi.takeIf { sample.rat == Rat.GSM }
         }
         val rat = sample.rat ?: Rat.LTE
         // NSA: the leg's value while there is a leg (its SS-RSRP signals that the leg exists).

@@ -99,6 +99,50 @@ class CellFileParserTest {
         assertEquals(1, data.legacySites)
     }
 
+    /** MCCMNC;CID;LAC;RNC;LAT;LON;POS-RAT;DESC;SYS;LABEL;AZI;HEIGHT;HBW;VBW;TILT;LOC. */
+    @Test
+    fun aClfOfVersion4() {
+        val rows = """
+            00101;257146942;58966;0;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;4;62;120;30.5;65;7;6;S003
+            00101;257146943;58966;0;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;4;63;-1;-1;-1;-1;99;S003
+            00101;56695;63960;754;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;3;95;240;30.5;65;7;6;S003
+            00101;49470903;63960;0;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;3;96;0;30.5;65;7;6;S003
+            00101;4002;432;0;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;1;2;359;30.5;65;7;6;S003
+            00101;4294967297;432;0;50.1234567;10.1234567;-1;SITE_003 SAMPLE STREET;5;1;90;30.5;65;7;6;S003
+        """.trimIndent()
+        val header = "MCCMNC;CID;LAC;TYPE;LAT;LON;POS-RAT;DESC;SYS;LABEL;AZI;HEIGHT;HBW;VBW;TILT;LOC\n"
+        for (text in listOf(rows, header + rows, header.replace("TYPE", "RNC") + rows)) {
+            val data = CellFileParser.parse(text)
+            assertEquals(CellFileFormat.CLF, data.format)
+            assertEquals(6, data.rows)
+            assertEquals("4", data.columns.single { it.field == CellField.TECH }.sample)
+            assertEquals("120", data.columns.single { it.field == CellField.AZIMUTH }.sample)
+            val cells = data.sites.single().cells
+            fun of(tech: CellTech) = cells.filter { it.tech == tech }.map { Triple(it.node, it.cell, it.azimuth) }.toSet()
+            assertEquals(setOf(Triple(1004480L, 62L, 120), Triple(1004480L, 63L, -1)), of(CellTech.LTE))
+            assertEquals(setOf(Triple(754L, 56695L, 240), Triple(754L, 56759L, 0)), of(CellTech.UMTS))
+            assertEquals(setOf(Triple(-1L, 4002L, 359)), of(CellTech.GSM))
+            assertEquals(listOf(90), of(CellTech.NR).map { it.third })
+        }
+    }
+
+    /** From 360 on: indoor sectors, and antennas that look nowhere. */
+    @Test
+    fun azimuthsOfAClfOfVersion4() {
+        fun azimuth(azi: String, width: String, label: String = "A") =
+            CellFileParser.parse("00101;5;1;0;50.1;10.1;-1;$label;1;5;$azi;30;$width;7;6;S1").sites.single().cells.single().azimuth
+        assertEquals(-1, azimuth("360", "360"))
+        assertEquals(-1, azimuth("360", "-1"))
+        assertEquals(0, azimuth("360", "65"))
+        assertEquals(120, azimuth("480", "65"))
+        assertEquals(359, azimuth("719", "65"))
+        assertEquals(-1, azimuth("720", "360"))
+        assertEquals(-1, azimuth("999", "65"))
+        assertEquals(-1, azimuth("", ""))
+        assertEquals(45, azimuth("-1", "-1", "A_G, AZ: 45"))
+        assertEquals(200, azimuth("200", "65", "A_G, AZ: 45"))
+    }
+
     @Test
     fun rowsLeftOutSayWhy() {
         val text = "tech;lat;lon;cid\nLTE;;;1000\nWiMAX;50.1;30.1;1\nGSM;0;0;5\nGSM;50.1;30.1;7"
@@ -366,5 +410,15 @@ class CellFileParserTest {
         val stopped = runCatching { CellFileParser.parse({ bytes.inputStream() }) { if (++calls == 3) throw IllegalStateException("stop") } }
         assertEquals("stop", stopped.exceptionOrNull()?.message)
         assertEquals(3, calls)
+    }
+
+    @Test
+    fun widthsAndPortsAreRead() {
+        fun read(head: String, vararg rows: String) =
+            CellFileParser.parse("tech;mcc;mnc;site;lat;lon;node;cell;$head\n" + rows.withIndex().joinToString("\n") { (at, row) -> "LTE;262;02;Mill;51.27;6.52;700;${at + 1};$row" })
+                .sites.single().cells.map { it.widthKhz to it.ports }
+        assertEquals(listOf(20_000 to 4, 1_400 to 2, 3_000 to -1, -1 to -1), read("bandwidth;ports", "20;4", "1,4;2", "3.0;", ";"))
+        assertEquals("kHz too, and no fillers", listOf(15_000 to 1, -1 to -1), read("BW;Tx ports", "15000;1", "0;255"))
+        assertEquals("a file without them", listOf(-1 to -1), read("pci", "17"))
     }
 }

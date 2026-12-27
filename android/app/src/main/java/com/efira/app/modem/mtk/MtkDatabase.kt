@@ -26,8 +26,11 @@ import java.security.MessageDigest
  * ref, then a u32 per array dimension (bits 4–7 of the word; flags & 4: a PC one after each). Word bit 25: an enum.
  * An enum: u8 size, u8 align, a type record, u32 n, n × (i32 value, u32 name ref). "default" names the enums of message,
  * module and SAP numbers; "message" maps a message number to its parameters' type record. "struct", key u8 'a' and the
- * struct's ref (a typedef leads to it): u8 flags, u32 size, u32 align, u32 0 (flags & 1: 12 bytes more for the PC), then
- * a type record per member, with u32 offset (flags & 8: the PC's) before its type name ref.
+ * struct's ref (a typedef leads to it): u8 flags, u32 size, u32 align, u32 0 (one u32 more with flags & 1, one with & 2,
+ * two with & 4), then a type record per member, with u32 offset (flags & 8: the PC's) before its type name ref.
+ *
+ * "trace": key the trace's u32 id, value u32 module, u32 bytes of parameters, name ref, format ref, then 10 bytes per
+ * parameter: u8 0, u8 its kind, u32 0, u32 the ref of its enum (0x3C3C: none).
  */
 class MtkDatabase(
     val lids: List<NvramLid>,
@@ -183,11 +186,11 @@ class MtkDatabase(
         internal fun struct(value: ByteArray): Struct {
             val c = Cursor(value)
             val flags = c.u8()
-            if (flags and 1.inv() != 0) throw IllegalArgumentException("a struct of kind $flags")
+            if (flags and 7.inv() != 0) throw IllegalArgumentException("a struct of kind $flags")
             val size = c.u32()
-            repeat(if (flags and 1 != 0) 5 else 2) { c.u32() }
+            repeat(2 + (flags and 1) + (flags ushr 1 and 1) + 2 * (flags ushr 2 and 1)) { c.u32() }
             val members = ArrayList<Member>()
-            while (c.left > 0) c.typeRecord(true).let { members += Member(it.nameRef, it.offset, it.size) }
+            while (c.left > 0) c.typeRecord(true).let { members += Member(it.nameRef, it.offset, it.size, it.typeRef, it.count) }
             return Struct(size, members)
         }
 
@@ -255,7 +258,7 @@ class MtkDatabase(
     }
 
     /** Looks names up as the header says. */
-    private class Names(private val tables: Map<String, RocksTable>) {
+    internal class Names(private val tables: Map<String, RocksTable>) {
         private val sp = tables["sp"]
         private val types = tables["type"]
         private val enums = tables["enum"]
@@ -304,8 +307,17 @@ class MtkDatabase(
             return items.filter { (_, ref) -> ref < 0 && may(ref, name) }.singleOrNull()?.first
         }
 
+        /** The messages that may be named [name]: their numbers and parameters. */
+        fun messages(name: String): List<Pair<Int, Struct>> {
+            val enumRef = tables["default"]?.get("db_message_type".toByteArray())?.takeIf { it.size == 4 }?.let { Cursor(it).u32() } ?: return emptyList()
+            val messages = tables["message"] ?: return emptyList()
+            return enumItems(enumRef).orEmpty().filter { (_, ref) -> may(ref, name) }.mapNotNull { (number, _) ->
+                messages.get(le(number))?.let { struct(Cursor(it).typeRecord(false).typeRef) }?.let { number to it }
+            }
+        }
+
         /** The members of the struct reference [ref] names, itself or through a typedef. */
-        private fun struct(ref: Int): Struct? {
+        fun struct(ref: Int): Struct? {
             val structs = tables["struct"] ?: return null
             fun named(ref: Int) = structs.get(byteArrayOf('a'.code.toByte()) + le(ref))
             val value = named(ref) ?: types?.get(le(ref))?.let { named(Cursor(it).typeRecord(false).typeRef) } ?: return null
@@ -360,10 +372,13 @@ class MtkDatabase(
     }
 
     /** A type record's target word, size and type name reference; a member's own name reference and offset. */
-    private class TypeRecord(val word: Int, val size: Int, val typeRef: Int, val nameRef: Int, val offset: Int)
+    private class TypeRecord(val word: Int, val size: Int, val typeRef: Int, val nameRef: Int, val offset: Int, val count: Int)
 
-    /** A struct's member: its name's reference ("" where it has none), byte offset and size. */
-    internal class Member(val name: Int, val offset: Int, val size: Int)
+    /**
+     * A struct's member: its name's reference ("" where it has none), byte offset and size, the reference of its type's
+     * name; an array's [count] of items ([size] is all of them), else 1.
+     */
+    internal class Member(val name: Int, val offset: Int, val size: Int, val type: Int, val count: Int)
 
     internal class Struct(val size: Int, val members: List<Member>)
 
@@ -405,11 +420,12 @@ class MtkDatabase(
             val typeRef = u32()
             val nameRef = if (flags and 0x10 == 0) u32() else NO_NAME
             if (flags and 2 != 0) u32()
+            var count = 1
             repeat((word ushr 4) and 15) {
-                u32()
+                count *= u32()
                 if (flags and 4 != 0) u32()
             }
-            return TypeRecord(word, size, typeRef, nameRef, offset)
+            return TypeRecord(word, size, typeRef, nameRef, offset, count)
         }
     }
 }

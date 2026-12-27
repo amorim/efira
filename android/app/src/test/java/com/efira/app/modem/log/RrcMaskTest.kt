@@ -29,6 +29,7 @@ class RrcMaskTest {
             fun raw(text: String) = apply { bits.append(text.filter { it == '0' || it == '1' }) }
             fun number(value: Long, count: Int) = apply { for (k in count - 1 downTo 0) bits.append(if (value shr k and 1L == 1L) '1' else '0') }
             fun digits(text: String) = apply { text.forEach { number((it - '0').toLong(), 4) } }
+            fun text() = bits.toString()
             fun bytes() = ByteArray((bits.length + 7) / 8) { at -> bits.substring(at * 8, minOf(bits.length, at * 8 + 8)).padEnd(8, '0').toInt(2).toByte() }
         }
 

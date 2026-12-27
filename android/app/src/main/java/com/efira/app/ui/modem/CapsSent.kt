@@ -42,6 +42,7 @@ import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.sec.ModemLteCa
 import com.efira.app.modem.sec.ShannonCombos
 import com.efira.app.modem.sec.ShannonVariant
+import com.efira.app.ui.components.AppButton
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.settings.CardNote
 import com.efira.app.ui.theme.AppType
@@ -59,10 +60,12 @@ internal class SentCapability(val message: L3Message, val overview: CapabilityCo
 /**
  * The newest UE Capability Information in [messages] (one SIM's, in time order) with combinations in it, joined with
  * the other answers of its exchange ([CapabilityExchange]). The newest answers often carry only UTRA or GERAN (asked
- * before a call); those are passed over by their summary, and at most [TRIES] others are decoded. Blocking.
+ * before a call); those are passed over by their summary, and at most [TRIES] others are decoded. A phone without CA
+ * names no combination in any: then the newest with its bands. Blocking.
  */
 internal fun lastSentCapability(messages: List<L3Message>, decode: (L3Message) -> AsnNode?): SentCapability? {
     var tried = 0
+    var alone: SentCapability? = null
     for (index in messages.indices.reversed()) {
         val message = messages[index]
         if (!CapabilityCombos.isCapability(message)) continue
@@ -71,9 +74,32 @@ internal fun lastSentCapability(messages: List<L3Message>, decode: (L3Message) -
         val tree = decode(message) ?: continue
         val others = CapabilityExchange.answers(messages, message).map { other -> CapabilityCombos.Answer(other) { decode(other) } }
         val overview = CapabilityCombos.of(tree, others)?.takeIf { !it.empty } ?: continue
-        return SentCapability(message, overview)
+        val sent = SentCapability(message, overview)
+        if (overview.combined) return sent
+        if (alone == null) alone = sent
     }
-    return null
+    return alone
+}
+
+/** [lastSentCapability] of the SIM in [slot] in the live session, looked for again every [LOOK_MS]; second: whether it has been. */
+@Composable
+internal fun rememberSentCapability(modem: ModemMonitor, slot: Int?): Pair<SentCapability?, Boolean> {
+    var sent by remember(slot) { mutableStateOf<SentCapability?>(null) }
+    var looked by remember(slot) { mutableStateOf(false) }
+    LaunchedEffect(slot) {
+        var newest: L3Message? = null
+        while (true) {
+            val list = slot?.let { modem.session.value?.messagesUpTo(it) }.orEmpty()
+            val last = list.lastOrNull(CapabilityCombos::isCapability)
+            if (last !== newest) {
+                newest = last
+                sent = if (last == null) null else withContext(Dispatchers.Default) { lastSentCapability(list, modem.decoder::decode) }
+            }
+            looked = true
+            delay(LOOK_MS)
+        }
+    }
+    return sent to looked
 }
 
 /**
@@ -174,6 +200,55 @@ internal fun ColumnScope.SentCombos(
     }
 }
 
+/**
+ * A UNISOC phone's combinations from the last UE Capability Information of [sim] in the live session ([sent]): the
+ * message's containers, counts and lists, with a note that it is what the phone reported to the network (the network
+ * can narrow it to the bands it asks about). Before one has come: the wait or the reason, and Refresh.
+ */
+@Composable
+internal fun ColumnScope.UnisocCombosPart(
+    sim: Int, sent: SentCapability?, looked: Boolean, waiting: Boolean, error: String?, onRefresh: () -> Unit,
+    onShown: (ComboShown) -> Unit,
+) {
+    val context = LocalContext.current
+    val fold = rememberComboFold()
+    androidx.compose.animation.AnimatedVisibility(
+        waiting || (error != null && sent == null),
+        enter = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(220)) + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)),
+        exit = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(220)) + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150)),
+    ) {
+        if (error != null && sent == null) Problem(error) else CapsHeading(stringResource(R.string.modem_caps_unisoc_waiting))
+    }
+    AnimatedContent(
+        sent, Modifier.weight(1f, fill = false),
+        transitionSpec = { fadeIn(tween(220, delayMillis = 40)) togetherWith fadeOut(tween(150)) },
+        contentKey = { it?.message?.at }, label = "unisoc-combos",
+    ) { shown ->
+        if (shown == null) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
+                Spacer(Modifier.height(8.dp))
+                if (looked) CardNote(stringResource(R.string.modem_caps_unisoc_none))
+                AppButton(stringResource(R.string.modem_caps_refresh), onRefresh, Modifier.fillMaxWidth().padding(16.dp), enabled = !waiting)
+            }
+        } else {
+            val at = remember(shown) { SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date(shown.message.at)) }
+            val lines = remember(shown) { overviewLines(context, shown.overview, shown.message.at) }
+            Column(Modifier.fillMaxSize()) {
+                Column(Modifier.fillMaxWidth().folding(fold)) {
+                    SentNote(stringResource(R.string.modem_caps_unisoc_sent_note, sim, at))
+                    for ((title, value) in lines) CapsLine(title, value)
+                }
+                val first = when {
+                    "eutra" in shown.overview.rats -> ComboKind.LTE
+                    "eutra-nr" in shown.overview.rats -> ComboKind.ENDC
+                    else -> ComboKind.NRCA
+                }
+                ComboTabs(shown.overview.lte, shown.overview.endc, shown.overview.nrca, fold = fold, first = first, onShown = onShown, bands = shown.overview.bands)
+            }
+        }
+    }
+}
+
 @Composable
 private fun ColumnScope.SentLists(sent: SentCapability, sim: Int, series: Boolean, own: ModemLteCa?, onShown: (ComboShown) -> Unit) {
     val context = LocalContext.current
@@ -191,7 +266,7 @@ private fun ColumnScope.SentLists(sent: SentCapability, sim: Int, series: Boolea
         for ((title, value) in lines) if (own == null || title != counts) CapsLine(title, value)
     }
     // LTE CA first where there is one, as with the files.
-    ComboTabs(own?.combos ?: sent.overview.lte, sent.overview.endc, sent.overview.nrca, fold = fold, onShown = onShown)
+    ComboTabs(own?.combos ?: sent.overview.lte, sent.overview.endc, sent.overview.nrca, fold = fold, onShown = onShown, bands = sent.overview.bands)
 }
 
 /** The modem's own LTE CA list before any UE Capability Information: EN-DC and NR CA wait for one. */
