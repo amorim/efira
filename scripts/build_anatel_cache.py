@@ -56,6 +56,8 @@ SECTOR_AZIMUTH_MERGE_DEG = 3
 
 MAGIC = b"ANATEL1\x00"
 FORMAT_VERSION = 2
+SEI_TRAILER_MAGIC = b"SEIX1\x00"
+SEI_TRAILER_VERSION = 2
 
 
 def strip_accents(text: str) -> str:
@@ -1098,6 +1100,30 @@ def encode_binary(sites: List[dict], generated_at: int, equipments: Optional[Lis
                 for sb in sbands:
                     buf.extend(encode_uvarint(bands.index[sb]))
 
+    # Optional backwards-compatible SEI metadata trailer (`SEIX1\0` v2).
+    # Existing ANATEL1 v2 readers stop after the `siteCount`-th site and ignore trailing bytes.
+    sei_entries = [s for s in ordered if s.get("is_sei")]
+    if sei_entries:
+        buf.extend(SEI_TRAILER_MAGIC)
+        buf.append(SEI_TRAILER_VERSION)
+        buf.extend(encode_uvarint(len(sei_entries)))
+        prev_sei_id = 0
+        for s in sei_entries:
+            sid = s["id"]
+            buf.extend(encode_uvarint(sid - prev_sei_id))
+            prev_sei_id = sid
+            buf.append(int(s.get("sei_kind", 1)) & 0xFF)
+            upgraded_csv = ",".join(s.get("sei_upgraded_bands") or ())
+            for s_val in (
+                s.get("indicative_name") or "",
+                s.get("sei_protocol") or "",
+                s.get("sei_date") or "",
+                upgraded_csv,
+            ):
+                b = s_val.encode("utf-8")
+                buf.extend(encode_uvarint(len(b)))
+                buf.extend(b)
+
     return bytes(buf)
 
 
@@ -1122,6 +1148,19 @@ def main() -> int:
         default=Path(__file__).resolve().parent / "data" / "equipments.json",
         help="Path to equipments.json to bundle inside the binary cache",
     )
+    parser.add_argument("--no-sei", action="store_true", help="Disable fetching and merging SEI pending cell sites")
+    parser.add_argument(
+        "--sei-prev-cache-url",
+        type=str,
+        default="https://github.com/amorim/efira/releases/download/anatel-data/sei-cache.json.xz",
+        help="Previous sei-cache.json.xz URL for incremental SEI updates (empty to disable remote fetch)",
+    )
+    parser.add_argument("--sei-prev-cache", type=Path, default=None, help="Local previous sei-cache.json.xz path")
+    parser.add_argument("--sei-backfill-days", type=int, default=365, help="Initial SEI backfill window in days when no prior cache exists")
+    parser.add_argument("--sei-force-backfill", action="store_true", help="Ignore previous SEI cache and re-run full backfill")
+    parser.add_argument("--sei-workers", type=int, default=12, help="Concurrent HTTP workers for SEI fetching")
+    parser.add_argument("--sei-max-pages", type=int, default=0, help="Optional cap on SEI search pages (0 = unlimited)")
+    parser.add_argument("--strict-sei", action="store_true", help="Abort build if SEI update fails (default: fall back to prior SEI cache)")
     args = parser.parse_args()
 
     t0 = time.time()
@@ -1185,22 +1224,74 @@ def main() -> int:
                 print(f"  - {uf}: {prev_cnt} -> {new_cnt} (-{diff} sites)", file=sys.stderr)
             return 1
 
-    unique_ids = {s["id"] for s in all_sites}
-    print(f"Total unique sites: {len(unique_ids)} across {len(uf_counts)} UFs in {time.time() - t0:.1f}s", flush=True)
+    unique_lic_ids = {s["id"] for s in all_sites}
+    print(f"Total unique Licenciamento sites: {len(unique_lic_ids)} across {len(uf_counts)} UFs in {time.time() - t0:.1f}s", flush=True)
 
-    if len(unique_ids) < args.min_sites:
-        print(f"ERROR: site count {len(unique_ids)} < minimum {args.min_sites}", file=sys.stderr)
+    if len(unique_lic_ids) < args.min_sites:
+        print(f"ERROR: site count {len(unique_lic_ids)} < minimum {args.min_sites}", file=sys.stderr)
         return 1
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Fetch / incrementally update SEI pending cell sites and reconcile against Licenciamento
+    pending_sei_sites: List[dict] = []
+    sei_graduated = 0
+    sei_upgraded = 0
+    sei_high_water_date = ""
+    if not args.no_sei:
+        import sei_fetcher
+
+        prev_sei_cache: Optional[dict] = None
+        if not args.sei_force_backfill:
+            if args.sei_prev_cache and args.sei_prev_cache.is_file():
+                prev_sei_cache = sei_fetcher.load_sei_cache_file(args.sei_prev_cache)
+            elif args.sei_prev_cache_url:
+                prev_sei_cache = sei_fetcher.fetch_sei_cache_url(args.sei_prev_cache_url)
+
+        sei_cache_obj: Optional[dict] = None
+        sei_store: Optional[sei_fetcher.SeiSiteStore] = None
+        try:
+            sei_cache_obj, sei_store, _sei_stats = sei_fetcher.update_sei_cache(
+                prev_cache=prev_sei_cache,
+                backfill_days=args.sei_backfill_days,
+                workers=args.sei_workers,
+                retries=min(args.retries, 4),
+                max_pages=args.sei_max_pages,
+            )
+        except Exception as e:
+            if args.strict_sei:
+                print(f"ERROR: SEI update failed (--strict-sei): {e}", file=sys.stderr)
+                return 1
+            print(f"[sei] WARN: SEI update failed ({e}); falling back to previous SEI cache", file=sys.stderr, flush=True)
+            if prev_sei_cache is not None:
+                sei_cache_obj = prev_sei_cache
+                sei_store = sei_fetcher.SeiSiteStore(prev_sei_cache.get("sites", []))
+
+        if sei_store is not None and sei_cache_obj is not None:
+            pending_sei_sites, sei_graduated, sei_upgraded = sei_fetcher.reconcile_sei_with_licenciamento(
+                sei_store, all_sites, prune_matched=True
+            )
+            sei_cache_obj["sites"] = list(sei_store.sites.values())
+            sei_high_water_date = str(sei_cache_obj.get("highWaterDate", ""))
+            sei_out_path = args.out_dir / "sei-cache.json.xz"
+            sei_size = sei_fetcher.save_sei_cache_file(sei_out_path, sei_cache_obj, preset=args.preset)
+            print(
+                f"[sei] Reconciled: {len(pending_sei_sites)} new SEI sites, {sei_upgraded} Licenciamento upgrades, "
+                f"{sei_graduated} graduated; saved {sei_out_path} ({sei_size / 1024:.1f} KB)",
+                flush=True,
+            )
+
+    combined_sites = all_sites + pending_sei_sites
+    unique_ids = {s["id"] for s in combined_sites}
 
     equipments = load_equipments(args.equipments)
     print(f"[equipments] Bundling {len(equipments)} equipment records from {args.equipments}", flush=True)
 
     generated_at = int(time.time())
-    raw_bin = encode_binary(all_sites, generated_at, equipments=equipments)
+    raw_bin = encode_binary(combined_sites, generated_at, equipments=equipments)
     compressed = lzma.compress(raw_bin, format=lzma.FORMAT_XZ, preset=args.preset)
     sha256 = hashlib.sha256(compressed).hexdigest()
 
-    args.out_dir.mkdir(parents=True, exist_ok=True)
     bin_name = "anatel-sites.bin.xz"
     bin_path = args.out_dir / bin_name
     bin_path.write_bytes(compressed)
@@ -1209,6 +1300,11 @@ def main() -> int:
         "formatVersion": FORMAT_VERSION,
         "generatedAt": generated_at,
         "siteCount": len(unique_ids),
+        "licenciamentoSiteCount": len(unique_lic_ids),
+        "seiSiteCount": len(pending_sei_sites),
+        "seiUpgradedSiteCount": sei_upgraded,
+        "seiGraduatedCount": sei_graduated,
+        "seiHighWaterDate": sei_high_water_date,
         "equipmentCount": len(equipments),
         "ufCount": len(uf_counts),
         "ufCounts": dict(sorted(uf_counts.items())),

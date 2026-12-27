@@ -58,6 +58,8 @@ class AnatelPinCache private constructor(
         // Precompute fast filter masks once per query
         val showInactive = filter.showInactive
         val massiveOnly = filter.massiveMimoOnly
+        val showSei = filter.showSei
+        val seiOnly = filter.seiOnly
 
         val hasEntityFilter = filter.entities.isNotEmpty()
         val allowedEntities: BooleanArray? = if (hasEntityFilter) {
@@ -106,6 +108,10 @@ class AnatelPinCache private constructor(
 
             val fl = flags[i].toInt()
             if (!showInactive && (fl and FLAG_ACTIVE) == 0) return false
+            val isSei = (fl and FLAG_SEI) != 0
+            val isSeiUpgrade = (fl and FLAG_SEI_UPGRADE) != 0
+            if (seiOnly && !isSei) return false
+            if (!showSei && isSei && !isSeiUpgrade) return false
             if (massiveOnly && (fl and FLAG_MASSIVE_MIMO) == 0) return false
             if (allowedEntities != null && !allowedEntities[entityIds[i].toInt()]) return false
             if (reqTechMask != 0 && (techMasks[i].toInt() and reqTechMask) == 0) return false
@@ -127,6 +133,7 @@ class AnatelPinCache private constructor(
                         lon = lons[i].toDouble(),
                         active = (flags[i].toInt() and FLAG_ACTIVE) != 0,
                         techMask = techMasks[i].toInt(),
+                        isSei = (flags[i].toInt() and FLAG_SEI) != 0,
                     ),
                 )
                 if (pins.size > maxUnclusteredPins) {
@@ -151,6 +158,7 @@ class AnatelPinCache private constructor(
         var singleStationId = -1L
         var singleEntityIdx = -1
         var singleActive = true
+        var singleIsSei = false
     }
 
     private inline fun clusterMatching(zoom: Double, matches: (Int) -> Boolean): ViewportData.Clusters {
@@ -177,6 +185,7 @@ class AnatelPinCache private constructor(
                 b.singleStationId = stationIds[i]
                 b.singleEntityIdx = entityIds[i].toInt()
                 b.singleActive = (flags[i].toInt() and FLAG_ACTIVE) != 0
+                b.singleIsSei = (flags[i].toInt() and FLAG_SEI) != 0
             }
             b.count++
         }
@@ -195,6 +204,7 @@ class AnatelPinCache private constructor(
                     singleStationId = if (b.count == 1) b.singleStationId else null,
                     singleEntity = if (b.count == 1 && b.singleEntityIdx in entityNames.indices) entityNames[b.singleEntityIdx] else null,
                     singleActive = b.singleActive,
+                    singleIsSei = b.singleIsSei,
                 ),
             )
         }
@@ -206,6 +216,8 @@ class AnatelPinCache private constructor(
         private const val FLAG_MASSIVE_MIMO = 1 shl 1
         private const val FLAG_NR_SA = 1 shl 2
         private const val FLAG_NR_NSA = 1 shl 3
+        private const val FLAG_SEI = 1 shl 4
+        private const val FLAG_SEI_UPGRADE = 1 shl 5
 
         val EMPTY = AnatelPinCache(
             count = 0,
@@ -247,7 +259,7 @@ class AnatelPinCache private constructor(
 
             var idx = 0
             readable.rawQuery(
-                "SELECT station_id, lat, lon, entity, tech_mask, active, has_massive_mimo FROM sites",
+                "SELECT station_id, lat, lon, entity, tech_mask, active, has_massive_mimo, is_sei, sei_upgrade FROM sites",
                 null,
             ).use { c ->
                 while (c.moveToNext() && idx < total) {
@@ -266,6 +278,8 @@ class AnatelPinCache private constructor(
                     var fl = 0
                     if (c.getInt(5) == 1) fl = fl or FLAG_ACTIVE
                     if (c.getInt(6) == 1) fl = fl or FLAG_MASSIVE_MIMO
+                    if (c.getInt(7) == 1) fl = fl or FLAG_SEI
+                    if (c.getInt(8) == 1) fl = fl or FLAG_SEI_UPGRADE
                     flags[idx] = fl.toByte()
                     idx++
                 }

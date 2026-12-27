@@ -25,6 +25,13 @@ object AnatelBinaryCodec {
         'A'.code.toByte(), 'N'.code.toByte(), 'A'.code.toByte(), 'T'.code.toByte(),
         'E'.code.toByte(), 'L'.code.toByte(), '1'.code.toByte(), 0,
     )
+    private val SEI_TRAILER_MAGIC = byteArrayOf(
+        'S'.code.toByte(), 'E'.code.toByte(), 'I'.code.toByte(), 'X'.code.toByte(),
+        '1'.code.toByte(), 0,
+    )
+    private const val SEI_TRAILER_VERSION = 2
+    const val SEI_KIND_NEW = 1
+    const val SEI_KIND_UPGRADE = 2
     const val FORMAT_VERSION = 2
     const val MIN_FORMAT_VERSION = 1
 
@@ -42,21 +49,35 @@ object AnatelBinaryCodec {
         val siteCount: Int,
     )
 
+    data class SeiSiteMeta(
+        val stationId: Long,
+        val indicativeName: String,
+        val seiProtocol: String,
+        val seiDate: String,
+        val seiKind: Int = SEI_KIND_NEW,
+        val upgradedBandsCsv: String = "",
+    ) {
+        val isUpgrade: Boolean get() = seiKind == SEI_KIND_UPGRADE
+        val upgradedBands: Set<String>
+            get() = if (upgradedBandsCsv.isBlank()) emptySet() else upgradedBandsCsv.split(',').filter { it.isNotBlank() }.toSet()
+    }
+
     data class DecodedArchive(
         val header: Header,
         val sites: List<AnatelSite>,
         val equipments: List<EquipmentInfo> = emptyList(),
     )
 
-    /** Reads an XZ-compressed `anatel-sites.bin.xz` stream and emits equipments + each [AnatelSite]. */
+    /** Reads an XZ-compressed `anatel-sites.bin.xz` stream and emits equipments, each [AnatelSite], and optional SEI metadata. */
     fun decodeXzStream(
         input: InputStream,
         onHeader: (Header) -> Unit = {},
         onEquipment: (List<EquipmentInfo>) -> Unit = {},
         onSite: (AnatelSite) -> Unit,
+        onSeiMeta: (List<SeiSiteMeta>) -> Unit = {},
     ): Header {
         XZInputStream(BufferedInputStream(input, 64 * 1024)).use { xz ->
-            return decodeRawStream(BufferedInputStream(xz, 64 * 1024), onHeader, onEquipment, onSite)
+            return decodeRawStream(BufferedInputStream(xz, 64 * 1024), onHeader, onEquipment, onSite, onSeiMeta)
         }
     }
 
@@ -64,16 +85,41 @@ object AnatelBinaryCodec {
     fun decodeXz(input: InputStream): DecodedArchive {
         val list = ArrayList<AnatelSite>()
         var eqs: List<EquipmentInfo> = emptyList()
-        val header = decodeXzStream(input, onEquipment = { eqs = it }, onSite = { list.add(it) })
-        return DecodedArchive(header, list, eqs)
+        var seiMetaMap: Map<Long, SeiSiteMeta> = emptyMap()
+        val header = decodeXzStream(
+            input = input,
+            onEquipment = { eqs = it },
+            onSite = { list.add(it) },
+            onSeiMeta = { metaList -> seiMetaMap = metaList.associateBy { it.stationId } },
+        )
+        val mergedSites = if (seiMetaMap.isEmpty()) {
+            list
+        } else {
+            list.map { s ->
+                val m = seiMetaMap[s.stationId]
+                if (m != null) {
+                    s.copy(
+                        isSei = true,
+                        isSeiUpgrade = m.isUpgrade,
+                        seiUpgradedBands = m.upgradedBands,
+                        indicativeName = m.indicativeName.ifEmpty { null },
+                        seiProtocol = m.seiProtocol.ifEmpty { null },
+                    )
+                } else {
+                    s
+                }
+            }
+        }
+        return DecodedArchive(header, mergedSites, eqs)
     }
 
-    /** Decodes an uncompressed `ANATEL1` binary stream (v1 or v2). */
+    /** Decodes an uncompressed `ANATEL1` binary stream (v1 or v2, plus optional `SEIX1` SEI trailer). */
     fun decodeRawStream(
         input: InputStream,
         onHeader: (Header) -> Unit = {},
         onEquipment: (List<EquipmentInfo>) -> Unit = {},
         onSite: (AnatelSite) -> Unit,
+        onSeiMeta: (List<SeiSiteMeta>) -> Unit = {},
     ): Header {
         val r = Reader(input)
         val magic = r.readBytes(8)
@@ -233,6 +279,41 @@ object AnatelBinaryCodec {
                 ),
             )
         }
+
+        // Optional backwards-compatible SEI metadata trailer (`SEIX1\0`).
+        val firstTrailerByte = r.tryReadU8()
+        if (firstTrailerByte == (SEI_TRAILER_MAGIC[0].toInt() and 0xFF)) {
+            val rest = r.readBytes(SEI_TRAILER_MAGIC.size - 1)
+            var magicMatch = true
+            for (idx in rest.indices) {
+                if (rest[idx] != SEI_TRAILER_MAGIC[idx + 1]) {
+                    magicMatch = false
+                    break
+                }
+            }
+            if (magicMatch) {
+                val trailerVer = r.readU8()
+                if (trailerVer == 1 || trailerVer == SEI_TRAILER_VERSION) {
+                    val seiCount = r.readUVarint().toInt()
+                    if (seiCount in 0..2_000_000) {
+                        val seiList = ArrayList<SeiSiteMeta>(seiCount)
+                        var prevSeiId = 0L
+                        for (idx in 0 until seiCount) {
+                            val sid = prevSeiId + r.readUVarint()
+                            prevSeiId = sid
+                            val seiKind = if (trailerVer >= 2) r.readU8() else SEI_KIND_NEW
+                            val indicativeName = r.readString()
+                            val seiProtocol = r.readString()
+                            val seiDate = r.readString()
+                            val upgradedBandsCsv = if (trailerVer >= 2) r.readString() else ""
+                            seiList.add(SeiSiteMeta(sid, indicativeName, seiProtocol, seiDate, seiKind, upgradedBandsCsv))
+                        }
+                        onSeiMeta(seiList)
+                    }
+                }
+            }
+        }
+
         return header
     }
 
@@ -382,6 +463,26 @@ object AnatelBinaryCodec {
                 }
             }
         }
+
+        // Optional backwards-compatible SEI metadata trailer (`SEIX1\0` v2).
+        val seiSites = ordered.filter { it.isSei }
+        if (seiSites.isNotEmpty()) {
+            w.writeBytes(SEI_TRAILER_MAGIC)
+            w.writeU8(SEI_TRAILER_VERSION)
+            w.writeUVarint(seiSites.size.toLong())
+            var prevSeiId = 0L
+            for (s in seiSites) {
+                w.writeUVarint(s.stationId - prevSeiId)
+                prevSeiId = s.stationId
+                w.writeU8(if (s.isSeiUpgrade) SEI_KIND_UPGRADE else SEI_KIND_NEW)
+                w.writeString(s.indicativeName.orEmpty())
+                w.writeString(s.seiProtocol.orEmpty())
+                val seiDate = s.techs.asSequence().flatMap { it.bands.asSequence() }
+                    .mapNotNull { it.licensingDate }.maxOrNull().orEmpty()
+                w.writeString(seiDate)
+                w.writeString(s.seiUpgradedBands.sorted().joinToString(","))
+            }
+        }
         out.flush()
     }
 
@@ -396,6 +497,8 @@ object AnatelBinaryCodec {
     }
 
     private class Reader(private val input: InputStream) {
+        fun tryReadU8(): Int = input.read()
+
         fun readU8(): Int {
             val b = input.read()
             if (b < 0) throw EOFException("Unexpected EOF")

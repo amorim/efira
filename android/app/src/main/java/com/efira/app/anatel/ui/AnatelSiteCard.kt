@@ -93,13 +93,34 @@ fun AnatelSiteCard(
             val dotColor = remember(site.entity) { Color(AndroidColor.parseColor(AnatelMapLayer.entityColorHex(site.entity))) }
             Box(Modifier.size(14.dp).background(dotColor, CircleShape))
             Column(Modifier.weight(1f)) {
-                Text(
-                    "${site.entity} · #${site.stationId}" + if (!site.active) " (Inactive)" else "",
-                    style = AppType.lg,
-                    color = colors.foreground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        "${site.entity} · ${site.displayId}" + if (!site.active) " (Inactive)" else "",
+                        style = AppType.lg,
+                        color = colors.foreground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (site.isSei) {
+                        val seiAmber = Color(0xFFF59E0B)
+                        Box(
+                            Modifier
+                                .background(seiAmber.copy(alpha = 0.18f), RoundedCornerShape(6.dp))
+                                .border(1.dp, seiAmber.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                if (site.isSeiUpgrade) "SEI Upgrade" else "SEI",
+                                style = AppType.xsSemibold,
+                                color = seiAmber,
+                            )
+                        }
+                    }
+                }
                 Text(
                     listOf(site.city, site.uf).filter { it.isNotBlank() }.joinToString(" / "),
                     style = AppType.xs,
@@ -111,7 +132,7 @@ fun AnatelSiteCard(
                 Modifier
                     .size(34.dp)
                     .pressable({
-                        val uri = Uri.parse("geo:${site.lat},${site.lon}?q=${site.lat},${site.lon}(${Uri.encode("${site.entity} #${site.stationId}")})")
+                        val uri = Uri.parse("geo:${site.lat},${site.lon}?q=${site.lat},${site.lon}(${Uri.encode("${site.entity} ${site.displayId}")})")
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
                     }, shape = CircleShape, pressedScale = 0.9f),
                 contentAlignment = Alignment.Center,
@@ -160,7 +181,7 @@ fun AnatelSiteCard(
                         ) {
                             Box(Modifier.size(8.dp).background(pillDot, CircleShape))
                             Text(
-                                "${s.entity} #${s.stationId}",
+                                "${s.entity} ${s.displayId}" + if (s.isSei) " (SEI)" else "",
                                 style = AppType.xsSemibold,
                                 color = if (active) colors.primary else colors.foreground,
                             )
@@ -215,7 +236,7 @@ fun AnatelSiteCard(
                                         .padding(horizontal = 7.dp, vertical = 3.dp),
                                 ) {
                                     Text(
-                                        "#${i + 1} ${c.site.stationId} ($cPct%)",
+                                        "#${i + 1} ${c.site.displayId} ($cPct%)",
                                         style = AppType.xs,
                                         color = if (c.site.stationId == site.stationId) colors.primary else colors.mutedForeground,
                                     )
@@ -223,6 +244,55 @@ fun AnatelSiteCard(
                             }
                         }
                     }
+                }
+            }
+
+            // SEI pending-licensing / pending-upgrade notice & protocol copy row
+            if (site.isSei) {
+                val seiAmber = Color(0xFFF59E0B)
+                val proto = site.seiProtocol
+                val headerLabel = when {
+                    site.isSeiUpgrade && !proto.isNullOrBlank() -> "SEI Upgrade · $proto"
+                    site.isSeiUpgrade -> "SEI Pending Upgrade"
+                    !proto.isNullOrBlank() -> "SEI Process · $proto"
+                    else -> "Anatel SEI Filing"
+                }
+                val descLabel = if (site.isSeiUpgrade) {
+                    val namePart = site.indicativeName?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    "Pending Anatel upgrade on licensed station$namePart — highlighted bands are from SEI."
+                } else {
+                    "Pending Anatel licensing approval (may already be active on-air)."
+                }
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .background(seiAmber.copy(alpha = 0.12f), RoundedCornerShape(10.dp))
+                        .border(1.dp, seiAmber.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+                        .pressable({
+                            if (!proto.isNullOrBlank()) {
+                                clipboard.setText(AnnotatedString(proto))
+                                Toast.makeText(context, "SEI protocol copied", Toast.LENGTH_SHORT).show()
+                            }
+                        }, shape = RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            headerLabel,
+                            style = AppType.xsSemibold,
+                            color = seiAmber,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!proto.isNullOrBlank()) {
+                            AppIcon(R.drawable.ic_copy, tint = seiAmber, size = 13.dp)
+                        }
+                    }
+                    Text(
+                        descLabel,
+                        style = AppType.xs,
+                        color = colors.mutedForeground,
+                    )
                 }
             }
 
@@ -279,6 +349,7 @@ fun AnatelSiteCard(
                             activeTech.tech == "NR" -> "n$cleanBand"
                             else -> "B$cleanBand"
                         }
+                        val isUpgradedBand = site.isSeiUpgrade && "${activeTech.tech}:${band.band}" in site.seiUpgradedBands
                         Column(
                             Modifier
                                 .fillMaxWidth()
@@ -286,13 +357,28 @@ fun AnatelSiteCard(
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
                                 Text(
                                     bandTag + (band.nrMode?.let { " ($it)" } ?: ""),
                                     style = AppType.smSemibold,
                                     color = colors.foreground,
-                                    modifier = Modifier.weight(1f),
                                 )
+                                if (isUpgradedBand) {
+                                    val seiAmber = Color(0xFFF59E0B)
+                                    Box(
+                                        Modifier
+                                            .background(seiAmber.copy(alpha = 0.18f), RoundedCornerShape(5.dp))
+                                            .border(1.dp, seiAmber.copy(alpha = 0.6f), RoundedCornerShape(5.dp))
+                                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                                    ) {
+                                        Text("SEI", style = AppType.xsSemibold, color = seiAmber)
+                                    }
+                                }
+                                Box(Modifier.weight(1f))
                                 Text(bwSummary, style = AppType.smSemibold, color = colors.primary)
                             }
                             if (band.carriers.isNotEmpty()) {

@@ -388,4 +388,90 @@ class AnatelUnitTest {
         // If trueSite is missing from Anatel DB, mirrorSite (outside converged SitePlacer disk) is rejected -> empty -> "?" marker
         assertTrue(TowerEstimator.scoreCandidates(obs, listOf(mirrorSite)).isEmpty())
     }
+
+    @Test
+    fun binaryCodec_seiTrailerRoundTripAndBackwardsCompatibility() {
+        val licensed = AnatelSite(
+            stationId = 8486L,
+            uf = "SP",
+            city = "São Paulo",
+            address = "Av. Paulista, 1000",
+            entity = "Vivo",
+            lat = -23.561414,
+            lon = -46.655881,
+            active = true,
+            techMask = AnatelTech.LTE.bit,
+            hasMassiveMimo = false,
+            vendors = emptyList(),
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(AnatelBandInfo("7", listOf(MergedCarrier(2660.0, 20.0, 2650.0, 2670.0)))),
+                    sectors = listOf(AnatelSector(azimuthDeg = 0, bands = listOf("7"))),
+                ),
+            ),
+        )
+        val seiSite = licensed.copy(
+            stationId = AnatelSite.SEI_SYNTHETIC_ID_BASE + 42L,
+            uf = "CE",
+            city = "Crateús",
+            entity = "TIM",
+            lat = -5.186758,
+            lon = -40.828901,
+            isSei = true,
+            indicativeName = "PRIOR_0225",
+            seiProtocol = "53500.170203/2026-35",
+        )
+
+        val seiUpgradeSite = licensed.copy(
+            stationId = 9001L,
+            isSei = true,
+            isSeiUpgrade = true,
+            seiUpgradedBands = setOf("NR:78", "LTE:3"),
+            indicativeName = "SP_UP_01",
+            seiProtocol = "53500.170999/2026-44",
+        )
+
+        val baos = java.io.ByteArrayOutputStream()
+        AnatelBinaryCodec.encodeXz(listOf(seiSite, seiUpgradeSite, licensed), generatedAtSec = 1798340000L, out = baos)
+        val encoded = baos.toByteArray()
+
+        // New decoder reads licensed, SEI upgrade, and new SEI sites with full SEI metadata, keeping format version 2
+        val decoded = AnatelBinaryCodec.decodeXz(encoded.inputStream())
+        assertEquals(2, decoded.header.version)
+        assertEquals(3, decoded.sites.size)
+
+        val outLic = decoded.sites[0]
+        assertFalse(outLic.isSei)
+        assertFalse(outLic.isSeiUpgrade)
+        assertNull(outLic.indicativeName)
+        assertEquals("#8486", outLic.displayId)
+
+        val outUpgrade = decoded.sites[1]
+        assertTrue(outUpgrade.isSei)
+        assertTrue(outUpgrade.isSeiUpgrade)
+        assertEquals(setOf("NR:78", "LTE:3"), outUpgrade.seiUpgradedBands)
+        assertEquals("SP_UP_01", outUpgrade.indicativeName)
+        assertEquals("53500.170999/2026-44", outUpgrade.seiProtocol)
+        assertEquals("#9001", outUpgrade.displayId)
+
+        val outSei = decoded.sites[2]
+        assertTrue(outSei.isSei)
+        assertFalse(outSei.isSeiUpgrade)
+        assertTrue(outSei.seiUpgradedBands.isEmpty())
+        assertEquals("PRIOR_0225", outSei.indicativeName)
+        assertEquals("53500.170203/2026-35", outSei.seiProtocol)
+        assertEquals("PRIOR_0225", outSei.displayId)
+
+        // Filter JSON backwards compatibility (legacy JSON without showSei/seiOnly defaults to showSei=true, seiOnly=false)
+        val legacyFilter = AnatelFilter.fromJsonString("""{"entities":["Vivo"],"massiveMimoOnly":false}""")
+        assertTrue(legacyFilter.showSei)
+        assertFalse(legacyFilter.seiOnly)
+        assertEquals(1, legacyFilter.activeCount)
+
+        val seiOnlyFilter = AnatelFilter.fromJsonString(AnatelFilter(seiOnly = true).toJsonString())
+        assertTrue(seiOnlyFilter.showSei)
+        assertTrue(seiOnlyFilter.seiOnly)
+        assertEquals(1, seiOnlyFilter.activeCount)
+    }
 }

@@ -102,7 +102,7 @@ fun AnatelFilterSheet(
                 AppIcon(R.drawable.ic_search, tint = colors.mutedForeground, size = 16.dp)
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) {
-                        Text("Search city or station ID…", style = AppType.sm, color = colors.mutedForeground)
+                        Text("Search city, station ID, or SEI name…", style = AppType.sm, color = colors.mutedForeground)
                     }
                     BasicTextField(
                         value = query,
@@ -244,6 +244,78 @@ fun AnatelFilterSheet(
                         AppSwitch(
                             checked = filter.massiveMimoOnly,
                             onToggle = { store.prefs.setFilter(filter.copy(massiveMimoOnly = !filter.massiveMimoOnly)) },
+                        )
+                    }
+                }
+
+                // SEI (unlicensed / pending) site toggles
+                if (options.hasSei) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .pressable({
+                                val nextShow = !filter.showSei
+                                store.prefs.setFilter(
+                                    filter.copy(
+                                        showSei = nextShow,
+                                        seiOnly = if (!nextShow) false else filter.seiOnly,
+                                    ),
+                                )
+                            }, shape = RoundedCornerShape(8.dp))
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Include SEI (pending licensing) sites",
+                            style = AppType.sm,
+                            color = colors.foreground,
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppSwitch(
+                            checked = filter.showSei,
+                            onToggle = {
+                                val nextShow = !filter.showSei
+                                store.prefs.setFilter(
+                                    filter.copy(
+                                        showSei = nextShow,
+                                        seiOnly = if (!nextShow) false else filter.seiOnly,
+                                    ),
+                                )
+                            },
+                        )
+                    }
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .pressable({
+                                val nextOnly = !filter.seiOnly
+                                store.prefs.setFilter(
+                                    filter.copy(
+                                        seiOnly = nextOnly,
+                                        showSei = if (nextOnly) true else filter.showSei,
+                                    ),
+                                )
+                            }, shape = RoundedCornerShape(8.dp))
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "SEI (pending licensing) sites only",
+                            style = AppType.sm,
+                            color = colors.foreground,
+                            modifier = Modifier.weight(1f),
+                        )
+                        AppSwitch(
+                            checked = filter.seiOnly,
+                            onToggle = {
+                                val nextOnly = !filter.seiOnly
+                                store.prefs.setFilter(
+                                    filter.copy(
+                                        seiOnly = nextOnly,
+                                        showSei = if (nextOnly) true else filter.showSei,
+                                    ),
+                                )
+                            },
                         )
                     }
                 }

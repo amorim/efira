@@ -70,8 +70,9 @@ fun AnatelSyncSheet(
                 Column(Modifier.weight(1f)) {
                     Text("Anatel Database", style = AppType.lg, color = colors.foreground)
                     if (options.totalSites > 0) {
+                        val seiSuffix = if (options.seiSites > 0) " (${options.seiSites} SEI)" else ""
                         Text(
-                            "${options.syncedUfs.size} states · ${options.totalSites} sites · Updated $lastUpdatedLabel",
+                            "${options.syncedUfs.size} states · ${options.totalSites} sites$seiSuffix · Updated $lastUpdatedLabel",
                             style = AppType.xs,
                             color = colors.mutedForeground,
                         )
