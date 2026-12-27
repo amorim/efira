@@ -27,12 +27,12 @@ mkdir -p "$out"
 "$bin/aarch64-linux-android28-clang" -O2 -s -D_GNU_SOURCE -Wall -Wextra -o "$out/efira-qlogd" "$here/efira-qlogd.c" -ldl -lm
 
 # The Shannon helper (Samsung Exynos modems): a plain Android executable.
-"$bin/aarch64-linux-android28-clang" -O2 -s -D_GNU_SOURCE -Wall -o "$out/efira-sdmd" "$here/efira-sdmd.c"
+"$bin/aarch64-linux-android28-clang" -O2 -s -Wall -o "$out/efira-sdmd" "$here/efira-sdmd.c"
 
 # The MediaTek helper: a plain Android executable (openpty is in bionic from API 23; libdl for the vendor's filter
 # library, opened at run time).
-"$bin/aarch64-linux-android28-clang" -O2 -s -D_GNU_SOURCE -Wall -o "$out/efira-mtkd" "$here/efira-mtkd.c" -ldl
-"$bin/armv7a-linux-androideabi26-clang" -O2 -s -D_GNU_SOURCE -Wall -o "$out/efira-mtkd-arm" "$here/efira-mtkd.c" -ldl
+"$bin/aarch64-linux-android28-clang" -O2 -s -Wall -o "$out/efira-mtkd" "$here/efira-mtkd.c" -ldl
+"$bin/armv7a-linux-androideabi26-clang" -O2 -s -Wall -o "$out/efira-mtkd-arm" "$here/efira-mtkd.c" -ldl
 
 # The UNISOC / Spreadtrum helper (64-bit and 32-bit ARM).
 "$bin/aarch64-linux-android28-clang" -O2 -s -Wall -Wextra -Werror -pthread -o "$out/efira-unisocd" "$here/efira-unisocd.c"
