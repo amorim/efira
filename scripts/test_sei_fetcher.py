@@ -107,11 +107,14 @@ class SeiFetcherTests(unittest.TestCase):
     def test_proceeding_html_parser(self) -> None:
         sample_html = """
         <tr><td><b>Interessados:</b></td><td>Empresa Terceira<br />Telefonica Brasil S.a.<br /></td></tr>
+        <tr><td><input title="Planilha" value="18559800"/><span>Acesso Restrito</span></td></tr>
+        <tr><td><input title="Relatório" value="18559801"/><a onclick="window.open('md_pesq_documento_consulta_externa.php?pdf=1')"></a></td></tr>
         <tr><td><input title="Planilha" value="18559825"/><a onclick="window.open('md_pesq_documento_consulta_externa.php?a=2')"></a></td></tr>
         <tr><td><input title="Planilha" value="18559811"/><a onclick="window.open('md_pesq_documento_consulta_externa.php?a=1')"></a></td></tr>
         """
         entity, planilhas = sf.parse_proceeding_html(sample_html)
         self.assertEqual(entity, "Vivo")
+        # Restricted Planilha 18559800 must NOT steal Relatorio 18559801's window.open link
         self.assertEqual([p[0] for p in planilhas], ["18559811", "18559825"])
 
     def test_chronological_sei_merge_and_smart_matching(self) -> None:

@@ -42,7 +42,8 @@ val buildCommit: String = git("rev-parse", "--short=8", "HEAD")?.takeIf { it.isN
 // name. A published source snapshot has a single commit, so it stores the count in version.properties (build=<n>).
 val snapshotBuild: Int? = rootProject.file("version.properties").takeIf { it.isFile }
     ?.let { file -> Properties().apply { file.inputStream().use { load(it) } }.getProperty("build")?.trim()?.toIntOrNull() }
-val commitCount: Int = snapshotBuild ?: git("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 1
+val forkCommits: Int = git("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 1
+val commitCount: Int = (snapshotBuild ?: 0) + forkCommits
 val versionLabel = "1.9-beta"
 
 // Machine-local values, never in git: the SDK path and the efira.* keys below.

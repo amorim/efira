@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime
+import gc
 import hashlib
 import html
 import io
@@ -83,14 +84,16 @@ _PROT_RE = re.compile(
     re.S,
 )
 _INTERESSADO_RE = re.compile(r"<b>Interessados?:</b>\s*</td>\s*<td[^>]*>(.*?)</td>", re.S | re.I)
-_PLANILHA_RE = re.compile(
-    r'title="([^"]*Planilha[^"]*)"[^>]*value="(\d+)".*?window\.open\(\'(md_pesq_documento_consulta_externa\.php[^\']+)\'',
-    re.S | re.I,
-)
+_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.S | re.I)
+_PLANILHA_INPUT_RE = re.compile(r'title="[^"]*Planilha[^"]*"[^>]*value="(\d+)"', re.S | re.I)
+_DOC_OPEN_RE = re.compile(r"window\.open\('(md_pesq_documento_consulta_externa\.php[^']+)'", re.S | re.I)
 _INVALID_XML_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _CELL_TECH_BYTES_RE = re.compile(rb"(?i)>\s*(NR|LTE|WCDMA|WDCMA|GSM|5G|4G|3G|2G|UMTS|CDMA)\s*<")
 _COL_LETTERS_RE = re.compile(r"([A-Z]+)")
 _NON_ALNUM_RE = re.compile(r"[^A-Z0-9]+")
+
+MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024  # 40 MB safety cap per HTTP response
+SEI_BATCH_SIZE = 50  # Process & merge chronologically in small batches to keep RAM flat
 
 _GENERIC_INDICATIVES = {
     "", "NA", "N/A", "NONE", "NULL", "TESTE", "TEST", "ERB", "ESTACAO",
@@ -174,6 +177,8 @@ def _http_request(
     headers: Optional[Dict[str, str]] = None,
     timeout: int = 30,
     retries: int = 4,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    total_deadline_sec: int = 90,
 ) -> Tuple[bytes, Dict[str, str]]:
     hdrs = {"User-Agent": SEI_USER_AGENT}
     if headers:
@@ -181,15 +186,28 @@ def _http_request(
     last_err: Optional[Exception] = None
     for attempt in range(1, retries + 1):
         try:
+            deadline = time.monotonic() + max(timeout, total_deadline_sec)
             req = urllib.request.Request(url, data=data, headers=hdrs)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read()
                 resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
-                return raw, resp_hdrs
+                cl = resp_hdrs.get("content-length")
+                if cl and cl.isdigit() and int(cl) > max_bytes:
+                    raise RuntimeError(f"Response too large ({int(cl)} bytes > {max_bytes})")
+                chunks = bytearray()
+                while True:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"Download exceeded {total_deadline_sec}s wall-clock deadline")
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    chunks.extend(chunk)
+                    if len(chunks) > max_bytes:
+                        raise RuntimeError(f"Response exceeded {max_bytes} bytes")
+                return bytes(chunks), resp_hdrs
         except Exception as e:
             last_err = e
             if attempt < retries:
-                time.sleep(min(20.0, 1.5 * (2 ** (attempt - 1))))
+                time.sleep(min(15.0, 1.5 * (2 ** (attempt - 1))))
     raise RuntimeError(f"HTTP failed after {retries} retries for {url}: {last_err}")
 
 
@@ -233,13 +251,21 @@ def parse_proceeding_html(page_html: str) -> Tuple[str, List[Tuple[str, str]]]:
                     break
             entity = bac.normalize_entity(chosen)
 
-    # Extract Planilha documents sorted ascending by numeric doc_id (oldest -> newest revision)
+    # Extract Planilha documents strictly within each <tr> row (so restricted Planilhas
+    # without a public link never accidentally match a subsequent Relatório PDF).
     planilhas: List[Tuple[str, str]] = []
     seen_ids: Set[str] = set()
-    for _title, doc_id, doc_href in _PLANILHA_RE.findall(page_html):
+    for row_html in _TR_RE.findall(page_html):
+        im = _PLANILHA_INPUT_RE.search(row_html)
+        if not im:
+            continue
+        dm = _DOC_OPEN_RE.search(row_html)
+        if not dm:
+            continue
+        doc_id = im.group(1)
         if doc_id not in seen_ids:
             seen_ids.add(doc_id)
-            planilhas.append((doc_id, html.unescape(doc_href)))
+            planilhas.append((doc_id, html.unescape(dm.group(1))))
     planilhas.sort(key=lambda x: int(x[0]) if x[0].isdigit() else 0)
     return entity, planilhas
 
@@ -254,12 +280,43 @@ def _col_ref_to_idx(ref: str) -> Optional[int]:
     return idx - 1
 
 
+_XLSX_SI_TAG = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}si"
+_XLSX_ROW_TAG = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}row"
+_XLSX_C_TAG = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c"
+_XLSX_V_TAG = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v"
+
+
+def _read_zip_xml_until(zf: zipfile.ZipFile, member: str, end_tag: bytes, max_uncompressed: int = 80 * 1024 * 1024) -> bytes:
+    """
+    Streams a ZIP XML member in 64 KB chunks and stops immediately once `end_tag`
+    (e.g. `</worksheet>`) is reached. Prevents Anatel SEI's un-truncated temp-file
+    trailing garbage (sometimes 100s of MB uncompressed) from ever being inflated into RAM.
+    """
+    out = bytearray()
+    tail_len = len(end_tag)
+    with zf.open(member) as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            search_start = max(0, len(out) - tail_len)
+            out.extend(chunk)
+            idx = out.find(end_tag, search_start)
+            if idx >= 0:
+                del out[idx + tail_len :]
+                break
+            if len(out) > max_uncompressed:
+                raise RuntimeError(f"Uncompressed XML {member} exceeded {max_uncompressed} bytes")
+    return bytes(out)
+
+
 def parse_xlsx_rows(raw_bytes: bytes) -> Optional[List[List[str]]]:
     """
-    Fast stdlib-only XLSX reader for SEI objectlist spreadsheets.
+    Streaming stdlib-only XLSX reader for SEI objectlist spreadsheets.
+    - Stops inflating `sheet1.xml` the instant `</worksheet>` is seen (avoids giant
+      trailing garbage buffers from Anatel SEI exports).
     - Prefilters bytes for cellular technologies before XML parsing.
-    - Truncates trailing garbage after `</worksheet>` (known Anatel SEI server quirk).
-    - Strips invalid XML 1.0 control chars before ElementTree parsing.
+    - Uses `ET.iterparse` with `elem.clear()` so large sheets use minimal XML memory.
     Returns None if the spreadsheet contains no cellular technology rows.
     """
     try:
@@ -273,12 +330,8 @@ def parse_xlsx_rows(raw_bytes: bytes) -> Optional[List[List[str]]]:
         if not sheet_names:
             return None
 
-        sst_raw = zf.read("xl/sharedStrings.xml") if "xl/sharedStrings.xml" in names else b""
-        sheet_raw = zf.read(sheet_names[0])
-        # Truncate leftover buffer junk after </worksheet> (observed in Anatel SEI exports)
-        ws_end = sheet_raw.find(b"</worksheet>")
-        if ws_end >= 0:
-            sheet_raw = sheet_raw[: ws_end + len(b"</worksheet>")]
+        sst_raw = _read_zip_xml_until(zf, "xl/sharedStrings.xml", b"</sst>") if "xl/sharedStrings.xml" in names else b""
+        sheet_raw = _read_zip_xml_until(zf, sheet_names[0], b"</worksheet>")
 
         # Fast prefilter: skip non-cellular spreadsheets (microwave FX, PMR/DMR, etc.)
         if not (_CELL_TECH_BYTES_RE.search(sheet_raw) or (sst_raw and _CELL_TECH_BYTES_RE.search(sst_raw))):
@@ -286,21 +339,27 @@ def parse_xlsx_rows(raw_bytes: bytes) -> Optional[List[List[str]]]:
 
         sst: List[str] = []
         if sst_raw:
-            sst_clean = _INVALID_XML_RE.sub(b"", sst_raw)
-            sst_end = sst_clean.find(b"</sst>")
-            if sst_end >= 0:
-                sst_clean = sst_clean[: sst_end + len(b"</sst>")]
-            root = ET.fromstring(sst_clean)
-            for si in root.findall("m:si", _XLSX_NS):
-                sst.append("".join(t.text or "" for t in si.iter(_XLSX_T_TAG)))
+            sst_clean = _INVALID_XML_RE.sub(b"", sst_raw) if _INVALID_XML_RE.search(sst_raw) else sst_raw
+            del sst_raw
+            for _ev, elem in ET.iterparse(io.BytesIO(sst_clean), events=("end",)):
+                if elem.tag == _XLSX_SI_TAG:
+                    sst.append("".join(t.text or "" for t in elem.iter(_XLSX_T_TAG)))
+                    elem.clear()
+            del sst_clean
+        else:
+            del sst_raw
 
-        sheet_clean = _INVALID_XML_RE.sub(b"", sheet_raw)
-        root = ET.fromstring(sheet_clean)
+        sheet_clean = _INVALID_XML_RE.sub(b"", sheet_raw) if _INVALID_XML_RE.search(sheet_raw) else sheet_raw
+        del sheet_raw
         rows: List[List[str]] = []
-        for row_el in root.findall(".//m:sheetData/m:row", _XLSX_NS):
+        for _ev, row_el in ET.iterparse(io.BytesIO(sheet_clean), events=("end",)):
+            if row_el.tag != _XLSX_ROW_TAG:
+                continue
             rvals: Dict[int, str] = {}
             seq_idx = 0
-            for c_el in row_el.findall("m:c", _XLSX_NS):
+            for c_el in row_el:
+                if c_el.tag != _XLSX_C_TAG:
+                    continue
                 ref = c_el.attrib.get("r", "")
                 cidx = _col_ref_to_idx(ref) if ref else seq_idx
                 if cidx is None:
@@ -308,7 +367,7 @@ def parse_xlsx_rows(raw_bytes: bytes) -> Optional[List[List[str]]]:
                 seq_idx = cidx + 1
                 ctype = c_el.attrib.get("t", "")
                 if ctype == "s":
-                    v_el = c_el.find("m:v", _XLSX_NS)
+                    v_el = c_el.find(_XLSX_V_TAG)
                     if v_el is not None and v_el.text and v_el.text.isdigit():
                         s_idx = int(v_el.text)
                         val = sst[s_idx] if 0 <= s_idx < len(sst) else ""
@@ -317,12 +376,13 @@ def parse_xlsx_rows(raw_bytes: bytes) -> Optional[List[List[str]]]:
                 elif ctype == "inlineStr":
                     val = "".join(t.text or "" for t in c_el.iter(_XLSX_T_TAG))
                 else:
-                    v_el = c_el.find("m:v", _XLSX_NS)
+                    v_el = c_el.find(_XLSX_V_TAG)
                     val = v_el.text if (v_el is not None and v_el.text is not None) else ""
                 rvals[cidx] = val
             if rvals:
                 max_c = max(rvals.keys())
                 rows.append([rvals.get(i, "") for i in range(max_c + 1)])
+            row_el.clear()
         return rows
 
 
@@ -540,12 +600,21 @@ def parse_planilha_bytes(
     return list(grouped.values())
 
 
+def _compact_channel(r: dict) -> dict:
+    """Strips None/empty optional fields and `acao` to keep SeiSiteStore RAM & JSON small."""
+    return {k: v for k, v in r.items() if k != "acao" and v is not None and v != ""}
+
+
 def _channel_key(ch: dict) -> str:
-    eff_tx = ch["tx"] if ch["tx"] is not None else ch["rx"]
+    tx = ch.get("tx")
+    rx = ch.get("rx")
+    eff_tx = tx if tx is not None else rx
     tx_khz = int(round(eff_tx * 1000.0)) if eff_tx is not None else 0
-    bw_khz = int(round(ch["bw"] * 1000.0)) if ch["bw"] is not None else 0
-    az = ch["az"] if ch["az"] is not None else -1
-    return f"{ch['tech']}|{ch['band']}|{tx_khz}|{bw_khz}|{az}"
+    bw = ch.get("bw")
+    bw_khz = int(round(bw * 1000.0)) if bw is not None else 0
+    az = ch.get("az")
+    az_i = az if az is not None else -1
+    return f"{ch['tech']}|{ch['band']}|{tx_khz}|{bw_khz}|{az_i}"
 
 
 class SeiSiteStore:
@@ -708,7 +777,7 @@ class SeiSiteStore:
             syn_id = make_synthetic_station_id(sei_key, self.used_synthetic_ids)
             channels: Dict[str, dict] = {}
             for r in active_rows:
-                ch = {k: v for k, v in r.items() if k != "acao"}
+                ch = _compact_channel(r)
                 channels[_channel_key(ch)] = ch
             site = {
                 "sei_key": sei_key,
@@ -746,7 +815,7 @@ class SeiSiteStore:
 
         # Upsert new / modified channels
         for r in active_rows:
-            ch = {k: v for k, v in r.items() if k != "acao"}
+            ch = _compact_channel(r)
             channels[_channel_key(ch)] = ch
 
         # If all channels were removed by excluir, drop the SEI site entirely
@@ -1300,40 +1369,52 @@ def update_sei_cache(
         flush=True,
     )
 
-    # Phase 2: Concurrently download & parse proceeding pages + Planilha spreadsheets
-    all_results: List[Tuple[str, str, List[str], List[dict]]] = []
+    # Phase 2 & 3: Sort oldest -> newest BEFORE fetching and process in small
+    # chronological batches (SEI_BATCH_SIZE) so raw spreadsheet rows are merged into
+    # SeiSiteStore and freed immediately (prevents RAM buildup during 1-year backfill).
+    to_fetch.sort(key=lambda item: (item[2], item[0]))
     failed_procs = 0
+    cellular_filings = 0
+    done_cnt = 0
+    total_to_fetch = len(to_fetch)
+
     if to_fetch:
-        done_cnt = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            fut_map = {}
-            for prot, href, dt_iso in to_fetch:
-                prev_docs = set(seen_protocols.get(prot, {}).get("docs", []))
-                fut = pool.submit(_fetch_and_parse_proceeding, prot, href, dt_iso, prev_docs, retries)
-                fut_map[fut] = prot
-            for fut in concurrent.futures.as_completed(fut_map):
-                prot = fut_map[fut]
-                done_cnt += 1
-                try:
-                    all_results.append(fut.result())
-                except Exception as e:
-                    failed_procs += 1
-                    print(f"[sei] WARN proceeding {prot} failed: {e}", file=sys.stderr, flush=True)
-                if done_cnt % 250 == 0 or done_cnt == len(to_fetch):
+            for start in range(0, total_to_fetch, SEI_BATCH_SIZE):
+                batch = to_fetch[start : start + SEI_BATCH_SIZE]
+                fut_map = {}
+                for prot, href, dt_iso in batch:
+                    prev_docs = set(seen_protocols.get(prot, {}).get("docs", []))
+                    fut = pool.submit(_fetch_and_parse_proceeding, prot, href, dt_iso, prev_docs, retries)
+                    fut_map[fut] = prot
+
+                batch_results: List[Tuple[str, str, List[str], List[dict]]] = []
+                for fut in concurrent.futures.as_completed(fut_map):
+                    prot = fut_map[fut]
+                    done_cnt += 1
+                    try:
+                        batch_results.append(fut.result())
+                    except Exception as e:
+                        failed_procs += 1
+                        print(f"[sei] WARN proceeding {prot} failed: {e}", file=sys.stderr, flush=True)
+
+                # Apply this batch chronologically and immediately release raw rows
+                batch_results.sort(key=lambda r: (r[1], r[0]))
+                for prot, dt_iso, doc_ids, filings in batch_results:
+                    seen_protocols[prot] = {"d": dt_iso, "docs": doc_ids}
+                    for delta in filings:
+                        cellular_filings += 1
+                        store.apply_filing(delta)
+                del batch_results
+                if done_cnt % 500 < SEI_BATCH_SIZE:
+                    gc.collect()
+
+                if done_cnt % 250 < SEI_BATCH_SIZE or done_cnt == total_to_fetch:
                     print(
-                        f"[sei] Inspected {done_cnt}/{len(to_fetch)} proceedings "
-                        f"({time.time() - t0:.1f}s, failed={failed_procs})",
+                        f"[sei] Inspected {done_cnt}/{total_to_fetch} proceedings "
+                        f"({time.time() - t0:.1f}s, sites={len(store.sites)}, failed={failed_procs})",
                         flush=True,
                     )
-
-    # Phase 3: Apply filings chronologically (oldest -> newest) so updates overwrite older state
-    all_results.sort(key=lambda r: (r[1], r[0]))
-    cellular_filings = 0
-    for prot, dt_iso, doc_ids, filings in all_results:
-        seen_protocols[prot] = {"d": dt_iso, "docs": doc_ids}
-        for delta in filings:
-            cellular_filings += 1
-            store.apply_filing(delta)
 
     # Prune very old seenProtocols (> 420 days) and stale SEI sites (> 540 days)
     seen_cutoff = (ref_today - datetime.timedelta(days=420)).isoformat()
