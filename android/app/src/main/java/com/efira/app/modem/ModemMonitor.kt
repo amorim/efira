@@ -109,6 +109,7 @@ class ModemMonitor(
     private val mediatekLog = com.efira.app.modem.mtk.MediatekSource(
         context, android, rawDiag = { settings.modemRawDiag.value.level }, shell = com.efira.app.modem.mtk.MediatekSource.logHelper(context),
     )
+    val remoteMediatek = com.efira.app.remotemtk.RemoteMediatekSource(rawDiag = { settings.modemRawDiag.value.level })
     private val unisoc = com.efira.app.modem.unisoc.UnisocSource(
         context, android, rawDiag = { settings.modemRawDiag.value.level }, rateMs = { settings.modemRate.value.ms },
     )
@@ -362,6 +363,8 @@ class ModemMonitor(
         mediatek.onLogs = signals
         mediatekLog.onDiag = raw
         mediatekLog.onLogs = signals
+        remoteMediatek.onDiag = raw
+        remoteMediatek.onLogs = signals
         unisoc.shell.onLogs = signals
         unisoc.shell.onDiag = raw
         shell.onLogs = signals
@@ -592,8 +595,10 @@ class ModemMonitor(
                 val session = sessionFor(at)
                 for (before in reading.past) session.addPast(before, at)
                 shown = if (reading.held && session.lastReadingAt != null) session.shown(reading) else session.addReading(reading.copy(past = emptyList()))
-                noteDataSim(session, at)
-                noteImsVoice(session, at, reading.snapshot.sims)
+                if (!settings.remoteMtkEnabled.value) {
+                    noteDataSim(session, at)
+                    noteImsVoice(session, at, reading.snapshot.sims)
+                }
                 noteLinks(session, at, reading.snapshot)
                 if (reading.raw != null && session.sampleDue(at)) scope.launch(Dispatchers.IO) { sampleRaws(session) }
             }
@@ -761,10 +766,20 @@ class ModemMonitor(
 
     /** A debug build plays a readings script from its files instead: the emulator has no real network. */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private fun readings(): Flow<Reading> = combine(rootTries, halted) { _, stop -> stop }.flatMapLatest { stop ->
+    private fun readings(): Flow<Reading> = combine(
+        rootTries,
+        halted,
+        settings.remoteMtkEnabled.state,
+        settings.remoteMtkEndpoint.state,
+    ) { _, stop, remoteOn, remoteEndpoint -> Triple(stop, remoteOn, remoteEndpoint) }.flatMapLatest { (stop, remoteOn, remoteEndpoint) ->
         flow {
             // Halted: nothing is read and no helper started until [resume].
             if (stop) return@flow
+            if (remoteOn) {
+                familyState.value = SourceKind.MEDIATEK
+                emitAll(remoteMediatek.readings(remoteEndpoint) { settings.modemRate.value.ms })
+                return@flow
+            }
             val script = if (BuildConfig.DEBUG) File(context.filesDir, ScriptSource.FILE).takeIf { it.isFile } else null
             when {
                 script != null -> emitAll(ScriptSource(script).readings())
@@ -2289,6 +2304,7 @@ class ModemMonitor(
         shannonForcing.shutdown()
         mediatek.shutdown()
         mediatekLog.shutdown()
+        remoteMediatek.shutdown()
         unisoc.shutdown()
         samsungWindow.stop()
         // A last raw sample while the helper is still up (in the background: it may wait for a read), then it quits.
@@ -2358,6 +2374,7 @@ class ModemMonitor(
         shannonForcing.shutdown()
         mediatek.shutdown()
         mediatekLog.shutdown()
+        remoteMediatek.shutdown()
         unisoc.shutdown()
         samsungWindow.stop()
     }

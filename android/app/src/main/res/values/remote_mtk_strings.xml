@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_mtk_group">Remote MediaTek (TCP)</string>
+    <string name="remote_mtk_enable">Stream from remote modem</string>
+    <string name="remote_mtk_enable_hint">Connect to a MediaTek emdlogger1 TCP stream (no root required)</string>
+    <string name="remote_mtk_endpoint">Endpoint (host:port)</string>
+    <string name="remote_mtk_apply">Apply</string>
+    <string name="remote_mtk_connected">Live</string>
+    <string name="remote_mtk_connecting">Connecting</string>
+    <string name="remote_mtk_offline">Offline</string>
+    <string name="remote_mtk_invalid">Enter host:port (e.g. 192.168.91.1:10001)</string>
+</resources>

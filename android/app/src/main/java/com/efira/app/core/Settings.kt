@@ -271,6 +271,13 @@ class Settings(private val context: Context) {
      * muxraw. Logs grow many times larger, so it defaults to off.
      */
     val modemRawDiag: Stored<RawDiag> = enumValue("modemRawDiagLevel", RawDiag.OFF, RawDiag.entries) { it.key }
+    /** Remote MediaTek TCP diagnostic stream (com.efira.app.remotemtk); off uses the local modem. */
+    val remoteMtkEnabled: Stored<Boolean> = boolValue("remoteMtkEnabled", false)
+    val remoteMtkEndpoint: Stored<String> = run {
+        Stored(prefs.getString("remoteMtkEndpoint", null) ?: "192.168.91.1:10001") {
+            prefs.edit().putString("remoteMtkEndpoint", it).apply()
+        }
+    }
     /**
      * Shannon with root: Forcing and the engineering menu drive the modem's own menu over its diagnostic port instead
      * of the vendor's engineering HAL, which Galaxy phones lack. No cell locks that way. Default off; offered only where
