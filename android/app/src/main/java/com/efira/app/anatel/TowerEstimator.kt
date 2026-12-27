@@ -6,6 +6,7 @@ import com.efira.app.modem.ModemState
 import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.Satellite
 import com.efira.app.modem.Sight
 import com.efira.app.modem.SitePlacer
 import com.efira.app.modem.WorkedOutPlace
@@ -100,13 +101,15 @@ class TowerEstimator {
     fun extractObservation(
         state: ModemState?,
         selectedSim: ResolvedSim?,
-        @Suppress("UNUSED_PARAMETER") session: ModemSession?,
+        session: ModemSession?,
         mode: EstimationMode,
     ): Observation? {
         if (mode == EstimationMode.OFF || state == null) return null
         val loc = state.location ?: return null
         val sim = pickSim(state, selectedSim, mode) ?: return null
         val primary = sim.primary?.cell ?: return null
+        val androidNetwork = session?.latest()?.android?.get(sim.sim.slot)?.network
+        if (Satellite.serves(primary, androidNetwork)) return null
         val rat = ratToAnatelTech(primary.rat) ?: return null
         val entity = mapPlmnToEntity(primary.mcc, primary.mnc, sim.sim.carrier)
 

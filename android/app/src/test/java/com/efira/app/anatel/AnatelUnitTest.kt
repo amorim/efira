@@ -176,6 +176,40 @@ class AnatelUnitTest {
 
         // If TA is unavailable and no converged history, do NOT guess
         assertTrue(TowerEstimator.scoreCandidates(obs.copy(taDistanceM = null, history = emptyList()), listOf(towerA)).isEmpty())
+
+        // Satellite connections (e.g. Vivo Starlink 724-35 or NTN band 256) must disable site estimation
+        val satCell = com.efira.app.modem.RadioCell(
+            rat = com.efira.app.modem.Rat.LTE,
+            role = com.efira.app.modem.CellRole.PRIMARY,
+            mcc = "724",
+            mnc = "35",
+            cellId = 11542L shl 8,
+            band = 7,
+            timingAdvance = 10,
+            rsrp = -110.0,
+        )
+        assertTrue(com.efira.app.modem.Satellite.serves(satCell, null))
+        val satSim = com.efira.app.modem.ResolvedSim(
+            sim = com.efira.app.modem.SimRadio(
+                subscriptionId = 1,
+                slot = 0,
+                carrier = "Vivo",
+                mode = com.efira.app.modem.NetworkMode.LTE,
+                cells = listOf(satCell),
+            ),
+            operator = null,
+            primary = com.efira.app.modem.ResolvedCell(cell = satCell, azimuth = null, file = null),
+            secondary = emptyList(),
+            neighbours = emptyList(),
+        )
+        val satState = com.efira.app.modem.ModemState(
+            waiting = false,
+            takenAt = 1000L,
+            source = com.efira.app.modem.SourceKind.ANDROID,
+            sims = listOf(satSim),
+            location = com.efira.app.modem.LatLon(phoneLat, phoneLon, 10f),
+        )
+        assertNull(TowerEstimator().extractObservation(satState, satSim, null, EstimationMode.ALWAYS))
     }
 
     @Test
