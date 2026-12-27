@@ -1101,10 +1101,12 @@ internal fun ModemMapPage(
                         sites = anatel.openedSites,
                         initialStationId = anatel.openedStationId,
                         selectedTech = anatel.selectedTech,
+                        collapsed = anatel.cardCollapsed,
                         catalog = anatel.store.catalog,
                         estimation = anatel.estimation,
                         onSelectCandidate = anatel::selectSite,
                         onSelectTech = { anatel.selectedTech = it },
+                        onToggleCollapsed = { anatel.cardCollapsed = !anatel.cardCollapsed },
                         onClose = {
                             anatel.closeCard()
                             if (bareNow) told = false

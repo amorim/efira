@@ -2,14 +2,14 @@ package com.efira.app.anatel
 
 import android.util.Log
 import com.efira.app.modem.Geo
-import com.efira.app.modem.NetworkMode
-import com.efira.app.modem.Sight
-import com.efira.app.modem.SitePlacer
-import com.efira.app.modem.VendorTracker
-import com.efira.app.modem.log.ModemSession
 import com.efira.app.modem.ModemState
+import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.Sight
+import com.efira.app.modem.SitePlacer
+import com.efira.app.modem.WorkedOutPlace
+import com.efira.app.modem.log.ModemSession
 import com.efira.app.modem.nrArfcnMhz
 import com.efira.app.modem.qc.lteDownlinkMhz
 import com.efira.app.modem.qc.wcdmaDownlinkMhz
@@ -18,22 +18,17 @@ import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.ln
-import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
-import kotlin.math.sqrt
 
 /**
- * Estimates the currently connected Anatel cell site using all available Efira modem data:
- * - Timing Advance (LTE TA, SCS-aware NR Diag TA, Android NR TA µs, RACH Msg2 fallback)
- * - PLMN (Brazil MCC 724 MNC -> Anatel entity) & serving RAT
- * - Serving Band, exact DL frequency (within merged spectrum intervals), and Bandwidth
- * - Root/Diag Carrier Aggregation (CA SCells) & 5G NSA NR anchor/secondary legs
- * - Sector azimuth & half-power beamwidth alignment (tower -> phone bearing)
- * - Qualcomm Diag DL pathloss / RSRP distance sanity
- * - Movement-based multi-point TA ring intersection on the same serving cell
+ * Estimates the currently connected Anatel cell site with a clean two-step approach:
+ * 1. Unique exact TA match: if live Timing Advance matches (within ±1 TA step) exactly 1 tower
+ *    from the same carrier supporting the serving RAT, pick it directly.
+ * 2. Verbatim Efira [SitePlacer]: otherwise, feed the node's [Sight]s through Efira's own
+ *    [SitePlacer.add] + [SitePlacer.place] verbatim and pick the closest same-carrier Anatel site
+ *    to the estimated position (or show an unknown "?" marker if no Anatel site is nearby).
  */
 class TowerEstimator {
     /** Observed carrier (serving PCell, CA SCell, or 5G NSA leg). */
@@ -55,7 +50,7 @@ class TowerEstimator {
         val cellId: Long = 0L,
     )
 
-    /** Extracted radio observation for pure, testable candidate scoring. */
+    /** Extracted radio observation for pure, testable candidate matching. */
     data class Observation(
         val simSlot: Int,
         val phoneLat: Double,
@@ -99,14 +94,13 @@ class TowerEstimator {
     }
 
     /**
-     * Builds an [Observation] from live/replayed Efira [ModemState] for the currently [selectedSim]
-     * (and optional [ModemSession] for RACH TA).
+     * Builds an [Observation] from live/replayed Efira [ModemState] for the currently [selectedSim].
      * Returns null if there is no GPS fix, no serving cell, or [mode] suppresses estimation.
      */
     fun extractObservation(
         state: ModemState?,
         selectedSim: ResolvedSim?,
-        session: ModemSession?,
+        @Suppress("UNUSED_PARAMETER") session: ModemSession?,
         mode: EstimationMode,
     ): Observation? {
         if (mode == EstimationMode.OFF || state == null) return null
@@ -118,17 +112,6 @@ class TowerEstimator {
 
         val (taDistM, taStepM, rawTa) = extractTimingAdvance(sim, rat)
         val carriers = extractCarriers(sim, rat)
-        val pathlossDb = sim.sim.diag?.carriers?.firstOrNull { it.slot == 0 }?.pathloss?.takeIf { it in 40.0..180.0 }
-
-        // Signaling clues already decoded by Efira: RAN vendor (SIB1/2/3) and NR CSI-RS antenna ports (RRC)
-        val sessionView = session?.latest()
-        val ranVendor = sessionView?.let { view ->
-            VendorTracker.keyOf(primary)?.let { k -> view.vendors[k]?.vendor?.title }
-        }
-        val maxCsiPorts = sim.sim.diag?.nr?.mapNotNull { c ->
-            c.csiPorts ?: sessionView?.csiPorts?.of(sim.sim.slot, c.pci, c.arfcn, c.pcell != false, false)
-        }?.maxOrNull() ?: 0
-        val massiveMimoCsi = maxCsiPorts >= 16
         val isNrSa = sim.sim.mode == NetworkMode.NR_SA
 
         val key = CellKey(sim.sim.slot, rat, primary.mcc, primary.mnc, primary.cellId, primary.pci)
@@ -146,11 +129,9 @@ class TowerEstimator {
             taDistanceM = taDistM,
             taStepM = taStepM,
             rsrp = primary.rsrp,
-            pathlossDb = pathlossDb,
+            pathlossDb = null,
             carriers = carriers,
             history = history,
-            ranVendor = ranVendor,
-            massiveMimoCsi = massiveMimoCsi,
             isNrSa = isNrSa,
             mcc = primary.mcc,
             mnc = primary.mnc,
@@ -160,7 +141,7 @@ class TowerEstimator {
         )
     }
 
-    /** End-to-end async estimation querying [store] and ranking candidates inside the TA annulus. */
+    /** End-to-end async estimation using exact ±1 TA unique matching + verbatim Efira [SitePlacer]. */
     suspend fun estimate(
         store: AnatelStore,
         state: ModemState?,
@@ -170,35 +151,10 @@ class TowerEstimator {
     ): TowerEstimationResult? {
         val baseObs = extractObservation(state, selectedSim, session, mode) ?: return null
         val taDistM = baseObs.taDistanceM
-        val marginM = taDistM?.let { taAnnulusMarginM(it, baseObs.taStepM, baseObs.gpsAccuracyM) }
+        val taStepM = baseObs.taStepM ?: LTE_TA_STEP_M
 
-        // Strict TA requirement: without a valid TA we do not guess a connected tower.
-        if (taDistM == null || marginM == null) {
-            val sim = state?.let { pickSim(it, selectedSim, mode) }
-            val p = sim?.primary?.cell
-            val d = sim?.sim?.diag
-            Log.d(
-                "AnatelEst",
-                "NO_TA slot=${baseObs.simSlot} rat=${baseObs.rat} ent=${baseObs.entity} " +
-                    "plmn=${p?.mcc}/${p?.mnc} carrier=${sim?.sim?.carrier} " +
-                    "diagLteTa=${d?.lteTimingAdvance} diagNrTa=${d?.nrTimingAdvance} " +
-                    "cellTa=${p?.timingAdvance} cellTaUs=${p?.timingAdvanceUs}",
-            )
-            return TowerEstimationResult(
-                simSlot = baseObs.simSlot,
-                phoneLat = baseObs.phoneLat,
-                phoneLon = baseObs.phoneLon,
-                taDistanceM = null,
-                taUncertaintyM = null,
-                servingRat = baseObs.rat,
-                servingEntity = baseObs.entity,
-                candidates = emptyList(),
-                sampleCount = baseObs.history.size,
-            )
-        }
-
-        // Load persisted SQLite TA measurements for this node/cell and save a new one as soon as TA updates
-        // and the phone has moved significantly away from all previously saved measurements.
+        // Load persisted SQLite sights for this node (eNB/gNB) and persist spatially distinct TA readings
+        // (separated by SitePlacer's 50 m spot distance) so Efira's SitePlacer builds accurate multi-pass positions.
         val persistedSpots = ArrayList<SpotSample>()
         val mcc = baseObs.mcc
         val mnc = baseObs.mnc
@@ -210,7 +166,7 @@ class TowerEstimator {
                 persistedSpots.add(SpotSample(row.lat, row.lon, row.taDistM, row.rsrp, row.recordedAt, row.cellId))
             }
             val gpsOk = baseObs.gpsAccuracyM == null || baseObs.gpsAccuracyM <= MAX_PERSIST_GPS_ACC_M
-            if (baseObs.taJustUpdated && gpsOk && isFarFromAll(baseObs.phoneLat, baseObs.phoneLon, persistedSpots, MIN_PERSIST_SEPARATION_M)) {
+            if (taDistM != null && gpsOk && isFarFromAll(baseObs.phoneLat, baseObs.phoneLon, persistedSpots, MIN_PERSIST_SEPARATION_M)) {
                 val nowMs = state?.takenAt ?: System.currentTimeMillis()
                 store.recordTaMeasurement(
                     mcc = mcc,
@@ -221,7 +177,7 @@ class TowerEstimator {
                     lat = baseObs.phoneLat,
                     lon = baseObs.phoneLon,
                     taDistM = taDistM,
-                    taStepM = baseObs.taStepM ?: LTE_TA_STEP_M,
+                    taStepM = taStepM,
                     rsrp = baseObs.rsrp,
                     gpsAccM = baseObs.gpsAccuracyM,
                     recordedAt = nowMs,
@@ -232,37 +188,62 @@ class TowerEstimator {
 
         val combinedHistory = mergeSpotHistory(persistedSpots, baseObs.history)
         val obs = baseObs.copy(history = combinedHistory)
+        val placed = runSitePlacer(obs)
 
-        val searchRadiusM = (taDistM + marginM + 100.0).coerceIn(500.0, 35_000.0)
-        val dLat = searchRadiusM / METRES_PER_DEGREE
-        val dLon = dLat / cos(Math.toRadians(obs.phoneLat)).coerceAtLeast(0.2)
+        // If we have neither a live TA nor a usable Efira SitePlacer position, don't guess.
+        if (taDistM == null && (placed == null || !placed.usable)) {
+            return TowerEstimationResult(
+                simSlot = obs.simSlot,
+                phoneLat = obs.phoneLat,
+                phoneLon = obs.phoneLon,
+                taDistanceM = null,
+                taUncertaintyM = null,
+                servingRat = obs.rat,
+                servingEntity = obs.entity,
+                candidates = emptyList(),
+                sampleCount = obs.history.size,
+            )
+        }
+
+        // Build a bounding box covering both the ±1 TA ring around the phone and Efira's SitePlacer area.
+        var minLat = Double.MAX_VALUE
+        var maxLat = -Double.MAX_VALUE
+        var minLon = Double.MAX_VALUE
+        var maxLon = -Double.MAX_VALUE
+        fun expandBox(lat: Double, lon: Double, radiusM: Double) {
+            val dLat = radiusM / METRES_PER_DEGREE
+            val dLon = dLat / cos(Math.toRadians(lat)).coerceAtLeast(0.2)
+            minLat = min(minLat, lat - dLat)
+            maxLat = max(maxLat, lat + dLat)
+            minLon = min(minLon, lon - dLon)
+            maxLon = max(maxLon, lon + dLon)
+        }
+        if (taDistM != null) {
+            expandBox(obs.phoneLat, obs.phoneLon, (taDistM + taStepM + 100.0).coerceIn(400.0, 35_000.0))
+        }
+        if (placed != null && placed.usable) {
+            expandBox(placed.lat, placed.lon, max(placed.radiusM * 1.5, MAX_PLACED_MATCH_MIN_M).coerceAtMost(MAX_PLACED_MATCH_CAP_M) + 100.0)
+        }
 
         val candidates = store.queryCandidates(
-            minLat = obs.phoneLat - dLat,
-            maxLat = obs.phoneLat + dLat,
-            minLon = obs.phoneLon - dLon,
-            maxLon = obs.phoneLon + dLon,
+            minLat = minLat,
+            maxLat = maxLat,
+            minLon = minLon,
+            maxLon = maxLon,
             entity = obs.entity,
             tech = obs.rat,
         )
 
-        val ranked = scoreCandidates(obs, candidates).take(MAX_RESULTS)
-
-        // When no compatible Anatel tower is found, check if our spatially-separated TA circles
-        // have converged with high confidence (using Efira's SitePlacer) to place a "?" marker.
-        val unknownGuess = if (ranked.isEmpty()) {
-            estimateUnknownTower(obs)
-        } else {
-            null
-        }
+        val ranked = scoreCandidates(obs, candidates, precomputedPlace = placed).take(MAX_RESULTS)
+        val unknownGuess = if (ranked.isEmpty()) estimateUnknownTower(obs, precomputedPlace = placed) else null
 
         val topSummary = ranked.take(3).joinToString(" | ") { c ->
-            "#${c.site.stationId}(${c.site.entity},d=${c.distanceM.toInt()}m,sc=${"%.2f".format(Locale.ROOT, c.score)},cf=${(c.confidence * 100).toInt()}%,${c.reasons.joinToString(",")})"
+            "${c.site.displayId}(${c.site.entity},d=${c.distanceM.toInt()}m,cf=${(c.confidence * 100).toInt()}%,${c.reasons.joinToString(",")})"
         }
         Log.d(
             "AnatelEst",
-            "slot=${obs.simSlot} rat=${obs.rat} ent=${obs.entity} ta=${taDistM.toInt()}±${marginM.toInt()}m " +
-                "spots=${obs.history.size} vendor=${obs.ranVendor} mMimo=${obs.massiveMimoCsi} sa=${obs.isNrSa} " +
+            "slot=${obs.simSlot} rat=${obs.rat} ent=${obs.entity} ta=${taDistM?.toInt() ?: -1}±${taStepM.toInt()}m " +
+                "spots=${obs.history.size} placed=${placed?.let { "${it.radiusM.toInt()}m(usable=${it.usable})" } ?: "none"} " +
                 "dbCand=${candidates.size} ranked=${ranked.size} unknown=${unknownGuess != null} top=[$topSummary]",
         )
         return TowerEstimationResult(
@@ -270,7 +251,7 @@ class TowerEstimator {
             phoneLat = obs.phoneLat,
             phoneLon = obs.phoneLon,
             taDistanceM = taDistM,
-            taUncertaintyM = marginM,
+            taUncertaintyM = if (taDistM != null) taStepM else placed?.radiusM,
             servingRat = obs.rat,
             servingEntity = obs.entity,
             candidates = ranked,
@@ -311,7 +292,6 @@ class TowerEstimator {
             }
             val taUs = primary?.timingAdvanceUs
             if (taUs != null && taUs in 0..1000) {
-                // Timing advance in microseconds is round-trip propagation delay; one-way = 150 m/µs.
                 return Triple(taUs * 150.0, 150.0, taUs)
             }
         } else if (rat == AnatelTech.GSM) {
@@ -320,11 +300,9 @@ class TowerEstimator {
                 return Triple(ta * 553.85, 553.85, ta)
             }
         }
-        // No stale RACH fallback: when live TA goes stale (displays "-"), return null so no guess is shown.
         return Triple(null, null, null)
     }
 
-    /** Returns true when a valid TA reading just appeared or changed for [key]. */
     private fun detectTaUpdate(key: CellKey, rawTa: Int?): Boolean {
         if (rawTa == null) return false
         synchronized(trackHistory) {
@@ -342,7 +320,6 @@ class TowerEstimator {
         val out = ArrayList<ObservedCarrier>(8)
         val diag = sim.sim.diag
 
-        // 1. Primary cell from RadioCell
         sim.primary?.cell?.let { c ->
             val dl = downlinkMhz(primaryRat, c.arfcn)
             val bw = c.bandwidthKhz?.let { it / 1000.0 }
@@ -350,7 +327,6 @@ class TowerEstimator {
             out.add(ObservedCarrier(primaryRat, band, dl, bw, isPrimary = true))
         }
 
-        // 2. Diag LTE carriers (PCell + configured/active SCells)
         if (diag != null) {
             for (c in diag.carriers) {
                 val dl = c.earfcn?.let { lteDownlinkMhz(it.toInt()) }
@@ -361,7 +337,6 @@ class TowerEstimator {
                     out.add(carrier)
                 }
             }
-            // 3. Diag NR carriers (SA PCell / NSA PSCell + NR SCells)
             for (c in diag.nr) {
                 val dl = (c.dlArfcn ?: c.arfcn).let { nrArfcnMhz(it.toInt()) }
                 val band = c.band?.toString() ?: dl?.let { AnatelCsvParser.frequencyToBand(AnatelTech.NR, it) }
@@ -373,7 +348,6 @@ class TowerEstimator {
             }
         }
 
-        // 4. Secondary cells from Android / NetMonster
         for (sec in sim.secondary) {
             val c = sec.cell
             val tech = ratToAnatelTech(c.rat) ?: continue
@@ -389,7 +363,6 @@ class TowerEstimator {
 
     private fun recordSpot(key: CellKey, spot: SpotSample, nowMs: Long): List<SpotSample> = synchronized(trackHistory) {
         val list = trackHistory.getOrPut(key) { ArrayList(16) }
-        // Expire stale spots so old TA/GPS readings from earlier in a drive never invert current scores
         if (nowMs > 0L) {
             list.removeAll { it.atMs > 0L && nowMs - it.atMs > MAX_SPOT_AGE_MS }
         }
@@ -398,10 +371,8 @@ class TowerEstimator {
             list.add(spot)
             if (list.size > MAX_SPOTS_PER_CELL) list.removeAt(0)
         } else if (spot.taDistanceM != null) {
-            // Always refresh the stationary spot with the latest live TA & GPS fix
             list[list.lastIndex] = spot
         }
-        // Keep history bounded to recent 24 cells.
         while (trackHistory.size > 24) {
             val oldest = trackHistory.keys.first()
             trackHistory.remove(oldest)
@@ -413,11 +384,13 @@ class TowerEstimator {
         private const val LTE_TA_STEP_M = 78.12
         private const val METRES_PER_DEGREE = 111_195.0
         private const val MIN_SPOT_MOVE_M = 40.0
-        private const val MAX_SPOTS_PER_CELL = 12
-        private const val MAX_SPOT_AGE_MS = 5 * 60_000L
+        private const val MAX_SPOTS_PER_CELL = 24
+        private const val MAX_SPOT_AGE_MS = 10 * 60_000L
         private const val MAX_RESULTS = 6
-        const val MIN_PERSIST_SEPARATION_M = 150.0
+        const val MIN_PERSIST_SEPARATION_M = 50.0
         private const val MAX_PERSIST_GPS_ACC_M = 60.0
+        private const val MAX_PLACED_MATCH_MIN_M = 450.0
+        private const val MAX_PLACED_MATCH_CAP_M = 1_200.0
         const val MIN_UNKNOWN_SAMPLES = 3
         const val UNKNOWN_MAX_RADIUS_M = 350.0
 
@@ -443,88 +416,59 @@ class TowerEstimator {
         }
 
         /**
-         * Efira [SitePlacer]-equivalent log-likelihood evaluated at a candidate tower `(lat, lon)`:
-         * - Student's t (df = 3, sigma = max(100m, taStep)) on all TA circles (robust to single stale TA)
-         * - Bayesian per-cell RSRP log-distance pathloss (30 dB/decade, marginalizing unknown TX power)
-         * - Calm factor `max(1, spots.size / 12)` to prevent correlated tracks from drowning radio metadata
+         * Runs Efira's [SitePlacer] verbatim (`SitePlacer.add` + `SitePlacer.place`) on all collected
+         * spots for the serving node (plus the current live reading).
          */
-        internal fun efiraSpotLogLikelihood(
-            siteLat: Double,
-            siteLon: Double,
-            spots: List<SpotSample>,
-            sigmaTaM: Double,
-        ): Double {
-            if (spots.isEmpty()) return 0.0
-            val calm = max(1.0, spots.size / 12.0)
-
-            // Group RSRP stats per cellId (same math as SitePlacer.Field.likely)
-            val cellCount = HashMap<Long, Int>(4)
-            val cellSum = HashMap<Long, Double>(4)
-            val cellSq = HashMap<Long, Double>(4)
-
-            var out = 0.0
-            for (sp in spots) {
-                val away = Geo.distance(sp.lat, sp.lon, siteLat, siteLon)
-                if (sp.taDistanceM != null) {
-                    val off = (away - sp.taDistanceM) / sigmaTaM
-                    out -= 2.0 * ln(1.0 + off * off / 3.0)
-                }
-                if (sp.rsrp != null) {
-                    val near = sp.rsrp + 10.0 * RSRP_FALL * log10(max(away, RSRP_NEAREST_M) / 1000.0)
-                    val cid = sp.cellId
-                    cellCount[cid] = (cellCount[cid] ?: 0) + 1
-                    cellSum[cid] = (cellSum[cid] ?: 0.0) + near
-                    cellSq[cid] = (cellSq[cid] ?: 0.0) + near * near
-                }
+        fun runSitePlacer(obs: Observation): WorkedOutPlace? {
+            val defaultCell = obs.cellId ?: 1L
+            var sights = emptyList<Sight>()
+            for (sp in obs.history) {
+                if (sp.taDistanceM == null && sp.rsrp == null) continue
+                sights = SitePlacer.add(
+                    sights,
+                    Sight(
+                        cell = if (sp.cellId != 0L) sp.cellId else defaultCell,
+                        lat = sp.lat,
+                        lon = sp.lon,
+                        rsrp = sp.rsrp,
+                        distanceM = sp.taDistanceM,
+                    ),
+                )
             }
-
-            for ((cid, count) in cellCount) {
-                val sum = cellSum[cid] ?: 0.0
-                val sq = cellSq[cid] ?: 0.0
-                val sure = count / RSRP_LEVEL_VAR + 1.0 / RSRP_USUAL_VAR
-                val level = (sum / RSRP_LEVEL_VAR + RSRP_USUAL_LEVEL / RSRP_USUAL_VAR) / sure
-                out -= ((sq - 2.0 * level * sum + count * level * level) / RSRP_LEVEL_VAR +
-                    (level - RSRP_USUAL_LEVEL) * (level - RSRP_USUAL_LEVEL) / RSRP_USUAL_VAR) / 2.0 +
-                    ln(sqrt(sure))
+            if (obs.taDistanceM != null || obs.rsrp != null) {
+                sights = SitePlacer.add(
+                    sights,
+                    Sight(
+                        cell = defaultCell,
+                        lat = obs.phoneLat,
+                        lon = obs.phoneLon,
+                        rsrp = obs.rsrp,
+                        distanceM = obs.taDistanceM,
+                    ),
+                )
             }
-            return out / calm
+            if (sights.isEmpty()) return null
+            return SitePlacer.place(sights)
         }
 
-        private const val RSRP_FALL = 3.0
-        private const val RSRP_NEAREST_M = 30.0
-        private const val RSRP_LEVEL_VAR = 8.0 * 8.0
-        private const val RSRP_USUAL_LEVEL = -99.0
-        private const val RSRP_USUAL_VAR = 14.0 * 14.0
-
         /**
-         * Uses Efira's [SitePlacer] to trilaterate an unmapped/misplaced tower when no compatible
-         * Anatel site exists. Requires at least [MIN_UNKNOWN_SAMPLES] spatially separated TA circles
-         * and a high-confidence 80% credible radius (<= [UNKNOWN_MAX_RADIUS_M]).
+         * Places a "?" marker using Efira's [SitePlacer] verbatim when no compatible Anatel site is
+         * near the converged position. Requires at least [MIN_UNKNOWN_SAMPLES] spatially separated TA
+         * readings and a tight credible radius (<= [UNKNOWN_MAX_RADIUS_M]).
          */
-        fun estimateUnknownTower(obs: Observation): UnknownTowerGuess? {
+        fun estimateUnknownTower(obs: Observation, precomputedPlace: WorkedOutPlace? = null): UnknownTowerGuess? {
             val timed = obs.history.filter { it.taDistanceM != null }
             if (timed.size < MIN_UNKNOWN_SAMPLES) return null
 
-            // Select spatially well-separated TA spots so close readings cannot inflate confidence
             val distinct = ArrayList<SpotSample>(timed.size)
             for (sp in timed) {
-                if (isFarFromAll(sp.lat, sp.lon, distinct, MIN_PERSIST_SEPARATION_M * 0.8)) {
+                if (isFarFromAll(sp.lat, sp.lon, distinct, 120.0)) {
                     distinct.add(sp)
                 }
             }
             if (distinct.size < MIN_UNKNOWN_SAMPLES) return null
 
-            val defaultCell = obs.cellId ?: 1L
-            val sights = distinct.map { sp ->
-                Sight(
-                    cell = if (sp.cellId != 0L) sp.cellId else defaultCell,
-                    lat = sp.lat,
-                    lon = sp.lon,
-                    rsrp = sp.rsrp,
-                    distanceM = sp.taDistanceM,
-                )
-            }
-            val placed = SitePlacer.place(sights) ?: return null
+            val placed = precomputedPlace ?: runSitePlacer(obs) ?: return null
             if (!placed.measured || placed.radiusM > UNKNOWN_MAX_RADIUS_M) return null
 
             return UnknownTowerGuess(
@@ -537,212 +481,127 @@ class TowerEstimator {
             )
         }
 
-        /** Computes the allowed TA annulus tolerance margin (± metres around TA distance). */
-        fun taAnnulusMarginM(taDistanceM: Double, taStepM: Double?, gpsAccuracyM: Double?): Double {
-            val stepMargin = max((taStepM ?: LTE_TA_STEP_M) * 2.5, 220.0)
-            val gpsMargin = (gpsAccuracyM ?: 0.0).coerceIn(0.0, 200.0)
-            val relMargin = taDistanceM * 0.08
-            return stepMargin + gpsMargin + relMargin
-        }
-
         /**
-         * Hybrid Efira SitePlacer + Anatel radio-fingerprint scoring function (unit-testable).
-         * Combines:
-         * 1. Efira's Student-t TA ring + Bayesian per-cell RSRP pathloss log-likelihood across all spots
-         * 2. Efira's 2D [SitePlacer] posterior gate when multi-point trilateration has converged
-         * 3. Anatel PLMN/operator, band/DL/BW, CA/NSA, sector back-lobe veto, SIB vendor, and Massive MIMO
+         * Two-step serving tower matcher (pure & unit-testable):
+         * 1. If live TA matches (within ±1 TA step) **only 1** tower of the same carrier supporting
+         *    the serving RAT, return it immediately with 100% confidence.
+         * 2. Otherwise, use Efira's [SitePlacer] verbatim (`SitePlacer.add` + `SitePlacer.place`)
+         *    and pick the closest same-carrier Anatel site to its estimated coordinates.
          */
-        fun scoreCandidates(obs: Observation, sites: List<AnatelSite>): List<TowerCandidate> {
-            val curTa = obs.taDistanceM ?: return emptyList()
+        fun scoreCandidates(
+            obs: Observation,
+            sites: List<AnatelSite>,
+            precomputedPlace: WorkedOutPlace? = null,
+        ): List<TowerCandidate> {
             if (sites.isEmpty()) return emptyList()
 
-            val marginM = taAnnulusMarginM(curTa, obs.taStepM, obs.gpsAccuracyM)
-            val primaryCarrier = obs.carriers.firstOrNull { it.isPrimary } ?: obs.carriers.firstOrNull()
-            val secondaryCarriers = obs.carriers.filter { it !== primaryCarrier }
-            val sigmaTa = max(obs.taStepM ?: LTE_TA_STEP_M, obs.gpsAccuracyM ?: 0.0).coerceAtLeast(100.0)
-
-            // Ensure current live reading is included in the spot list evaluated by Efira's likelihood model
-            val allSpots = ArrayList<SpotSample>(obs.history.size + 1)
-            allSpots.addAll(obs.history)
-            val curSpot = SpotSample(obs.phoneLat, obs.phoneLon, curTa, obs.rsrp, 0L, obs.cellId ?: 0L)
-            if (allSpots.none { Geo.distance(it.lat, it.lon, curSpot.lat, curSpot.lon) < 15.0 && it.taDistanceM != null }) {
-                allSpots.add(curSpot)
+            val eligible = sites.filter { site ->
+                (obs.entity == null || site.entity.equals(obs.entity, ignoreCase = true)) &&
+                    site.techInfo(obs.rat) != null
             }
-            val timedSpots = allSpots.filter { it.taDistanceM != null }
+            if (eligible.isEmpty()) return emptyList()
 
-            // Run Efira's 2D SitePlacer when we have >= 2 spatially separated TA circles
-            val placed = if (timedSpots.size >= 2) {
-                val defaultCell = obs.cellId ?: 1L
-                val sights = allSpots.map { sp ->
-                    Sight(
-                        cell = if (sp.cellId != 0L) sp.cellId else defaultCell,
-                        lat = sp.lat,
-                        lon = sp.lon,
-                        rsrp = sp.rsrp,
-                        distanceM = sp.taDistanceM,
-                    )
+            val primaryCarrier = obs.carriers.firstOrNull { it.isPrimary } ?: obs.carriers.firstOrNull()
+
+            // Check if we have >= 2 spatially separated TA spots so SitePlacer actually triangulates
+            // (a single short TA ring of e.g. 200 m would otherwise look "usable" centered on the phone).
+            val distinctTimed = ArrayList<SpotSample>()
+            for (sp in obs.history) {
+                if (sp.taDistanceM != null && isFarFromAll(sp.lat, sp.lon, distinctTimed, MIN_PERSIST_SEPARATION_M)) {
+                    distinctTimed.add(sp)
                 }
-                SitePlacer.place(sights)
+            }
+            if (obs.taDistanceM != null && isFarFromAll(obs.phoneLat, obs.phoneLon, distinctTimed, MIN_PERSIST_SEPARATION_M)) {
+                distinctTimed.add(SpotSample(obs.phoneLat, obs.phoneLon, obs.taDistanceM, obs.rsrp, 0L, obs.cellId ?: 0L))
+            }
+            val convergedPlace = if (distinctTimed.size >= 2) {
+                (precomputedPlace ?: runSitePlacer(obs))?.takeIf { it.usable }
             } else {
                 null
             }
-            val convergedPlace = placed?.takeIf { it.usable }
 
-            val scored = ArrayList<TowerCandidate>(sites.size)
-            for (site in sites) {
-                val distM = Geo.distance(obs.phoneLat, obs.phoneLon, site.lat, site.lon)
-                // Hard TA annulus gate on current live TA (relaxed slightly if SitePlacer already converged tightly)
-                val gateMargin = if (convergedPlace != null) marginM * 1.35 else marginM
-                if (abs(distM - curTa) > gateMargin) continue
-
-                // If Efira's SitePlacer converged tightly, reject Anatel sites far outside its credible disk
-                // so a missing/misplaced tower cleanly falls through to the "?" unknown tower marker.
-                if (convergedPlace != null) {
-                    val errFromPlaced = Geo.distance(site.lat, site.lon, convergedPlace.lat, convergedPlace.lon)
-                    val maxPlacedErr = max(convergedPlace.radiusM * 1.6, 550.0)
-                    if (errFromPlaced > maxPlacedErr) continue
-                } else if (timedSpots.size >= 2) {
-                    // Reject towers wildly inconsistent with multi-point TA track
-                    val medianErr = timedSpots.map { sp ->
-                        abs(Geo.distance(sp.lat, sp.lon, site.lat, site.lon) - sp.taDistanceM!!)
-                    }.sorted().let { it[it.size / 2] }
-                    if (medianErr > marginM * 1.35) continue
+            // Step 1: Unique exact TA match (±1 TA step error) with a single tower from the same carrier
+            // (used when multi-point SitePlacer has not yet converged on a distinct 2D position).
+            val curTa = obs.taDistanceM
+            if (curTa != null && convergedPlace == null) {
+                val taStep = obs.taStepM ?: LTE_TA_STEP_M
+                val exactMatches = eligible.filter { site ->
+                    abs(Geo.distance(obs.phoneLat, obs.phoneLon, site.lat, site.lon) - curTa) <= taStep
                 }
-
-                // Require operator match when serving operator is known
-                if (obs.entity != null && !site.entity.equals(obs.entity, ignoreCase = true)) continue
-
-                val bearingTowerToPhone = bearingDeg(site.lat, site.lon, obs.phoneLat, obs.phoneLon)
-                val techInfo = site.techInfo(obs.rat) ?: continue
-
-                var logScore = 0.0
-                val reasons = ArrayList<String>(6)
-                val matchedBands = ArrayList<String>(4)
-
-                // 1. Efira SitePlacer likelihood (Student-t TA rings + Bayesian per-cell RSRP pathloss)
-                logScore += efiraSpotLogLikelihood(site.lat, site.lon, allSpots, sigmaTa)
-                if (convergedPlace != null) {
-                    val errFromPlaced = Geo.distance(site.lat, site.lon, convergedPlace.lat, convergedPlace.lon)
-                    reasons.add("TA+RSRP fit ${errFromPlaced.toInt()} m (${timedSpots.size} pts)")
-                } else {
-                    reasons.add("TA ~${curTa.toInt()} m (tower ${distM.toInt()} m)")
-                }
-
-                // 2. Primary band, exact DL frequency interval, and bandwidth match
-                if (primaryCarrier?.band != null) {
-                    val bandInfo = techInfo.bands.firstOrNull { it.band == primaryCarrier.band }
-                    if (bandInfo != null) {
-                        logScore += 3.5
-                        matchedBands.add(formatBandTag(obs.rat, bandInfo.band))
-                        val dl = primaryCarrier.dlMhz
-                        val bw = primaryCarrier.bwMhz
-                        var addedBandReason = false
-                        if (dl != null) {
-                            val hitCarrier = bandInfo.carriers.firstOrNull { dl in (it.lowMhz - 0.5)..(it.highMhz + 0.5) }
-                            if (hitCarrier != null) {
-                                logScore += 1.5
-                                if (bw != null && abs(hitCarrier.bwMhz - bw) <= 1.0) {
-                                    logScore += 1.5
-                                    reasons.add("${formatBandTag(obs.rat, bandInfo.band)} ${SpectrumAggregator.formatBw(bw)} match")
-                                    addedBandReason = true
-                                }
-                            }
-                        } else if (bw != null && bandInfo.carriers.any { abs(it.bwMhz - bw) <= 1.0 }) {
-                            logScore += 1.0
-                        }
-                        if (!addedBandReason) {
-                            reasons.add("${formatBandTag(obs.rat, bandInfo.band)} match")
-                        }
-                    } else {
-                        logScore -= 6.5
+                if (exactMatches.size == 1) {
+                    val site = exactMatches[0]
+                    val distM = Geo.distance(obs.phoneLat, obs.phoneLon, site.lat, site.lon)
+                    val bearing = bearingDeg(site.lat, site.lon, obs.phoneLat, obs.phoneLon)
+                    val techInfo = site.techInfo(obs.rat)
+                    val bestSector = techInfo?.sectors?.minByOrNull { s ->
+                        angularDiff(bearing, s.azimuthDeg.toDouble())
                     }
+                    val matchedBands = matchedObservedBands(obs, site)
+                    return listOf(
+                        TowerCandidate(
+                            site = site,
+                            score = 10.0,
+                            confidence = 1.0,
+                            distanceM = distM,
+                            taDistanceM = curTa,
+                            bearingFromTowerDeg = bearing,
+                            matchedSector = bestSector,
+                            matchedBands = matchedBands,
+                            reasons = listOf("Unique ±1 TA match (${distM.toInt()} m vs ${curTa.toInt()} m)"),
+                        ),
+                    )
                 }
-
-                // 3. Carrier Aggregation (CA SCells) & 5G NSA leg match
-                if (secondaryCarriers.isNotEmpty()) {
-                    var secMatched = 0
-                    for (sc in secondaryCarriers) {
-                        val scTech = site.techInfo(sc.tech) ?: continue
-                        val scBand = sc.band?.let { b -> scTech.bands.firstOrNull { it.band == b } } ?: continue
-                        secMatched++
-                        matchedBands.add(formatBandTag(sc.tech, scBand.band))
-                        val bwMatch = sc.bwMhz != null && scBand.carriers.any { abs(it.bwMhz - sc.bwMhz) <= 1.0 }
-                        logScore += if (bwMatch) 2.2 else 1.4
-                    }
-                    if (secMatched > 0) {
-                        reasons.add("CA/NSA $secMatched/${secondaryCarriers.size} bands match")
-                    }
-                }
-
-                // 4. Sector azimuth: flat inside normal coverage (0° vs 30° shouldn't bias matching);
-                // only penalize when EVERY sector on the site is clearly facing away (back-lobe veto).
-                val bestSector = techInfo.sectors.minByOrNull { sector ->
-                    val ang = angularDiff(bearingTowerToPhone, sector.azimuthDeg.toDouble())
-                    val bandPenalty = if (primaryCarrier?.band != null && primaryCarrier.band !in sector.bands) 15.0 else 0.0
-                    ang + bandPenalty
-                }
-                if (bestSector != null) {
-                    val angDiff = angularDiff(bearingTowerToPhone, bestSector.azimuthDeg.toDouble())
-                    if (angDiff > 110.0) {
-                        // Back-lobe penalty: stronger at larger distances and on 1–2 sector directional sites
-                        val nearFactor = (distM / 300.0).coerceIn(0.25, 1.0)
-                        val severity = ((angDiff - 110.0) / 70.0).coerceIn(0.0, 1.0)
-                        logScore -= (1.5 + 2.5 * severity) * nearFactor
-                    }
-                }
-
-                // 5. Signaling-derived RAN vendor match (SIB1/SIB2/SIB3 vs Anatel homologated RRUs)
-                if (obs.ranVendor != null && site.vendors.isNotEmpty()) {
-                    if (site.vendors.any { it.equals(obs.ranVendor, ignoreCase = true) }) {
-                        logScore += 3.5
-                        reasons.add("Vendor ${obs.ranVendor} match (SIB)")
-                    } else {
-                        logScore -= 3.0
-                    }
-                }
-
-                // 6. NR CSI-RS Massive MIMO & 5G SA signaling clues
-                if (obs.massiveMimoCsi) {
-                    if (site.hasMassiveMimo) {
-                        logScore += 2.5
-                        reasons.add("Massive MIMO match (CSI-RS)")
-                    } else {
-                        logScore -= 1.5
-                    }
-                }
-                if (obs.isNrSa && techInfo.bands.any { it.nrMode == "SA" || it.nrMode == "SA/NSA" }) {
-                    logScore += 1.2
-                    reasons.add("5G SA licensed")
-                }
-
-                // 7. RF Pathloss / RSRP distance sanity check
-                val freqMhz = primaryCarrier?.dlMhz ?: 1800.0
-                if (obs.pathlossDb != null && distM > 20.0) {
-                    val expectedPl = 32.4 + 20.0 * log10(freqMhz) + 32.0 * log10(distM / 1000.0) + 12.0
-                    val plErr = abs(obs.pathlossDb - expectedPl)
-                    logScore -= (plErr / 22.0).coerceAtMost(3.0)
-                } else if (obs.rsrp != null && distM > 20.0) {
-                    if (obs.rsrp > -78.0 && distM > 3000.0) logScore -= 2.5
-                    if (obs.rsrp < -112.0 && distM < 120.0) logScore -= 1.2
-                }
-
-                scored.add(
-                    TowerCandidate(
-                        site = site,
-                        score = logScore,
-                        confidence = 0.0,
-                        distanceM = distM,
-                        taDistanceM = curTa,
-                        bearingFromTowerDeg = bearingTowerToPhone,
-                        matchedSector = bestSector,
-                        matchedBands = matchedBands.distinct(),
-                        reasons = reasons,
-                    ),
-                )
             }
 
-            if (scored.isEmpty()) return emptyList()
-            scored.sortByDescending { it.score }
+            // Step 2: Verbatim Efira SitePlacer -> find the closest Anatel match to its estimated position.
+            val placed = convergedPlace ?: return emptyList()
+
+            val maxMatchDist = max(placed.radiusM * 1.5, MAX_PLACED_MATCH_MIN_M).coerceAtMost(MAX_PLACED_MATCH_CAP_M)
+            data class PlacedMatch(
+                val site: AnatelSite,
+                val errFromPlacedM: Double,
+                val distFromPhoneM: Double,
+                val primaryBandMatches: Boolean,
+            )
+
+            val nearby = ArrayList<PlacedMatch>()
+            for (site in eligible) {
+                val errFromPlaced = Geo.distance(site.lat, site.lon, placed.lat, placed.lon)
+                if (errFromPlaced > maxMatchDist) continue
+                val distFromPhone = Geo.distance(obs.phoneLat, obs.phoneLon, site.lat, site.lon)
+                val bandMatch = primaryCarrier?.band != null &&
+                    site.techInfo(obs.rat)?.bands?.any { it.band == primaryCarrier.band } == true
+                nearby.add(PlacedMatch(site, errFromPlaced, distFromPhone, bandMatch))
+            }
+            if (nearby.isEmpty()) return emptyList()
+
+            // Closest Anatel tower to Efira's estimated position first (gentle 30 m band tie-breaker for nearly co-located towers).
+            nearby.sortBy { it.errFromPlacedM - if (it.primaryBandMatches) 30.0 else 0.0 }
+
+            val scored = nearby.map { m ->
+                val effectiveErr = (m.errFromPlacedM - if (m.primaryBandMatches) 30.0 else 0.0).coerceAtLeast(0.0)
+                val score = -(effectiveErr / 100.0)
+                val bearing = bearingDeg(m.site.lat, m.site.lon, obs.phoneLat, obs.phoneLon)
+                val bestSector = m.site.techInfo(obs.rat)?.sectors?.minByOrNull { s ->
+                    angularDiff(bearing, s.azimuthDeg.toDouble())
+                }
+                val reasons = ArrayList<String>(2)
+                reasons.add("Efira estimate ${m.errFromPlacedM.toInt()} m away (±${placed.radiusM.toInt()} m)")
+                if (m.primaryBandMatches && primaryCarrier?.band != null) {
+                    reasons.add("${formatBandTag(obs.rat, primaryCarrier.band)} match")
+                }
+                TowerCandidate(
+                    site = m.site,
+                    score = score,
+                    confidence = 0.0,
+                    distanceM = m.distFromPhoneM,
+                    taDistanceM = curTa,
+                    bearingFromTowerDeg = bearing,
+                    matchedSector = bestSector,
+                    matchedBands = matchedObservedBands(obs, m.site),
+                    reasons = reasons,
+                )
+            }
 
             val top = scored.first().score
             val exps = scored.map { exp((it.score - top).coerceAtLeast(-20.0)) }
@@ -750,6 +609,17 @@ class TowerEstimator {
             return scored.mapIndexed { idx, c ->
                 c.copy(confidence = (exps[idx] / sumExp).coerceIn(0.0, 1.0))
             }
+        }
+
+        private fun matchedObservedBands(obs: Observation, site: AnatelSite): List<String> {
+            val out = ArrayList<String>(obs.carriers.size)
+            for (c in obs.carriers) {
+                val b = c.band ?: continue
+                if (site.techInfo(c.tech)?.bands?.any { it.band == b } == true) {
+                    out.add(formatBandTag(c.tech, b))
+                }
+            }
+            return out.distinct()
         }
 
         /** Maps Brazilian MCC 724 MNCs (and carrier name fallback) to normalized Anatel entity names. */

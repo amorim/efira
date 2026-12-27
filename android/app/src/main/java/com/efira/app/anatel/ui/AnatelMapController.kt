@@ -40,6 +40,7 @@ class AnatelMapController(
     var openedSites by mutableStateOf<List<AnatelSite>>(emptyList())
     var openedStationId by mutableStateOf<Long?>(null)
     var selectedTech by mutableStateOf<AnatelTech?>(null)
+    var cardCollapsed by mutableStateOf(false)
     var estimation by mutableStateOf<TowerEstimationResult?>(null)
 
     val hasCardOpen: Boolean get() = openedSites.isNotEmpty()
@@ -50,6 +51,7 @@ class AnatelMapController(
         openedSites = emptyList()
         openedStationId = null
         selectedTech = null
+        cardCollapsed = false
         engine.setAnatelSelected(null)
     }
 
@@ -58,6 +60,7 @@ class AnatelMapController(
             openedSites = listOf(site)
         }
         openedStationId = site.stationId
+        cardCollapsed = false
         engine.setAnatelSelected(site)
     }
 
@@ -121,8 +124,14 @@ fun rememberAnatelMapController(
                 engine.setAnatelZoomingOut(false)
             }
         }
+        val gestureListener: () -> Unit = {
+            if (controller.hasCardOpen && !controller.cardCollapsed) {
+                controller.cardCollapsed = true
+            }
+        }
         engine.addFrameListener(frameListener)
         engine.addIdleListener(idleListener)
+        engine.addGestureListener(gestureListener)
         engine.onAnatelTap = { tap ->
             when (tap) {
                 is AnatelTapResult.Cluster -> {
@@ -145,6 +154,7 @@ fun rememberAnatelMapController(
                             onSiteOpened()
                             controller.openedSites = resolved
                             controller.openedStationId = tap.stationId
+                            controller.cardCollapsed = false
                             val picked = resolved.firstOrNull { it.stationId == tap.stationId } ?: resolved.first()
                             engine.setAnatelSelected(picked)
                         }
@@ -155,6 +165,7 @@ fun rememberAnatelMapController(
         onDispose {
             engine.removeFrameListener(frameListener)
             engine.removeIdleListener(idleListener)
+            engine.removeGestureListener(gestureListener)
             engine.onAnatelTap = null
         }
     }

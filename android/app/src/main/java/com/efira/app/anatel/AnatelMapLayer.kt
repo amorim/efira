@@ -570,14 +570,15 @@ class AnatelMapLayer {
         lastEstResult = result
         lastShowTaRing = showTaRing
         lastShowLowAccuracy = showLowAccuracy
-        if (result == null || result.taDistanceM == null) {
+        if (result == null) {
             taRingJson = EMPTY
             estLinkJson = EMPTY
             estSectorJson = EMPTY
             estUnknownJson = EMPTY
         } else {
-            taRingJson = if (showTaRing && result.taDistanceM > 20.0) {
-                buildCircleGeoJson(result.phoneLat, result.phoneLon, result.taDistanceM)
+            val taDist = result.taDistanceM
+            taRingJson = if (showTaRing && taDist != null && taDist > 20.0) {
+                buildCircleGeoJson(result.phoneLat, result.phoneLon, taDist)
             } else {
                 EMPTY
             }
