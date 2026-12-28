@@ -21,6 +21,7 @@ import com.efira.app.modem.qc.QualcommSource
 import com.efira.app.modem.qc.RawStream
 import com.efira.app.modem.qc.SignallingDrain
 import com.efira.app.modem.qc.hexToBytes
+import com.efira.app.speedtest.LocalNetwork
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -56,7 +57,7 @@ class RemoteQualcommSource internal constructor(
         context: Context,
         rawDiag: () -> Int = { 0 },
         decoder: () -> MessageDecoder? = { null },
-    ) : this(context, rawDiag, decoder, { host, port -> TcpHelperLink(host, port) })
+    ) : this(context, rawDiag, decoder, { host, port -> TcpHelperLink(host, port, context = context) })
 
     private val statusState = MutableStateFlow(RemoteModemStatus())
 
@@ -190,6 +191,7 @@ class RemoteQualcommSource internal constructor(
                     }
                 } catch (error: Exception) {
                     if (!currentCoroutineContext().isActive) break
+                    val localBlocked = LocalNetwork.blocked(error)
                     val message = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
                     statusState.value = RemoteModemStatus(
                         active = true,
@@ -201,8 +203,8 @@ class RemoteQualcommSource internal constructor(
                     emit(emptyReading(wallMs()))
                     runCatching { diagLink.close() }
                     runCatching { qmiLink.close() }
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(RECONNECT_MAX_MS)
+                    delay(if (localBlocked) RECONNECT_MIN_MS else backoffMs)
+                    backoffMs = if (localBlocked) RECONNECT_MIN_MS else (backoffMs * 2).coerceAtMost(RECONNECT_MAX_MS)
                 } finally {
                     runCatching { diagLink.close() }
                     runCatching { qmiLink.close() }

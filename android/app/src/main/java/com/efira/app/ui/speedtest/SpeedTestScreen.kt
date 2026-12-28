@@ -65,7 +65,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import com.efira.app.modem.SearchWords
+import com.efira.app.speedtest.LocalNetwork
+import com.efira.app.ui.components.rememberLocalNetworkPermission
 import com.efira.app.ui.settings.Text
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MonotonicFrameClock
@@ -224,6 +227,14 @@ internal fun SpeedTestScreen(
     val providerTests by tests.providerTests.collectAsStateWithLifecycle()
     val server = servers.firstOrNull { it.id == selectedId } ?: SpeedServer.CLOUDFLARE
     val unit = options.unit
+    val localNetwork = rememberLocalNetworkPermission()
+    val startTest: () -> Unit = {
+        if (!options.cellularOnly && LocalNetwork.localHost(server.base.host) && !localNetwork.allowed) {
+            localNetwork.request { tests.start() }
+        } else {
+            tests.start()
+        }
+    }
     var serversOpen by remember { mutableStateOf(false) }
     var optionsOpen by remember { mutableStateOf(false) }
     var historyOpen by remember { mutableStateOf(false) }
@@ -314,7 +325,7 @@ internal fun SpeedTestScreen(
                             if (onBoth != null) Spacer(Modifier.size(36.dp))
                             AppButton(
                                 stringResource(if (state.phase == Phase.IDLE) R.string.speed_start else R.string.speed_again),
-                                tests::start,
+                                startTest,
                                 icon = R.drawable.ic_play,
                                 modifier = Modifier.widthIn(min = 132.dp),
                                 height = 36.dp,
@@ -1690,6 +1701,7 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
     var address by remember { mutableStateOf("") }
     var checking by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    val localNetwork = rememberLocalNetworkPermission()
     fun close() {
         adding = false
         browsing = null
@@ -1803,7 +1815,7 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
             }
             Spacer(Modifier.height(8.dp))
         } else {
-            fun submit() {
+            fun probeServer() {
                 if (checking) return
                 checking = true
                 error = null
@@ -1823,6 +1835,16 @@ private fun ServersSheet(visible: Boolean, onDismiss: () -> Unit, servers: List<
                             ProbeFailure.Reason.UNKNOWN -> context.getString(R.string.speed_add_unknown)
                         }
                     }
+                }
+            }
+            fun submit() {
+                if (checking) return
+                val text = address.trim()
+                val parsed = (if ("://" in text) text else "https://$text").toHttpUrlOrNull()
+                if (parsed != null && LocalNetwork.localHost(parsed.host) && !localNetwork.allowed) {
+                    localNetwork.request { probeServer() }
+                } else {
+                    probeServer()
                 }
             }
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {

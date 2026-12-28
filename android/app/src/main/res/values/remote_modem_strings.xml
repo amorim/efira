@@ -12,6 +12,10 @@
     <string name="remote_status_live">Live</string>
     <string name="remote_status_connecting">Connecting</string>
     <string name="remote_status_offline">Offline</string>
+    <string name="remote_status_blocked">Blocked</string>
+    <string name="remote_local_network_title">Local network blocked</string>
+    <string name="remote_local_network_hint">Allow Nearby devices so Efira can reach remote modems on your local network.</string>
+    <string name="remote_local_network_short">Allow Nearby devices</string>
     <string name="remote_field_name">Device name</string>
     <string name="remote_field_name_hint">Shown in the Efira header when connected (e.g. Nighthawk M1)</string>
     <string name="remote_field_type">Modem type</string>

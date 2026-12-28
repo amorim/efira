@@ -43,6 +43,15 @@ class RemoteQualcommSourceTest {
 
         assertEquals("192.168.91.1" to 10001, RemoteDevice.parseHostPort("192.168.91.1:10001"))
         assertNull(RemoteDevice.parseHostPort("192.168.91.1"))
+
+        val mtkStatus = com.efira.app.remotemtk.RemoteMtkStatus(
+            active = true,
+            endpoint = "192.168.1.1:10001",
+            error = com.efira.app.speedtest.LocalNetwork.BLOCKED,
+        )
+        val unified = RemoteModemStatus.fromMtk(mtkStatus)
+        assertTrue(unified.localNetworkBlocked)
+        assertEquals(com.efira.app.speedtest.LocalNetwork.BLOCKED, unified.error)
     }
 
     @Test

@@ -1564,6 +1564,7 @@ private fun MapTitleBar(
                     if (!title.remoteActive) ""
                     else when {
                         title.remoteStatus.connected -> stringResource(R.string.remote_status_live)
+                        title.remoteStatus.localNetworkBlocked -> stringResource(R.string.remote_local_network_short)
                         title.remoteStatus.connecting -> stringResource(R.string.remote_status_connecting)
                         else -> stringResource(R.string.remote_status_offline)
                     }

@@ -1,6 +1,7 @@
 package com.efira.app.remotemodem
 
 import com.efira.app.remotemtk.RemoteMtkStatus
+import com.efira.app.speedtest.LocalNetwork
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
@@ -102,6 +103,7 @@ data class RemoteModemStatus(
     val kernel: String = "",
     val hardware: String = "",
 ) {
+    val localNetworkBlocked: Boolean get() = error == LocalNetwork.BLOCKED
     fun formatRate(): String = when {
         rateBps >= 1_048_576L -> "%.1f MB/s".format(rateBps / 1_048_576.0)
         rateBps >= 1_024L -> "%.1f KB/s".format(rateBps / 1_024.0)

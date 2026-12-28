@@ -832,6 +832,7 @@ private fun ModemPage(
             remoteFallbackLine = if (activeRemoteDevice != null) {
                 when {
                     remoteStatus.connected -> stringResource(R.string.remote_status_live)
+                    remoteStatus.localNetworkBlocked -> stringResource(R.string.remote_local_network_short)
                     remoteStatus.connecting -> stringResource(R.string.remote_status_connecting)
                     else -> stringResource(R.string.remote_status_offline)
                 }
