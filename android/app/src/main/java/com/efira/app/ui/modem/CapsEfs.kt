@@ -165,7 +165,7 @@ internal fun ColumnScope.EfsBrowser(modem: ModemMonitor, visible: Boolean, slot:
         Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
     )
     // Read as the page opens, so the warning has the newest backup from its first frame; again with each warning.
-    LaunchedEffect(lock.asking) { modem.partitionBackups.refresh() }
+    LaunchedEffect(lock.asking) { if (!modem.remoteQualcommActive) modem.partitionBackups.refresh() }
     if (lock.asking) EfsUnlockDialog(modem.partitionBackups, { lock.open = true; lock.asking = false }) { lock.asking = false }
     report?.let { EfsReportCard(it) { report = null } }
     if (wrote || restart?.running == true) {

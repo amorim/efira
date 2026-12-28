@@ -926,6 +926,13 @@ internal fun ModemMapPage(
     // lambda handed over instead keeps one instance and swaps its body; its call to recompose the head is dropped while
     // the head's new group is not yet in the slot table (IGNORED), and the lambda then forgets the head for good. A state
     // read stays observed and is retried on the next change; equal values write nothing.
+    val remoteDevices by settings.remoteDevices.state.collectAsStateWithLifecycle()
+    val activeRemoteId by settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
+    val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
+    val showDeviceSwitcher = cursor?.log == null && remoteDevices.isNotEmpty()
+    val activeRemoteDevice = remember(remoteDevices, activeRemoteId, cursor?.log) {
+        if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
+    }
     val mode = sim?.let { modeTitle(it, state.source) }
     val title by androidx.compose.runtime.rememberUpdatedState(
         MapTitle(
@@ -935,6 +942,11 @@ internal fun ModemMapPage(
             lockHeld = cursor != null,
             gps = if (spoofed != null) GpsSource.NETWORK else gps,
             spoofed = spoofed != null,
+            remoteDevices = if (showDeviceSwitcher) remoteDevices else emptyList(),
+            activeRemoteId = if (showDeviceSwitcher) activeRemoteId else null,
+            remoteStatus = remoteStatus,
+            onSelectRemote = { settings.activeRemoteDeviceId.set(it) },
+            remoteActive = activeRemoteDevice != null,
         ),
     )
     val planLayer: (@Composable () -> Unit)? = indoorUi?.let { ui ->
@@ -1490,6 +1502,11 @@ private data class MapTitle(
     val lockHeld: Boolean,
     val gps: GpsSource,
     val spoofed: Boolean,
+    val remoteDevices: List<com.efira.app.remotemodem.RemoteDevice> = emptyList(),
+    val activeRemoteId: String? = null,
+    val remoteStatus: com.efira.app.remotemodem.RemoteModemStatus = com.efira.app.remotemodem.RemoteModemStatus(),
+    val onSelectRemote: (String?) -> Unit = {},
+    val remoteActive: Boolean = false,
 )
 
 @Composable
@@ -1533,8 +1550,25 @@ private fun MapTitleBar(
                 SatelliteMark(title.satellite, 14.dp)
                 Text(text, Modifier.weight(1f, fill = false), style = TITLE_MODE, color = colors.foreground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
-            Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                SubtitleWithVoice(title.network, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
+            Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (title.remoteDevices.isNotEmpty()) {
+                    com.efira.app.remotemodem.RemoteDeviceSwitcher(
+                        devices = title.remoteDevices,
+                        activeId = title.activeRemoteId,
+                        status = title.remoteStatus,
+                        onSelect = title.onSelectRemote,
+                        compact = true,
+                    )
+                }
+                val networkText = title.network.ifEmpty {
+                    if (!title.remoteActive) ""
+                    else when {
+                        title.remoteStatus.connected -> stringResource(R.string.remote_status_live)
+                        title.remoteStatus.connecting -> stringResource(R.string.remote_status_connecting)
+                        else -> stringResource(R.string.remote_status_offline)
+                    }
+                }
+                SubtitleWithVoice(networkText, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
                 // 12 dp keeps the network line at its 12 sp height.
                 AppIcon(R.drawable.ic_chevron_up, tint = colors.mutedForeground, size = 12.dp, modifier = Modifier.graphicsLayer { rotationZ = turn })
             }

@@ -36,7 +36,9 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#ifdef __ANDROID__
 #include <sys/system_properties.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1621,6 +1623,9 @@ static int sip_cap_wanted(void) {
     }
 
     /* Fallback on Samsung hardware: ask ServiceManager for the "secims" binder service. */
+#ifndef __ANDROID__
+    return 0;
+#else
     char mfr[PROP_VALUE_MAX] = "";
     __system_property_get("ro.product.manufacturer", mfr);
     for (int i = 0; mfr[i]; i++) mfr[i] = (char)tolower((unsigned char)mfr[i]);
@@ -1659,6 +1664,7 @@ static int sip_cap_wanted(void) {
         if (waitpid(pid, &status, WNOHANG) == 0) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
     }
     return strstr(out, "secims: found") != NULL;
+#endif
 }
 
 /*

@@ -173,6 +173,9 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
     // After a change without root: what the radio accepted and what it did not.
     var note by remember { mutableStateOf<String?>(null) }
     val shizuku by modem.shizuku.status.collectAsStateWithLifecycle()
+    val remoteDevices by modem.remoteDevices.collectAsStateWithLifecycle()
+    val activeRemoteId by modem.activeRemoteDeviceId.collectAsStateWithLifecycle()
+    val remoteStatus by modem.remoteStatus.collectAsStateWithLifecycle()
     val ready = rooted || shizuku.phase == ShizukuForcing.Phase.READY
     // Rooted, but no modem menu (a Galaxy's Shannon): forcing goes through Android's radio interface.
     val byAndroid by modem.forcingByAndroid.collectAsStateWithLifecycle()
@@ -299,8 +302,8 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
     // Calling over LTE, Wi-Fi and 5G: phone settings, not the modem's, so read separately (root or Shizuku).
     var calls by remember(slot) { mutableStateOf(emptyMap<SimControl.CallKind, Boolean>()) }
     var callsAsked by remember { mutableStateOf(0) }
-    LaunchedEffect(slot, ready, callsAsked) {
-        calls = if (slot == null || !ready) emptyMap() else withContext(Dispatchers.IO) {
+    LaunchedEffect(slot, ready, callsAsked, activeRemoteId) {
+        calls = if (slot == null || !ready || activeRemoteId != null) emptyMap() else withContext(Dispatchers.IO) {
             runCatching { simControl.read().firstOrNull { it.slot == slot && it.enabled }?.let { simControl.calling(it) } }.getOrNull().orEmpty()
         }
     }
@@ -401,8 +404,8 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
     var restartSlot by remember { mutableStateOf<Int?>(null) }
     // What waits for a modem restart waits for the phone's here.
     val phoneRestart = restartBlock(modem) != null
-    // On open or SIM change, read afresh after any read in progress; an open editor shows the new SIM's values.
-    LaunchedEffect(ready, slot) {
+    // On open, SIM change, or remote device switch/connect, read afresh after any read in progress.
+    LaunchedEffect(ready, slot, activeRemoteId, remoteStatus.connected) {
         if (ready && slot != null) {
             snapshotFlow { busy }.first { !it }
             run(null)
@@ -423,7 +426,21 @@ internal fun ForcingPage(modem: ModemMonitor, sim: ResolvedSim?, sims: List<Reso
         // The spinner and clear button go before the SIM switch so it stays put. With no service the title line says
         // so: a lock may have taken the SIM off the air, and this page releases it.
         val line = simLine(sim).ifEmpty { if (sim?.sim?.mode == NetworkMode.NONE) stringResource(R.string.modem_no_service_title) else "" }
-        ModemTitleBar(AnnotatedString(stringResource(R.string.nav_modem_forcing)), line, sims, picked, onSim, simMenu = true, leading = {
+        ModemTitleBar(
+            AnnotatedString(stringResource(R.string.nav_modem_forcing)), line, sims, picked, onSim, simMenu = true,
+            badge = if (remoteDevices.isNotEmpty()) {
+                {
+                    com.efira.app.remotemodem.RemoteDeviceSwitcher(
+                        devices = remoteDevices,
+                        activeId = activeRemoteId,
+                        status = remoteStatus,
+                        onSelect = { modem.selectRemoteDevice(it) },
+                    )
+                }
+            } else {
+                null
+            },
+            leading = {
             val enter = fadeIn(tween(VALUE_MS)) + expandHorizontally(tween(VALUE_MS), expandFrom = Alignment.Start)
             val exit = fadeOut(tween(VALUE_MS)) + shrinkHorizontally(tween(VALUE_MS), shrinkTowards = Alignment.Start)
             AnimatedVisibility(busy, enter = enter, exit = exit) {

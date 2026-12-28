@@ -349,7 +349,7 @@ internal class RootHelper(
 
     /** [request] returning the reply text as the helper wrote it (logs store it that way). */
     @Synchronized
-    fun requestLine(body: JSONObject): String {
+    override fun requestLine(body: JSONObject): String {
         val out = writer ?: throw IOException("$process not connected")
         val input = reader ?: throw IOException("$process not connected")
         try {

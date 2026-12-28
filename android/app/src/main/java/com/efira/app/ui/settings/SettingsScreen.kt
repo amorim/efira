@@ -245,6 +245,8 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                     com.efira.app.ui.modem.CarSettingsRow(settings)
                 }
 
+                com.efira.app.remotemodem.RemoteModemSettingsGroup(settings, services.modem.remoteStatus)
+
                 SettingsGroup(stringResource(R.string.set_group_privacy)) {
                     SwitchRow(stringResource(R.string.set_hide_ids), stringResource(R.string.set_hide_ids_hint), HiddenIds.on, onChange = HiddenIds::set)
                     if (ScreenshotCover.supported) {

@@ -114,9 +114,22 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease
 
+      - name: Build remote Qualcomm modem helpers (armv7 & arm64)
+        id: remote_helpers
+        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabi libc6-dev-armel-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sh ./android/modemd/build-remote.sh android/modemd/out
+          cp android/modemd/out/efira-diagd-linux-armv7 .
+          cp android/modemd/out/efira-diagd-linux-arm64 .
+          sha256sum efira-diagd-linux-armv7 > efira-diagd-linux-armv7.sha256
+          sha256sum efira-diagd-linux-arm64 > efira-diagd-linux-arm64.sha256
+
       - name: Push merged main, tag & prepare release files
         id: release_prep
-        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success' && steps.build.outcome == 'success'
+        if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success' && steps.build.outcome == 'success' && steps.remote_helpers.outcome == 'success'
         run: |
           BUILD_NUM=$(git rev-list --count HEAD)
           VER_LABEL=$(python3 -c 'import re; t=open("android/app/build.gradle.kts").read(); print(re.search(r"val\s+versionLabel\s*=\s*\"([^\"]+)\"", t).group(1))')
@@ -145,6 +158,10 @@ jobs:
             ${{ steps.release_prep.outputs.apk }}
             ${{ steps.release_prep.outputs.sha }}
             version.json
+            efira-diagd-linux-armv7
+            efira-diagd-linux-armv7.sha256
+            efira-diagd-linux-arm64
+            efira-diagd-linux-arm64.sha256
 
       - name: Prepare email notification summary
         id: notify

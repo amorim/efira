@@ -494,6 +494,9 @@ private fun ModemPage(
     // Whose samples the pages show. Both lists are views into its tracks, so what a page keeps holds them.
     val pagesFrom = if (holding) cursor?.session else liveSession
     val shizuku by services.modem.shizuku.status.collectAsStateWithLifecycle()
+    val remoteDevices by services.settings.remoteDevices.state.collectAsStateWithLifecycle()
+    val activeRemoteId by services.settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
+    val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
     val viaShizuku = liveState.source != null && !services.modem.forcibleWithRoot(liveState.source)
     val shizukuReady = viaShizuku && shizuku.phase == com.efira.app.modem.shizuku.ShizukuForcing.Phase.READY
     // Access given or taken in Shizuku's own app reaches no listener here.
@@ -503,7 +506,7 @@ private fun ModemPage(
         if (viaShizuku && shizuku.phase == com.efira.app.modem.shizuku.ShizukuForcing.Phase.IDLE) services.modem.shizuku.connect()
     }
     // force(slot) without a command reads the SIM's current locks; possible once root or Shizuku is available.
-    LaunchedEffect(liveState.source, sim?.sim?.slot, shizukuReady) {
+    LaunchedEffect(liveState.source, sim?.sim?.slot, shizukuReady, activeRemoteId, remoteStatus.connected) {
         val slot = sim?.sim?.slot ?: return@LaunchedEffect
         if ((services.modem.forcibleWithRoot(liveState.source) || shizukuReady) && slot >= 0 && slot !in held) services.modem.force(slot)
     }
@@ -785,6 +788,10 @@ private fun ModemPage(
     // Whether the shown SIM is served from a satellite, by its cell's network or Android's word.
     fun satelliteOf(shown: ResolvedSim?): Boolean =
         shown != null && com.efira.app.modem.Satellite.serves(shown.primary?.cell, view?.android?.get(shown.sim.slot)?.network)
+    val activeRemoteDevice = remember(remoteDevices, activeRemoteId, cursor?.log) {
+        if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
+    }
+    val showDeviceSwitcher = cursor?.log == null && remoteDevices.isNotEmpty()
     val pageTitle: @Composable () -> Unit = {
         TopBar(
             // With no service, the title uses the SIM's last mode.
@@ -809,6 +816,27 @@ private fun ModemPage(
                 holding -> LockButton(held = true) { player.release() }
                 liveSession?.lastReadingAt != null -> LockButton(held = false) { player.hold(mark = services.settings.modemMarkOnHold.value) }
                 else -> null
+            },
+            remoteBadge = if (showDeviceSwitcher) {
+                {
+                    com.efira.app.remotemodem.RemoteDeviceSwitcher(
+                        devices = remoteDevices,
+                        activeId = activeRemoteId,
+                        status = remoteStatus,
+                        onSelect = { services.settings.activeRemoteDeviceId.set(it) },
+                    )
+                }
+            } else {
+                null
+            },
+            remoteFallbackLine = if (activeRemoteDevice != null) {
+                when {
+                    remoteStatus.connected -> stringResource(R.string.remote_status_live)
+                    remoteStatus.connecting -> stringResource(R.string.remote_status_connecting)
+                    else -> stringResource(R.string.remote_status_offline)
+                }
+            } else {
+                null
             },
         )
     }
@@ -1985,6 +2013,8 @@ private fun TopBar(
     onMore: () -> Unit,
     held: String?,
     lock: LockButton?,
+    remoteBadge: (@Composable () -> Unit)? = null,
+    remoteFallbackLine: String? = null,
     modifier: Modifier = Modifier,
 ) {
     // Only what the bar shows is passed on; it rarely changes between readings, so the bar usually skips recomposition
@@ -1993,7 +2023,7 @@ private fun TopBar(
     val read = sims.map { it.sim.slot }
     TitleBar(
         title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, satellite, remember(read) { read }, picked, onSim,
-        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, modifier,
+        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, remoteBadge, remoteFallbackLine, modifier,
     )
 }
 
@@ -2017,6 +2047,8 @@ private fun TitleBar(
     held: String?,
     lockHeld: Boolean?,
     onLock: (() -> Unit)?,
+    remoteBadge: (@Composable () -> Unit)?,
+    remoteFallbackLine: String?,
     modifier: Modifier,
 ) {
     val colors = appColors
@@ -2081,7 +2113,17 @@ private fun TitleBar(
                 }
             },
             {
-                OnlySimLine(only != null, press, Modifier.titleSide()) { SubtitleWithVoice(line.joinToString(" · "), voice, AppType.xs, colors.mutedForeground) }
+                OnlySimLine(only != null, press, Modifier.titleSide()) {
+                    if (remoteBadge != null) {
+                        val subtitleText = if (line.isNotEmpty()) line.joinToString(" · ") else remoteFallbackLine.orEmpty()
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            remoteBadge()
+                            SubtitleWithVoice(subtitleText, voice, AppType.xs, colors.mutedForeground)
+                        }
+                    } else {
+                        SubtitleWithVoice(line.joinToString(" · "), voice, AppType.xs, colors.mutedForeground)
+                    }
+                }
             },
             Modifier.weight(1f).opensOnlySim(only, press).then(LocalSimFade.current?.title ?: Modifier).titleGrowth(),
         )
