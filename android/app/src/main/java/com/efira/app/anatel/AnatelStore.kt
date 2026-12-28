@@ -130,7 +130,7 @@ class AnatelStore(
                         var totalExpected = manifest.siteCount
                         val result = db.replaceAllSitesStreaming(
                             catalog = catalog,
-                            streamArchive = { onEquipment, onSite ->
+                            streamArchive = { onEquipment, onSite, onSeiMeta ->
                                 binFile.inputStream().use { input ->
                                     var seen = 0
                                     AnatelBinaryCodec.decodeXzStream(
@@ -144,6 +144,7 @@ class AnatelStore(
                                             }
                                             onSite(site)
                                         },
+                                        onSeiMeta = onSeiMeta,
                                     )
                                 }
                             },

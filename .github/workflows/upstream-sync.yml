@@ -68,10 +68,13 @@ jobs:
         run: |
           SDKMANAGER="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
           yes | "$SDKMANAGER" --channel=3 --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "ndk;27.2.12479018"
-          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          NDK_PKG="$("$SDKMANAGER" --list 2>/dev/null | awk '$1 ~ /^ndk;[0-9]+\.[0-9]+\.[0-9]+$/ {print $1}' | sort -V | tail -1)"
+          NDK_PKG="${NDK_PKG:-ndk;29.0.14206865}"
+          "$SDKMANAGER" --channel=3 "platforms;android-37.0" "build-tools;36.0.0" "$NDK_PKG"
+          NDK_DIR="$ANDROID_HOME/ndk/${NDK_PKG#ndk;}"
           [ -d "$NDK_DIR" ] || NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
 
       - name: Set up Gradle
         if: steps.merge.outputs.status == 'ok'

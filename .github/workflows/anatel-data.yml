@@ -5,6 +5,15 @@ on:
     # 12:00 PM GMT-3 (America/Sao_Paulo) = 15:00 UTC every day
     - cron: '0 15 * * *'
   workflow_dispatch:
+    inputs:
+      sei_force_backfill:
+        description: 'Ignore previous sei-cache.json.xz and re-run full SEI backfill'
+        type: boolean
+        default: false
+      sei_backfill_days:
+        description: 'Initial SEI backfill window in days (used when no prior SEI cache exists or force backfill is checked)'
+        type: string
+        default: '365'
 
 permissions:
   contents: write
@@ -12,7 +21,7 @@ permissions:
 jobs:
   build-cache:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,15 +33,25 @@ jobs:
 
       - name: Download & build compressed Anatel binary cache
         id: build_cache
+        env:
+          SEI_FORCE_BACKFILL: ${{ inputs.sei_force_backfill || 'false' }}
+          SEI_BACKFILL_DAYS: ${{ inputs.sei_backfill_days || '365' }}
         run: |
           set -o pipefail
+          EXTRA_ARGS=""
+          if [ "$SEI_FORCE_BACKFILL" = "true" ]; then
+            EXTRA_ARGS="--sei-force-backfill"
+          fi
           python3 scripts/build_anatel_cache.py \
             --out-dir dist \
             --parse-workers 4 \
+            --sei-workers 12 \
+            --sei-backfill-days "$SEI_BACKFILL_DAYS" \
             --retries 5 \
             --min-sites 50000 \
             --max-uf-drop 200 \
-            --preset 6 2>&1 | tee build.log
+            --preset 6 \
+            $EXTRA_ARGS 2>&1 | tee build.log
           ls -lh dist/
           cat dist/anatel-manifest.json
 
@@ -43,13 +62,14 @@ jobs:
           tag_name: anatel-data
           name: Anatel Preloaded Database (Daily Cache)
           body: |
-            Automatically generated daily at 12:00 (GMT-3) from Anatel Licenciamento for all 27 Brazilian states.
-            Used by Efira Anatel to load all ~118k cell sites in seconds.
+            Automatically generated daily at 12:00 (GMT-3) from Anatel Licenciamento (all 27 Brazilian states) merged with pending cell site filings from Anatel SEI.
+            Used by Efira Anatel to load all ~118k+ cell sites in seconds.
           prerelease: true
           make_latest: "false"
           files: |
             dist/anatel-sites.bin.xz
             dist/anatel-manifest.json
+            dist/sei-cache.json.xz
 
       - name: Prepare failure log excerpt
         id: fail_log

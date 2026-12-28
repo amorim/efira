@@ -29,7 +29,13 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                 tech_mask INTEGER NOT NULL DEFAULT 0,
                 has_massive_mimo INTEGER NOT NULL DEFAULT 0,
                 vendors_csv TEXT NOT NULL DEFAULT '',
-                payload_json TEXT NOT NULL
+                payload_json TEXT NOT NULL,
+                is_sei INTEGER NOT NULL DEFAULT 0,
+                sei_upgrade INTEGER NOT NULL DEFAULT 0,
+                sei_upgraded_bands TEXT NOT NULL DEFAULT '',
+                indicative_name TEXT NOT NULL DEFAULT '',
+                indicative_norm TEXT NOT NULL DEFAULT '',
+                sei_protocol TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent(),
         )
@@ -37,6 +43,7 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         db.execSQL("CREATE INDEX idx_sites_uf ON sites(uf)")
         db.execSQL("CREATE INDEX idx_sites_city_norm ON sites(city_norm)")
         db.execSQL("CREATE INDEX idx_sites_entity ON sites(entity)")
+        db.execSQL("CREATE INDEX idx_sites_indicative_norm ON sites(indicative_norm)")
 
         db.execSQL(
             """
@@ -116,6 +123,17 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         if (oldVersion < 3) {
             createEquipmentsTable(db)
         }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE sites ADD COLUMN is_sei INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE sites ADD COLUMN indicative_name TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE sites ADD COLUMN indicative_norm TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE sites ADD COLUMN sei_protocol TEXT NOT NULL DEFAULT ''")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_sites_indicative_norm ON sites(indicative_norm)")
+        }
+        if (oldVersion < 5) {
+            db.execSQL("ALTER TABLE sites ADD COLUMN sei_upgrade INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("ALTER TABLE sites ADD COLUMN sei_upgraded_bands TEXT NOT NULL DEFAULT ''")
+        }
     }
 
     fun queryAllEquipments(): List<EquipmentInfo> {
@@ -152,6 +170,7 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         streamArchive: (
             onEquipment: (List<EquipmentInfo>) -> Unit,
             onSite: (AnatelSite) -> Unit,
+            onSeiMeta: (List<AnatelBinaryCodec.SeiSiteMeta>) -> Unit,
         ) -> AnatelBinaryCodec.Header,
         onProgress: ((Int, Int) -> Unit)? = null,
     ): Pair<AnatelBinaryCodec.Header, Int> {
@@ -161,14 +180,18 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         var header: AnatelBinaryCodec.Header? = null
         db.beginTransaction()
         try {
+            // Remove old brand-new pending SEI rows so graduated/superseded SEI sites never linger as ghost inactive rows.
+            // Keep licensed sites that had a pending SEI upgrade (sei_upgrade = 1) so their inactive history is preserved.
+            db.execSQL("DELETE FROM site_facets WHERE station_id IN (SELECT station_id FROM sites WHERE is_sei = 1 AND sei_upgrade = 0)")
+            db.execSQL("DELETE FROM sites WHERE is_sei = 1 AND sei_upgrade = 0")
             db.execSQL("UPDATE sites SET active = 0")
             db.execSQL("UPDATE site_facets SET active = 0")
 
             val siteStmt = db.compileStatement(
                 """
                 INSERT OR REPLACE INTO sites
-                (station_id, uf, city, city_norm, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                (station_id, uf, city, city_norm, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json, is_sei, sei_upgrade, sei_upgraded_bands, indicative_name, indicative_norm, sei_protocol)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0, 0, '', '', '', '')
                 """.trimIndent(),
             )
             val delFacetStmt = db.compileStatement("DELETE FROM site_facets WHERE station_id = ?")
@@ -258,6 +281,24 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                 if (onProgress != null && (inserted and 0x3FF) == 0) {
                     onProgress(inserted, header?.siteCount ?: 0)
                 }
+                },
+                { seiList ->
+                    if (seiList.isNotEmpty()) {
+                        val seiStmt = db.compileStatement(
+                            "UPDATE sites SET is_sei = 1, sei_upgrade = ?, sei_upgraded_bands = ?, indicative_name = ?, indicative_norm = ?, sei_protocol = ? WHERE station_id = ?",
+                        )
+                        for (meta in seiList) {
+                            val indNorm = AnatelCsvParser.stripAccents(meta.indicativeName).lowercase(Locale.ROOT)
+                            seiStmt.clearBindings()
+                            seiStmt.bindLong(1, if (meta.isUpgrade) 1L else 0L)
+                            seiStmt.bindString(2, meta.upgradedBandsCsv)
+                            seiStmt.bindString(3, meta.indicativeName)
+                            seiStmt.bindString(4, indNorm)
+                            seiStmt.bindString(5, meta.seiProtocol)
+                            seiStmt.bindLong(6, meta.stationId)
+                            seiStmt.executeUpdateDelete()
+                        }
+                    }
                 },
             )
 
@@ -499,11 +540,16 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         var totalSites = 0
         var hasMassive = false
         var hasInactive = false
-        db.rawQuery("SELECT COUNT(*), MAX(has_massive_mimo), MIN(active) FROM sites", null).use { c ->
+        var seiSites = 0
+        db.rawQuery(
+            "SELECT COUNT(*), MAX(has_massive_mimo), MIN(active), SUM(CASE WHEN is_sei = 1 AND active = 1 THEN 1 ELSE 0 END) FROM sites",
+            null,
+        ).use { c ->
             if (c.moveToFirst()) {
                 totalSites = c.getInt(0)
                 hasMassive = c.getInt(1) == 1
                 hasInactive = totalSites > 0 && c.getInt(2) == 0
+                seiSites = if (c.isNull(3)) 0 else c.getInt(3)
             }
         }
 
@@ -523,6 +569,8 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             nrModes = nrModes,
             hasMassiveMimo = hasMassive,
             hasInactive = hasInactive,
+            hasSei = seiSites > 0,
+            seiSites = seiSites,
             totalSites = totalSites,
             syncedUfs = ufs,
         )
@@ -586,6 +634,11 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         if (!filter.showInactive) {
             where.append(" AND s.active = 1")
         }
+        if (filter.seiOnly) {
+            where.append(" AND s.is_sei = 1")
+        } else if (!filter.showSei) {
+            where.append(" AND (s.is_sei = 0 OR s.sei_upgrade = 1)")
+        }
         if (filter.entities.isNotEmpty()) {
             where.append(" AND s.entity IN (${placeholders(filter.entities.size)})")
             args.addAll(filter.entities)
@@ -639,9 +692,9 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         val where = buildFilterWhere(minLat, maxLat, minLon, maxLon, filter, args)
 
         val cols = if (sectorTech != null) {
-            "s.station_id, s.entity, s.lat, s.lon, s.active, s.tech_mask, s.payload_json"
+            "s.station_id, s.entity, s.lat, s.lon, s.active, s.tech_mask, s.is_sei, s.payload_json"
         } else {
-            "s.station_id, s.entity, s.lat, s.lon, s.active, s.tech_mask"
+            "s.station_id, s.entity, s.lat, s.lon, s.active, s.tech_mask, s.is_sei"
         }
         val sql = "SELECT $cols FROM sites s WHERE $where LIMIT $limit"
 
@@ -649,8 +702,9 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         db.rawQuery(sql, args.toTypedArray()).use { c ->
             while (c.moveToNext()) {
                 val techMask = c.getInt(5)
+                val isSei = c.getInt(6) == 1
                 val sectors = if (sectorTech != null && (techMask and sectorTech.bit) != 0) {
-                    runCatching { AnatelSitePayload.fromJsonString(c.getString(6)) }
+                    runCatching { AnatelSitePayload.fromJsonString(c.getString(7)) }
                         .getOrNull()
                         ?.techs
                         ?.firstOrNull { it.tech == sectorTech.code }
@@ -668,6 +722,7 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                         active = c.getInt(4) == 1,
                         techMask = techMask,
                         sectorsForTech = sectors,
+                        isSei = isSei,
                     ),
                 )
             }
@@ -700,13 +755,13 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             where.append(" AND (tech_mask & ?) != 0")
             args.add(tech.bit.toString())
         }
-        val sql = "SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json FROM sites WHERE $where LIMIT $limit"
+        val sql = "SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json, is_sei, indicative_name, sei_protocol, sei_upgrade, sei_upgraded_bands FROM sites WHERE $where LIMIT $limit"
         return readSites(sql, args.toTypedArray())
     }
 
     fun getSite(stationId: Long): AnatelSite? =
         readSites(
-            "SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json FROM sites WHERE station_id = ?",
+            "SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json, is_sei, indicative_name, sei_protocol, sei_upgrade, sei_upgraded_bands FROM sites WHERE station_id = ?",
             arrayOf(stationId.toString()),
         ).firstOrNull()
 
@@ -715,10 +770,10 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         val activeClause = if (showInactive) "" else "AND active = 1"
         return readSites(
             """
-            SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json
+            SELECT station_id, uf, city, address, entity, lat, lon, active, tech_mask, has_massive_mimo, vendors_csv, payload_json, is_sei, indicative_name, sei_protocol, sei_upgrade, sei_upgraded_bands
             FROM sites
             WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? $activeClause
-            ORDER BY entity ASC, station_id ASC
+            ORDER BY entity ASC, is_sei ASC, station_id ASC
             LIMIT 25
             """.trimIndent(),
             arrayOf(
@@ -730,24 +785,27 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
         )
     }
 
-    /** Accent-insensitive search across cities, station IDs, and addresses. */
+    /** Accent-insensitive search across cities, station IDs, and SEI NomeIndicativo names. */
     fun search(rawQuery: String, limit: Int = 20): List<AnatelSearchHit> {
         val q = rawQuery.trim()
         if (q.isEmpty()) return emptyList()
         val db = readableDatabase
         val out = ArrayList<AnatelSearchHit>(limit)
 
-        // 1. Exact or prefix station ID match if numeric.
+        // 1. Exact station ID match if numeric.
         val asId = q.toLongOrNull()
         if (asId != null) {
             db.rawQuery(
-                "SELECT station_id, entity, city, uf, lat, lon FROM sites WHERE station_id = ? LIMIT 5",
+                "SELECT station_id, entity, city, uf, lat, lon, is_sei, indicative_name FROM sites WHERE station_id = ? LIMIT 5",
                 arrayOf(asId.toString()),
             ).use { c ->
                 while (c.moveToNext()) {
+                    val isSei = c.getInt(6) == 1
+                    val indName = c.getString(7)?.trim().orEmpty()
+                    val label = if (isSei && indName.isNotEmpty()) "$indName (SEI)" else "#${c.getLong(0)}"
                     out.add(
                         AnatelSearchHit(
-                            title = "${c.getString(1)} · #${c.getLong(0)}",
+                            title = "${c.getString(1)} · $label",
                             subtitle = "${c.getString(2)} / ${c.getString(3)}",
                             lat = c.getDouble(4),
                             lon = c.getDouble(5),
@@ -758,8 +816,36 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
             }
         }
 
-        // 2. City search (grouped with average lat/lon and tower count).
+        // 2. SEI NomeIndicativo match (when query has >= 2 chars).
         val norm = AnatelCsvParser.stripAccents(q).lowercase(Locale.ROOT)
+        if (norm.length >= 2 && out.size < limit) {
+            val seiLimit = (limit - out.size).coerceAtMost(8)
+            db.rawQuery(
+                """
+                SELECT station_id, entity, indicative_name, city, uf, lat, lon
+                FROM sites
+                WHERE active = 1 AND is_sei = 1 AND indicative_norm LIKE ?
+                LIMIT ?
+                """.trimIndent(),
+                arrayOf("%$norm%", seiLimit.toString()),
+            ).use { c ->
+                while (c.moveToNext() && out.size < limit) {
+                    val sid = c.getLong(0)
+                    if (out.any { it.stationId == sid }) continue
+                    out.add(
+                        AnatelSearchHit(
+                            title = "${c.getString(1)} · ${c.getString(2)} (SEI)",
+                            subtitle = "${c.getString(3)} / ${c.getString(4)}",
+                            lat = c.getDouble(5),
+                            lon = c.getDouble(6),
+                            stationId = sid,
+                        ),
+                    )
+                }
+            }
+        }
+
+        // 3. City search (grouped with average lat/lon and tower count).
         db.rawQuery(
             """
             SELECT city, uf, AVG(lat), AVG(lon), COUNT(*)
@@ -795,6 +881,8 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                     .getOrDefault(AnatelSitePayload(emptyList()))
                 val vendorsRaw = c.getString(10)
                 val vendors = if (vendorsRaw.isBlank()) emptyList() else vendorsRaw.split(',')
+                val upgradedRaw = c.getString(16).orEmpty()
+                val upgradedBands = if (upgradedRaw.isBlank()) emptySet() else upgradedRaw.split(',').filter { it.isNotBlank() }.toSet()
                 out.add(
                     AnatelSite(
                         stationId = c.getLong(0),
@@ -809,6 +897,11 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
                         hasMassiveMimo = c.getInt(9) == 1,
                         vendors = vendors,
                         techs = payload.techs,
+                        isSei = c.getInt(12) == 1,
+                        isSeiUpgrade = c.getInt(15) == 1,
+                        seiUpgradedBands = upgradedBands,
+                        indicativeName = c.getString(13)?.takeIf { it.isNotBlank() },
+                        seiProtocol = c.getString(14)?.takeIf { it.isNotBlank() },
                     ),
                 )
             }
@@ -924,6 +1017,6 @@ class AnatelDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_V
 
     companion object {
         private const val DB_NAME = "anatel_sites.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 5
     }
 }

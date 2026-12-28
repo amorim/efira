@@ -216,7 +216,7 @@ data class AnatelSitePayload(
     }
 }
 
-/** Full Anatel cell site record. */
+/** Full Anatel cell site record (from Licenciamento or pending SEI filing). */
 data class AnatelSite(
     val stationId: Long,
     val uf: String,
@@ -230,11 +230,30 @@ data class AnatelSite(
     val hasMassiveMimo: Boolean,
     val vendors: List<String>,
     val techs: List<AnatelTechInfo>,
+    val isSei: Boolean = false,
+    val isSeiUpgrade: Boolean = false,
+    val seiUpgradedBands: Set<String> = emptySet(),
+    val indicativeName: String? = null,
+    val seiProtocol: String? = null,
 ) {
     fun techInfo(tech: AnatelTech): AnatelTechInfo? = techs.firstOrNull { it.tech == tech.code }
 
     val greatestTech: AnatelTech?
         get() = AnatelTech.entries.firstOrNull { (techMask and it.bit) != 0 }
+
+    /** Display identifier: NomeIndicativo for new SEI sites without station ID, #stationId for licensed/upgraded sites. */
+    val displayId: String
+        get() = if (isSei && !isSeiUpgrade) {
+            indicativeName?.takeIf { it.isNotBlank() }
+                ?: seiProtocol?.takeIf { it.isNotBlank() }
+                ?: if (stationId >= SEI_SYNTHETIC_ID_BASE) "SEI" else "#$stationId"
+        } else {
+            "#$stationId"
+        }
+
+    companion object {
+        const val SEI_SYNTHETIC_ID_BASE = 9_000_000_000L
+    }
 }
 
 /** Lightweight site record for map rendering and clustering. */
@@ -246,6 +265,7 @@ data class AnatelSitePin(
     val active: Boolean,
     val techMask: Int,
     val sectorsForTech: List<AnatelSector> = emptyList(),
+    val isSei: Boolean = false,
 )
 
 /** Spatial-grid cluster for fast rendering across all 27 states (single-site cells carry pin metadata). */
@@ -260,6 +280,7 @@ data class AnatelClusterCell(
     val singleStationId: Long? = null,
     val singleEntity: String? = null,
     val singleActive: Boolean = true,
+    val singleIsSei: Boolean = false,
 )
 
 /** Equipment metadata loaded from equipments.json. */
@@ -280,10 +301,13 @@ data class AnatelFilter(
     val nrModes: Set<String> = emptySet(),
     val massiveMimoOnly: Boolean = false,
     val showInactive: Boolean = false,
+    val showSei: Boolean = true,
+    val seiOnly: Boolean = false,
 ) {
     val activeCount: Int
         get() = entities.size + techs.size + bands.size + vendors.size + nrModes.size +
-            (if (massiveMimoOnly) 1 else 0) + (if (showInactive) 1 else 0)
+            (if (massiveMimoOnly) 1 else 0) + (if (showInactive) 1 else 0) +
+            (if (!showSei) 1 else 0) + (if (seiOnly) 1 else 0)
 
     fun toJsonString(): String = JSONObject().apply {
         put("entities", JSONArray(entities.toList()))
@@ -293,6 +317,8 @@ data class AnatelFilter(
         put("nrModes", JSONArray(nrModes.toList()))
         put("massiveMimoOnly", massiveMimoOnly)
         put("showInactive", showInactive)
+        put("showSei", showSei)
+        put("seiOnly", seiOnly)
     }.toString()
 
     companion object {
@@ -315,6 +341,8 @@ data class AnatelFilter(
                 nrModes = strSet("nrModes"),
                 massiveMimoOnly = o.optBoolean("massiveMimoOnly", false),
                 showInactive = o.optBoolean("showInactive", false),
+                showSei = o.optBoolean("showSei", true),
+                seiOnly = o.optBoolean("seiOnly", false),
             )
         }
     }
@@ -330,6 +358,8 @@ data class AnatelFilterOptions(
     val nrModes: List<String> = emptyList(),
     val hasMassiveMimo: Boolean = false,
     val hasInactive: Boolean = false,
+    val hasSei: Boolean = false,
+    val seiSites: Int = 0,
     val totalSites: Int = 0,
     val syncedUfs: List<UfSyncInfo> = emptyList(),
 )

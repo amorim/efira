@@ -104,11 +104,11 @@ class AnatelUnitTest {
     }
 
     @Test
-    fun towerEstimator_ranksByTaRingSectorBearingAndCaFootprint() {
+    fun towerEstimator_uniqueExactTaMatchesDirectlyAndFallsBackWhenAmbiguous() {
         val phoneLat = -23.5500
         val phoneLon = -46.6330
 
-        // Tower A: ~600m north of phone (bearing from tower to phone = 180°), has sector 180° + B3 (20MHz) + B7 (20MHz) + n78 (100MHz)
+        // Tower A (Vivo): ~600m north of phone (within ±1 TA step of 600 m)
         val towerA = AnatelSite(
             stationId = 1001L, uf = "SP", city = "São Paulo", address = "Av A", entity = "Vivo",
             lat = -23.5446, lon = -46.6330, active = true,
@@ -134,22 +134,13 @@ class AnatelUnitTest {
             ),
         )
 
-        // Tower B: same ~600m south of phone (bearing from tower to phone = 0°), but sector points 180° (back-lobe) and only has B3
-        val towerB = AnatelSite(
-            stationId = 1002L, uf = "SP", city = "São Paulo", address = "Av B", entity = "Vivo",
-            lat = -23.5554, lon = -46.6330, active = true,
-            techMask = AnatelTech.LTE.bit,
-            hasMassiveMimo = false, vendors = emptyList(),
-            techs = listOf(
-                AnatelTechInfo(
-                    tech = "LTE",
-                    bands = listOf(AnatelBandInfo("3", listOf(MergedCarrier(1820.0, 10.0, 1815.0, 1825.0)))),
-                    sectors = listOf(AnatelSector(180, 65.0, bands = listOf("3"))),
-                ),
-            ),
-        )
+        // Other carrier (Claro) also at ~600m: must be ignored for Vivo observation
+        val otherCarrier = towerA.copy(stationId = 1099L, entity = "Claro", lat = -23.5554)
 
-        // Tower C: far away (~2500m), fails TA ring
+        // Second Vivo tower also ~600m south (creates ±1 TA ambiguity with 1 spot)
+        val towerB = towerA.copy(stationId = 1002L, address = "Av B", lat = -23.5554)
+
+        // Far Vivo tower (~2500m): outside ±1 TA
         val towerC = towerA.copy(stationId = 1003L, lat = -23.5275)
 
         val obs = TowerEstimator.Observation(
@@ -165,25 +156,60 @@ class AnatelUnitTest {
             pathlossDb = null,
             carriers = listOf(
                 TowerEstimator.ObservedCarrier(AnatelTech.LTE, "3", 1820.0, 20.0, isPrimary = true),
-                TowerEstimator.ObservedCarrier(AnatelTech.LTE, "7", 2660.0, 20.0, isPrimary = false),
-                TowerEstimator.ObservedCarrier(AnatelTech.NR, "78", 3550.0, 100.0, isPrimary = false),
             ),
             history = listOf(TowerEstimator.SpotSample(phoneLat, phoneLon, 600.0, -92.0)),
         )
 
-        val ranked = TowerEstimator.scoreCandidates(obs, listOf(towerC, towerB, towerA))
-        // Tower C (2500m) is strictly excluded by the TA annulus gate; only A and B (~600m) qualify
-        assertEquals(2, ranked.size)
-        assertEquals(1001L, ranked[0].site.stationId)
-        assertTrue("Expected high confidence for exact match, got ${ranked[0].confidence}", ranked[0].confidence > 0.85)
-        assertEquals(180, ranked[0].matchedSector?.azimuthDeg)
-        assertFalse(ranked[0].reasons.isEmpty())
+        // Rule 1: Only 1 Vivo tower within ±1 TA -> picked directly with 100% confidence (Claro & far Vivo ignored)
+        val unique = TowerEstimator.scoreCandidates(obs, listOf(towerC, otherCarrier, towerA))
+        assertEquals(1, unique.size)
+        assertEquals(1001L, unique[0].site.stationId)
+        assertEquals(1.0, unique[0].confidence, 0.001)
+        assertEquals(180, unique[0].matchedSector?.azimuthDeg)
+        assertFalse(unique[0].reasons.isEmpty())
 
-        // If only Tower C (outside TA annulus) is present, estimator must NOT guess
+        // With 2 Vivo towers both inside ±1 TA and only 1 spot (SitePlacer cannot converge yet), do NOT guess
+        assertTrue(TowerEstimator.scoreCandidates(obs, listOf(towerA, towerB)).isEmpty())
+
+        // If only Tower C (outside ±1 TA) is present with 1 spot, do NOT guess
         assertTrue(TowerEstimator.scoreCandidates(obs, listOf(towerC)).isEmpty())
 
-        // If TA is unavailable, estimator must NOT guess
+        // If TA is unavailable and no converged history, do NOT guess
         assertTrue(TowerEstimator.scoreCandidates(obs.copy(taDistanceM = null, history = emptyList()), listOf(towerA)).isEmpty())
+
+        // Satellite connections (e.g. Vivo Starlink 724-35 or NTN band 256) must disable site estimation
+        val satCell = com.efira.app.modem.RadioCell(
+            rat = com.efira.app.modem.Rat.LTE,
+            role = com.efira.app.modem.CellRole.PRIMARY,
+            mcc = "724",
+            mnc = "35",
+            cellId = 11542L shl 8,
+            band = 7,
+            timingAdvance = 10,
+            rsrp = -110.0,
+        )
+        assertTrue(com.efira.app.modem.Satellite.serves(satCell, null))
+        val satSim = com.efira.app.modem.ResolvedSim(
+            sim = com.efira.app.modem.SimRadio(
+                subscriptionId = 1,
+                slot = 0,
+                carrier = "Vivo",
+                mode = com.efira.app.modem.NetworkMode.LTE,
+                cells = listOf(satCell),
+            ),
+            operator = null,
+            primary = com.efira.app.modem.ResolvedCell(cell = satCell, azimuth = null, file = null),
+            secondary = emptyList(),
+            neighbours = emptyList(),
+        )
+        val satState = com.efira.app.modem.ModemState(
+            waiting = false,
+            takenAt = 1000L,
+            source = com.efira.app.modem.SourceKind.ANDROID,
+            sims = listOf(satSim),
+            location = com.efira.app.modem.LatLon(phoneLat, phoneLon, 10f),
+        )
+        assertNull(TowerEstimator().extractObservation(satState, satSim, null, EstimationMode.ALWAYS))
     }
 
     @Test
@@ -387,5 +413,91 @@ class AnatelUnitTest {
 
         // If trueSite is missing from Anatel DB, mirrorSite (outside converged SitePlacer disk) is rejected -> empty -> "?" marker
         assertTrue(TowerEstimator.scoreCandidates(obs, listOf(mirrorSite)).isEmpty())
+    }
+
+    @Test
+    fun binaryCodec_seiTrailerRoundTripAndBackwardsCompatibility() {
+        val licensed = AnatelSite(
+            stationId = 8486L,
+            uf = "SP",
+            city = "São Paulo",
+            address = "Av. Paulista, 1000",
+            entity = "Vivo",
+            lat = -23.561414,
+            lon = -46.655881,
+            active = true,
+            techMask = AnatelTech.LTE.bit,
+            hasMassiveMimo = false,
+            vendors = emptyList(),
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(AnatelBandInfo("7", listOf(MergedCarrier(2660.0, 20.0, 2650.0, 2670.0)))),
+                    sectors = listOf(AnatelSector(azimuthDeg = 0, bands = listOf("7"))),
+                ),
+            ),
+        )
+        val seiSite = licensed.copy(
+            stationId = AnatelSite.SEI_SYNTHETIC_ID_BASE + 42L,
+            uf = "CE",
+            city = "Crateús",
+            entity = "TIM",
+            lat = -5.186758,
+            lon = -40.828901,
+            isSei = true,
+            indicativeName = "PRIOR_0225",
+            seiProtocol = "53500.170203/2026-35",
+        )
+
+        val seiUpgradeSite = licensed.copy(
+            stationId = 9001L,
+            isSei = true,
+            isSeiUpgrade = true,
+            seiUpgradedBands = setOf("NR:78", "LTE:3"),
+            indicativeName = "SP_UP_01",
+            seiProtocol = "53500.170999/2026-44",
+        )
+
+        val baos = java.io.ByteArrayOutputStream()
+        AnatelBinaryCodec.encodeXz(listOf(seiSite, seiUpgradeSite, licensed), generatedAtSec = 1798340000L, out = baos)
+        val encoded = baos.toByteArray()
+
+        // New decoder reads licensed, SEI upgrade, and new SEI sites with full SEI metadata, keeping format version 2
+        val decoded = AnatelBinaryCodec.decodeXz(encoded.inputStream())
+        assertEquals(2, decoded.header.version)
+        assertEquals(3, decoded.sites.size)
+
+        val outLic = decoded.sites[0]
+        assertFalse(outLic.isSei)
+        assertFalse(outLic.isSeiUpgrade)
+        assertNull(outLic.indicativeName)
+        assertEquals("#8486", outLic.displayId)
+
+        val outUpgrade = decoded.sites[1]
+        assertTrue(outUpgrade.isSei)
+        assertTrue(outUpgrade.isSeiUpgrade)
+        assertEquals(setOf("NR:78", "LTE:3"), outUpgrade.seiUpgradedBands)
+        assertEquals("SP_UP_01", outUpgrade.indicativeName)
+        assertEquals("53500.170999/2026-44", outUpgrade.seiProtocol)
+        assertEquals("#9001", outUpgrade.displayId)
+
+        val outSei = decoded.sites[2]
+        assertTrue(outSei.isSei)
+        assertFalse(outSei.isSeiUpgrade)
+        assertTrue(outSei.seiUpgradedBands.isEmpty())
+        assertEquals("PRIOR_0225", outSei.indicativeName)
+        assertEquals("53500.170203/2026-35", outSei.seiProtocol)
+        assertEquals("PRIOR_0225", outSei.displayId)
+
+        // Filter JSON backwards compatibility (legacy JSON without showSei/seiOnly defaults to showSei=true, seiOnly=false)
+        val legacyFilter = AnatelFilter.fromJsonString("""{"entities":["Vivo"],"massiveMimoOnly":false}""")
+        assertTrue(legacyFilter.showSei)
+        assertFalse(legacyFilter.seiOnly)
+        assertEquals(1, legacyFilter.activeCount)
+
+        val seiOnlyFilter = AnatelFilter.fromJsonString(AnatelFilter(seiOnly = true).toJsonString())
+        assertTrue(seiOnlyFilter.showSei)
+        assertTrue(seiOnlyFilter.seiOnly)
+        assertEquals(1, seiOnlyFilter.activeCount)
     }
 }

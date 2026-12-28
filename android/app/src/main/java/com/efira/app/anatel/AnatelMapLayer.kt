@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
@@ -68,6 +69,7 @@ class AnatelMapLayer {
         val useIconPin: Boolean,
         val iconScale: Float,
         val textOpacity: Float,
+        val isSei: Boolean = false,
     )
 
     private var prevNodes: List<RenderNode> = emptyList()
@@ -91,14 +93,20 @@ class AnatelMapLayer {
         val strokeInt = Color.parseColor(strokeColor)
 
         // Pre-render crisp atomic pin bitmaps (colored circle + border + white tower icon)
-        // for every operator color so overlapping pins occlude cleanly.
+        // for every operator color (both licensed and SEI pending variants) so overlapping pins occlude cleanly.
         registeredPinImages.clear()
         for (hex in ALL_PIN_COLORS) {
-            val pinId = pinImageId(hex)
-            val pinBmp = renderCompositePinBitmap(context, hex, strokeInt, PIN_BMP_PX)
+            val pinId = pinImageId(hex, isSei = false)
+            val pinBmp = renderCompositePinBitmap(context, hex, strokeInt, PIN_BMP_PX, isSei = false)
             if (pinBmp != null) {
                 style.addImage(pinId, pinBmp)
                 registeredPinImages.add(pinId)
+            }
+            val seiPinId = pinImageId(hex, isSei = true)
+            val seiPinBmp = renderCompositePinBitmap(context, hex, strokeInt, PIN_BMP_PX, isSei = true)
+            if (seiPinBmp != null) {
+                style.addImage(seiPinId, seiPinBmp)
+                registeredPinImages.add(seiPinId)
             }
         }
         style.addImage(IMG_UNKNOWN_TOWER, renderUnknownTowerPinBitmap(strokeInt, PIN_BMP_PX))
@@ -204,8 +212,8 @@ class AnatelMapLayer {
                     PropertyFactory.circleColor(Expression.get("c")),
                     PropertyFactory.circleRadius(Expression.get("r")),
                     PropertyFactory.circleOpacity(Expression.get("o")),
-                    PropertyFactory.circleStrokeWidth(1.4f),
-                    PropertyFactory.circleStrokeColor(strokeColor),
+                    PropertyFactory.circleStrokeWidth(1.5f),
+                    PropertyFactory.circleStrokeColor(Expression.get("sc")),
                 ),
             aboveLayer,
         )
@@ -314,6 +322,7 @@ class AnatelMapLayer {
                         useIconPin = useIconSteady,
                         iconScale = steadyIconScale,
                         textOpacity = 0f,
+                        isSei = c.singleIsSei,
                     )
                 } else {
                     RenderNode(
@@ -342,6 +351,7 @@ class AnatelMapLayer {
                     useIconPin = useIconSteady,
                     iconScale = steadyIconScale,
                     textOpacity = 0f,
+                    isSei = p.isSei,
                 )
             }
         }
@@ -458,7 +468,7 @@ class AnatelMapLayer {
             if (i > 0) sb.append(',')
             appendNodeFeature(
                 sb, n.lat, n.lon, n.radius, n.color, n.opacity,
-                n.stationId, n.label, n.useIconPin, n.iconScale, n.textOpacity,
+                n.stationId, n.label, n.useIconPin, n.iconScale, n.textOpacity, n.isSei,
             )
         }
         sb.append("]}")
@@ -485,7 +495,7 @@ class AnatelMapLayer {
             if (i > 0) sb.append(',')
             appendNodeFeature(
                 sb, lat, lon, r, n.color, n.opacity,
-                n.stationId, n.label, useIcon, pinScaleForRadius(r), to,
+                n.stationId, n.label, useIcon, pinScaleForRadius(r), to, n.isSei,
             )
         }
         sb.append("]}")
@@ -504,16 +514,20 @@ class AnatelMapLayer {
         useIconPin: Boolean,
         iconScale: Float,
         textOpacity: Float,
+        isSei: Boolean,
     ) {
+        val defaultStroke = if (darkMode) "#0F172A" else "#FFFFFF"
+        val strokeHex = if (isSei) SEI_ACCENT_HEX else defaultStroke
         sb.append("""{"type":"Feature","geometry":{"type":"Point","coordinates":[""")
         sb.append(lon).append(',').append(lat)
         sb.append("""]},"properties":{"c":"""").append(color)
+        sb.append("""","sc":"""").append(strokeHex)
         sb.append("""","r":""").append(r)
         sb.append(""","o":""").append(opacity)
         if (stationId != null) {
             sb.append(""","id":""").append(stationId)
             if (useIconPin) {
-                sb.append(""","img":"""").append(pinImageId(color))
+                sb.append(""","img":"""").append(pinImageId(color, isSei))
                 sb.append("""","is":""").append(iconScale)
             }
         }
@@ -545,7 +559,7 @@ class AnatelMapLayer {
         selectedJson = if (site == null) {
             EMPTY
         } else {
-            val img = pinImageId(entityColorHex(site.entity))
+            val img = pinImageId(entityColorHex(site.entity), site.isSei)
             """{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[${site.lon},${site.lat}]},"properties":{"img":"$img"}}]}"""
         }
         style ?: return
@@ -556,14 +570,15 @@ class AnatelMapLayer {
         lastEstResult = result
         lastShowTaRing = showTaRing
         lastShowLowAccuracy = showLowAccuracy
-        if (result == null || result.taDistanceM == null) {
+        if (result == null) {
             taRingJson = EMPTY
             estLinkJson = EMPTY
             estSectorJson = EMPTY
             estUnknownJson = EMPTY
         } else {
-            taRingJson = if (showTaRing && result.taDistanceM > 20.0) {
-                buildCircleGeoJson(result.phoneLat, result.phoneLon, result.taDistanceM)
+            val taDist = result.taDistanceM
+            taRingJson = if (showTaRing && taDist != null && taDist > 20.0) {
+                buildCircleGeoJson(result.phoneLat, result.phoneLon, taDist)
             } else {
                 EMPTY
             }
@@ -674,33 +689,76 @@ class AnatelMapLayer {
 
     /**
      * Draws one atomic pin bitmap: filled operator-colored circle + crisp stroke +
-     * generously-sized white cell tower vector glyph filling ~74% of the circle.
+     * generously-sized white cell tower vector glyph filling ~62% of the circle.
+     * SEI (pending licensing) pins feature a dashed amber ring and corner badge dot.
      */
-    private fun renderCompositePinBitmap(context: Context, fillHex: String, strokeColor: Int, sizePx: Int): Bitmap? {
+    private fun renderCompositePinBitmap(
+        context: Context,
+        fillHex: String,
+        strokeColor: Int,
+        sizePx: Int,
+        isSei: Boolean = false,
+    ): Bitmap? {
         val drawable = ContextCompat.getDrawable(context, R.drawable.ic_anatel_tower_glyph) ?: return null
         val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
         val cx = sizePx / 2f
         val cy = sizePx / 2f
-        val strokeW = sizePx * 0.08f
+        val strokeW = sizePx * (if (isSei) 0.10f else 0.08f)
         val r = (sizePx / 2f) - strokeW / 2f - 1f
 
         val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             color = Color.parseColor(fillHex)
         }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = strokeW
-            color = strokeColor
-        }
         canvas.drawCircle(cx, cy, r, fillPaint)
-        canvas.drawCircle(cx, cy, r, strokePaint)
+
+        if (isSei) {
+            // Base contrast ring + dashed amber pending-licensing border
+            val baseStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW
+                color = strokeColor
+            }
+            canvas.drawCircle(cx, cy, r, baseStroke)
+            val dashLen = (2.0 * Math.PI * r / 16.0).toFloat()
+            val seiStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW * 0.92f
+                color = Color.parseColor(SEI_ACCENT_HEX)
+                pathEffect = DashPathEffect(floatArrayOf(dashLen, dashLen * 0.65f), 0f)
+            }
+            canvas.drawCircle(cx, cy, r, seiStroke)
+        } else {
+            val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW
+                color = strokeColor
+            }
+            canvas.drawCircle(cx, cy, r, strokePaint)
+        }
 
         // Balanced margin inside the dot (~62% of circle diameter)
         val pad = (sizePx * 0.19f).toInt()
         drawable.setBounds(pad, pad, sizePx - pad, sizePx - pad)
         drawable.draw(canvas)
+
+        if (isSei) {
+            // Crisp amber indicator dot in the upper-right corner
+            val badgeR = sizePx * 0.15f
+            val bx = sizePx - badgeR - sizePx * 0.03f
+            val by = badgeR + sizePx * 0.03f
+            val badgeBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = strokeColor
+            }
+            val badgeFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor(SEI_ACCENT_HEX)
+            }
+            canvas.drawCircle(bx, by, badgeR, badgeBorder)
+            canvas.drawCircle(bx, by, badgeR * 0.72f, badgeFill)
+        }
         return bmp
     }
 
@@ -741,7 +799,10 @@ class AnatelMapLayer {
         return (radiusDp / 14.5f).coerceIn(0.45f, 0.62f)
     }
 
-    private fun pinImageId(hex: String): String = "anatel-pin-${hex.removePrefix("#").lowercase(Locale.ROOT)}"
+    private fun pinImageId(hex: String, isSei: Boolean = false): String {
+        val clean = hex.removePrefix("#").lowercase(Locale.ROOT)
+        return if (isSei) "anatel-pin-sei-$clean" else "anatel-pin-$clean"
+    }
 
     private fun dotRadiusForZoom(zoom: Double): Float = when {
         zoom < 10.5 -> 4.0f
@@ -903,6 +964,7 @@ class AnatelMapLayer {
         private const val LYR_EST_LINK = "anatel-est-link"
         private const val LYR_EST_UNKNOWN = "anatel-est-unknown"
         private const val IMG_UNKNOWN_TOWER = "anatel-unknown-pin"
+        private const val SEI_ACCENT_HEX = "#F59E0B"
         private const val LYR_POINTS = "anatel-points"
         private const val LYR_POINT_PINS = "anatel-point-pins"
         private const val LYR_CLUSTERS = "anatel-clusters"
