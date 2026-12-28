@@ -785,6 +785,12 @@ private fun ModemPage(
     // Whether the shown SIM is served from a satellite, by its cell's network or Android's word.
     fun satelliteOf(shown: ResolvedSim?): Boolean =
         shown != null && com.efira.app.modem.Satellite.serves(shown.primary?.cell, view?.android?.get(shown.sim.slot)?.network)
+    val remoteDevices by services.settings.remoteDevices.state.collectAsStateWithLifecycle()
+    val activeRemoteId by services.settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
+    val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
+    val activeRemoteDevice = remember(remoteDevices, activeRemoteId, cursor?.log) {
+        if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
+    }
     val pageTitle: @Composable () -> Unit = {
         TopBar(
             // With no service, the title uses the SIM's last mode.
@@ -810,6 +816,9 @@ private fun ModemPage(
                 liveSession?.lastReadingAt != null -> LockButton(held = false) { player.hold(mark = services.settings.modemMarkOnHold.value) }
                 else -> null
             },
+            remoteName = activeRemoteDevice?.name,
+            remoteConnected = remoteStatus.connected,
+            remoteConnecting = remoteStatus.connecting,
         )
     }
     // The kept reading when there is no service; none while a card explains why (cases below).
@@ -1985,6 +1994,9 @@ private fun TopBar(
     onMore: () -> Unit,
     held: String?,
     lock: LockButton?,
+    remoteName: String? = null,
+    remoteConnected: Boolean = false,
+    remoteConnecting: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     // Only what the bar shows is passed on; it rarely changes between readings, so the bar usually skips recomposition
@@ -1993,7 +2005,7 @@ private fun TopBar(
     val read = sims.map { it.sim.slot }
     TitleBar(
         title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, satellite, remember(read) { read }, picked, onSim,
-        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, modifier,
+        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, remoteName, remoteConnected, remoteConnecting, modifier,
     )
 }
 
@@ -2017,6 +2029,9 @@ private fun TitleBar(
     held: String?,
     lockHeld: Boolean?,
     onLock: (() -> Unit)?,
+    remoteName: String?,
+    remoteConnected: Boolean,
+    remoteConnecting: Boolean,
     modifier: Modifier,
 ) {
     val colors = appColors
@@ -2081,7 +2096,27 @@ private fun TitleBar(
                 }
             },
             {
-                OnlySimLine(only != null, press, Modifier.titleSide()) { SubtitleWithVoice(line.joinToString(" · "), voice, AppType.xs, colors.mutedForeground) }
+                OnlySimLine(only != null, press, Modifier.titleSide()) {
+                    if (remoteName != null) {
+                        val subtitleText = if (line.isNotEmpty()) {
+                            line.joinToString(" · ")
+                        } else when {
+                            remoteConnected -> stringResource(R.string.remote_status_live)
+                            remoteConnecting -> stringResource(R.string.remote_status_connecting)
+                            else -> stringResource(R.string.remote_status_offline)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            com.efira.app.remotemodem.RemoteDeviceHeaderBadge(
+                                name = remoteName,
+                                connected = remoteConnected,
+                                connecting = remoteConnecting,
+                            )
+                            SubtitleWithVoice(subtitleText, voice, AppType.xs, colors.mutedForeground)
+                        }
+                    } else {
+                        SubtitleWithVoice(line.joinToString(" · "), voice, AppType.xs, colors.mutedForeground)
+                    }
+                }
             },
             Modifier.weight(1f).opensOnlySim(only, press).then(LocalSimFade.current?.title ?: Modifier).titleGrowth(),
         )

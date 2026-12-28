@@ -926,6 +926,12 @@ internal fun ModemMapPage(
     // lambda handed over instead keeps one instance and swaps its body; its call to recompose the head is dropped while
     // the head's new group is not yet in the slot table (IGNORED), and the lambda then forgets the head for good. A state
     // read stays observed and is retried on the next change; equal values write nothing.
+    val remoteDevices by settings.remoteDevices.state.collectAsStateWithLifecycle()
+    val activeRemoteId by settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
+    val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
+    val activeRemoteDevice = remember(remoteDevices, activeRemoteId, cursor?.log) {
+        if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
+    }
     val mode = sim?.let { modeTitle(it, state.source) }
     val title by androidx.compose.runtime.rememberUpdatedState(
         MapTitle(
@@ -935,6 +941,9 @@ internal fun ModemMapPage(
             lockHeld = cursor != null,
             gps = if (spoofed != null) GpsSource.NETWORK else gps,
             spoofed = spoofed != null,
+            remoteName = activeRemoteDevice?.name,
+            remoteConnected = remoteStatus.connected,
+            remoteConnecting = remoteStatus.connecting,
         ),
     )
     val planLayer: (@Composable () -> Unit)? = indoorUi?.let { ui ->
@@ -1488,6 +1497,9 @@ private data class MapTitle(
     val lockHeld: Boolean,
     val gps: GpsSource,
     val spoofed: Boolean,
+    val remoteName: String? = null,
+    val remoteConnected: Boolean = false,
+    val remoteConnecting: Boolean = false,
 )
 
 @Composable
@@ -1531,8 +1543,24 @@ private fun MapTitleBar(
                 SatelliteMark(title.satellite, 14.dp)
                 Text(text, Modifier.weight(1f, fill = false), style = TITLE_MODE, color = colors.foreground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
-            Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                SubtitleWithVoice(title.network, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
+            Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (title.remoteName != null) {
+                    com.efira.app.remotemodem.RemoteDeviceHeaderBadge(
+                        name = title.remoteName,
+                        connected = title.remoteConnected,
+                        connecting = title.remoteConnecting,
+                        compact = true,
+                    )
+                }
+                val networkText = title.network.ifEmpty {
+                    if (title.remoteName == null) ""
+                    else when {
+                        title.remoteConnected -> stringResource(R.string.remote_status_live)
+                        title.remoteConnecting -> stringResource(R.string.remote_status_connecting)
+                        else -> stringResource(R.string.remote_status_offline)
+                    }
+                }
+                SubtitleWithVoice(networkText, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
                 // 12 dp keeps the network line at its 12 sp height.
                 AppIcon(R.drawable.ic_chevron_up, tint = colors.mutedForeground, size = 12.dp, modifier = Modifier.graphicsLayer { rotationZ = turn })
             }

@@ -271,13 +271,53 @@ class Settings(private val context: Context) {
      * muxraw. Logs grow many times larger, so it defaults to off.
      */
     val modemRawDiag: Stored<RawDiag> = enumValue("modemRawDiagLevel", RawDiag.OFF, RawDiag.entries) { it.key }
-    /** Remote MediaTek TCP diagnostic stream (com.efira.app.remotemtk); off uses the local modem. */
-    val remoteMtkEnabled: Stored<Boolean> = boolValue("remoteMtkEnabled", false)
-    val remoteMtkEndpoint: Stored<String> = run {
-        Stored(prefs.getString("remoteMtkEndpoint", null) ?: "192.168.91.1:10001") {
-            prefs.edit().putString("remoteMtkEndpoint", it).apply()
+    /** Saved wireless/TCP remote modem devices (Qualcomm & MediaTek); migrating legacy remoteMtk* keys once. */
+    val remoteDevices: Stored<List<com.efira.app.remotemodem.RemoteDevice>> = run {
+        val initial = if (prefs.contains("remoteDevices")) {
+            com.efira.app.remotemodem.RemoteDevice.decodeList(prefs.getString("remoteDevices", null))
+        } else {
+            val legacyEnabled = prefs.getBoolean("remoteMtkEnabled", false)
+            val legacyEndpoint = prefs.getString("remoteMtkEndpoint", null)
+            val migrated = if (legacyEnabled || legacyEndpoint != null) {
+                val (host, port) = com.efira.app.remotemodem.RemoteDevice.parseHostPort(legacyEndpoint ?: "192.168.91.1:10001")
+                    ?: ("192.168.91.1" to com.efira.app.remotemodem.RemoteDeviceType.MEDIATEK.defaultPort)
+                listOf(
+                    com.efira.app.remotemodem.RemoteDevice(
+                        id = "legacy-mtk",
+                        name = "MediaTek Remote",
+                        type = com.efira.app.remotemodem.RemoteDeviceType.MEDIATEK,
+                        host = host,
+                        port = port,
+                    ),
+                )
+            } else {
+                emptyList()
+            }
+            if (migrated.isNotEmpty()) {
+                val editor = prefs.edit().putString("remoteDevices", com.efira.app.remotemodem.RemoteDevice.encodeList(migrated))
+                if (legacyEnabled && !prefs.contains("activeRemoteDeviceId")) {
+                    editor.putString("activeRemoteDeviceId", migrated.first().id)
+                }
+                editor.apply()
+            }
+            migrated
+        }
+        Stored(initial) { list ->
+            prefs.edit().putString("remoteDevices", com.efira.app.remotemodem.RemoteDevice.encodeList(list)).apply()
         }
     }
+    /** ID of the active remote modem device, or null when reading this device's local modem. */
+    val activeRemoteDeviceId: Stored<String?> = run {
+        val initial = prefs.getString("activeRemoteDeviceId", null)?.takeIf { it.isNotEmpty() }
+        Stored(initial) { id ->
+            prefs.edit().apply {
+                if (id.isNullOrEmpty()) remove("activeRemoteDeviceId") else putString("activeRemoteDeviceId", id)
+            }.apply()
+        }
+    }
+    /** Currently active remote modem device, or null when using the local modem. */
+    val activeRemoteDevice: com.efira.app.remotemodem.RemoteDevice?
+        get() = activeRemoteDeviceId.value?.let { id -> remoteDevices.value.firstOrNull { it.id == id } }
     /**
      * Shannon with root: Forcing and the engineering menu drive the modem's own menu over its diagnostic port instead
      * of the vendor's engineering HAL, which Galaxy phones lack. No cell locks that way. Default off; offered only where

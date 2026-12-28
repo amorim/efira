@@ -5,8 +5,13 @@
 #ifndef EFIRA_SOCKET_H
 #define EFIRA_SOCKET_H
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -50,6 +55,53 @@ static inline int helper_accept(int listener, long uid) {
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size) == 0 && (who.uid == 0 || (long)who.uid == uid)) return fd;
     close(fd);
     return -1;
+}
+
+/* Listens on a TCP endpoint "[host:]port" (default 0.0.0.0) with SO_REUSEADDR. Returns -1 with errno set. */
+static inline int helper_listen_tcp(const char *spec, int waiting) {
+    if (!spec || !spec[0]) { errno = EINVAL; return -1; }
+    char host[64] = "";
+    const char *port_str = spec;
+    const char *colon = strrchr(spec, ':');
+    if (colon) {
+        size_t hlen = (size_t)(colon - spec);
+        if (hlen >= sizeof host) { errno = EINVAL; return -1; }
+        memcpy(host, spec, hlen);
+        host[hlen] = 0;
+        port_str = colon + 1;
+    }
+    char *end = NULL;
+    long port = strtol(port_str, &end, 10);
+    if (!port_str[0] || !end || *end != 0 || port < 1 || port > 65535) { errno = EINVAL; return -1; }
+    struct sockaddr_in at;
+    memset(&at, 0, sizeof at);
+    at.sin_family = AF_INET;
+    at.sin_port = htons((uint16_t)port);
+    if (!host[0] || !strcmp(host, "*") || !strcmp(host, "0.0.0.0")) {
+        at.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (inet_pton(AF_INET, host, &at.sin_addr) != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, (const struct sockaddr *)&at, sizeof at) == 0 && listen(fd, waiting) == 0) return fd;
+    int why = errno;
+    close(fd);
+    errno = why;
+    return -1;
+}
+
+/* Accepts a TCP connection on [listener], setting TCP_NODELAY and SO_KEEPALIVE. -1 when none was accepted. */
+static inline int helper_accept_tcp(int listener) {
+    int fd = accept4(listener, NULL, NULL, SOCK_CLOEXEC);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    return fd;
 }
 
 /* Sends all [n] bytes; -1 when the peer is gone. MSG_NOSIGNAL makes a closed peer fail the send instead of raising

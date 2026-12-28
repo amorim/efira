@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_group">Remote Modems</string>
+    <string name="remote_add">Add</string>
+    <string name="remote_add_device">Add device</string>
+    <string name="remote_edit_device">Edit remote device</string>
+    <string name="remote_add_device_title">Add remote device</string>
+    <string name="remote_empty_title">No remote devices</string>
+    <string name="remote_empty_hint">Add a Qualcomm (efira-diagd) or MediaTek (emdlogger1) wireless modem to monitor remotely</string>
+    <string name="remote_local_title">This device</string>
+    <string name="remote_local_hint">Read this phone\'s local modem</string>
+    <string name="remote_status_live">Live</string>
+    <string name="remote_status_connecting">Connecting</string>
+    <string name="remote_status_offline">Offline</string>
+    <string name="remote_field_name">Device name</string>
+    <string name="remote_field_name_hint">Shown in the Efira header when connected (e.g. Nighthawk M1)</string>
+    <string name="remote_field_type">Modem type</string>
+    <string name="remote_field_host">IP / Host</string>
+    <string name="remote_field_port">Port</string>
+    <string name="remote_hint_qualcomm">Run as root on the device: efira-diagd -tcp %1$s</string>
+    <string name="remote_hint_mediatek">Connects to a MediaTek emdlogger1 TCP stream (no root required on phone)</string>
+    <string name="remote_err_name">Enter a device name</string>
+    <string name="remote_err_host">Enter a valid IP address or hostname</string>
+    <string name="remote_err_port">Enter a port between 1 and 65535</string>
+    <string name="remote_save">Save</string>
+    <string name="remote_cancel">Cancel</string>
+    <string name="remote_delete">Delete</string>
+    <string name="remote_edit_desc">Edit device</string>
+    <string name="remote_delete_desc">Delete device</string>
+</resources>

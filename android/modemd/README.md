@@ -38,6 +38,26 @@ runs this script itself and puts the helpers into the APK.
 `layouts/diag_layouts.txt` says where each version of a Qualcomm log keeps the values `efira-diagd` reads;
 `layouts/gen_layouts.py` turns it into `diag_layouts.h`. Both are committed, so building needs no Python.
 
+### Standalone Linux (wireless hotspots & routers)
+
+To run `efira-diagd` directly on a rooted Qualcomm Linux hotspot (e.g. MDM9650, SDX55, SDX62, SDX75) and expose only
+Efira's compact JSON diagnostics over TCP instead of raw DIAG:
+
+```bash
+./build-remote.sh [out dir]   # builds static efira-diagd-linux-armv7 (and arm64 if toolchain installed)
+```
+
+Copy the binary to the hotspot and run it as root:
+
+```sh
+chmod +x efira-diagd-linux-armv7
+./efira-diagd-linux-armv7 -tcp 43555
+```
+
+Then add the device in Efira under **Settings → Remote Modems** (type: **Qualcomm**, IP: hotspot IP, port: `43555`).
+You can also bind a specific interface with `-tcp <ip>:<port>` (e.g. `-tcp 192.168.40.1:43555`). On `SIGTERM`/`SIGINT`,
+the helper cleanly restores `/dev/diag` back to USB mode.
+
 ## Tests
 
 The tests in `test/` run on a computer, no phone needed. Each file's header has its command, for example (from the

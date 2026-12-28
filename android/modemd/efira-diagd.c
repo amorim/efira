@@ -33,8 +33,13 @@
  * libdiag pitfalls: its calls return 1001 for success, and a client must be unsubscribed and its callbacks drained
  * before it is released.
  */
+#ifdef __ANDROID__
 #include <android/dlext.h>
+#include <sys/system_properties.h>
+#endif
+#ifndef EFIRA_NO_LIBDIAG
 #include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -48,7 +53,6 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/system_properties.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -129,8 +133,8 @@ static uint16_t CODES[] = {
     0x713A, 0x7143, 0x7144,
     /* its second-stack twin */
     0x7B3A,
-    /* LTE above the physical layer: MAC random access, RLC and PDCP counters, RRC, combinations, NAS */
-    0xB061, 0xB062, 0xB087, 0xB097, 0xB0A4, 0xB0B4, 0xB0C0, 0xB0C1, 0xB0CD, 0xB0E0,
+    /* LTE above the physical layer: MAC random access, RLC and PDCP counters, RRC, serving cell info, combinations, NAS */
+    0xB061, 0xB062, 0xB087, 0xB097, 0xB0A4, 0xB0B4, 0xB0C0, 0xB0C1, 0xB0C2, 0xB0CD, 0xB0E0,
     0xB0E1, 0xB0E2, 0xB0E3, 0xB0EA, 0xB0EB, 0xB0EC, 0xB0ED, 0xB0EE,
     /* LTE physical layer: cell search, demapper, PDSCH, PUSCH and its power, the uplink's common configuration, random
      * access, CSF, measurements, carriers */
@@ -858,6 +862,13 @@ static int write_all(int fd, const char *s, size_t n) {
 
 /* ── Opening libdiag ───────────────────────────────────────────────────────────────────────────────────────── */
 
+#ifdef EFIRA_NO_LIBDIAG
+static void *open_libdiag(void) {
+    logs_failed("libdiag.so disabled in standalone build");
+    lib_route = "none";
+    return NULL;
+}
+#else
 #ifndef LIBDIAG          /* a test build may name another vendor library */
 #define LIBDIAG "/vendor/lib64/libdiag.so"
 #endif
@@ -873,6 +884,7 @@ static void *open_plainly(char *why, size_t size) {
     return lib;
 }
 
+#ifdef __ANDROID__
 /* Calls into the linker's own library, which knows its namespaces: under the runtime apex, or wherever the linker
  * finds it by name. NULL, with [why] set, when this Android has none. */
 static void *linker_call(const char *name, char *why, size_t size) {
@@ -937,6 +949,7 @@ static void *open_with_vndk(char *why, size_t size) {
     }
     return lib;
 }
+#endif
 
 /* Opens the vendor library the first way that works and records which (lib_route). EFIRA_DIAG_ROUTE=<name> tries only
  * that way, for testing it on a phone where earlier ways already work. NULL, with each way's reason printed, when none
@@ -944,8 +957,10 @@ static void *open_with_vndk(char *why, size_t size) {
 static void *open_libdiag(void) {
     static const struct { const char *name, *said_as; route_t open; } ROUTES[] = {
         { "default", "dlopen libdiag", open_plainly },
+#ifdef __ANDROID__
         { "sphal", "sphal namespace", open_in_sphal },
         { "vndk", "vendor search path", open_with_vndk },
+#endif
     };
     enum { N = sizeof ROUTES / sizeof ROUTES[0] };
     char why[N][512];
@@ -967,6 +982,7 @@ static void *open_libdiag(void) {
     else logs_failed("libdiag.so did not open: %s", why[last]);
     return NULL;
 }
+#endif
 
 #include "diag_qrtr.h"    /* command packets without libdiag */
 #include "diag_modem.h"
@@ -975,6 +991,10 @@ static void *open_libdiag(void) {
 
 /* Looks up the library's functions (the table is diag's, in order: the first six are required). */
 static int find_libdiag(void *lib) {
+#ifdef EFIRA_NO_LIBDIAG
+    (void)lib;
+    return 0;
+#else
     const struct { const char *name; void *into; } wanted[] = {
         { "Diag_LSM_Init", &diag.init },
         { "Diag_LSM_DeInit", &diag.deinit },
@@ -998,6 +1018,7 @@ static int find_libdiag(void *lib) {
         }
     }
     return 1;
+#endif
 }
 
 /* Whether a processor's modem supports DCI: 1 yes, 0 no, -1 unknown (the library cannot or will not say). The library
@@ -1278,9 +1299,9 @@ struct client { int fd; size_t held, room; char *text; };
 #define REQUEST_FIRST 512
 #define REQUEST_MAX (64 * 1024)
 
-/* Accepts the waiting connection if it is the app's or root's; it replaces the previous one. */
-static void client_accept(struct client *c, int listener, long app_uid) {
-    int fd = helper_accept(listener, app_uid);
+/* Accepts the waiting connection (Unix SO_PEERCRED or TCP); it replaces the previous one. */
+static void client_accept(struct client *c, int listener, long app_uid, int tcp) {
+    int fd = tcp ? helper_accept_tcp(listener) : helper_accept(listener, app_uid);
     if (fd < 0) return;
     if (c->fd >= 0) close(c->fd);
     c->fd = fd;
@@ -1412,6 +1433,7 @@ static void end_asked(int signal_number) {
 
 int main(int argc, char **argv) {
     const char *uid = helper_option(argc, argv, "-uid"), *name = helper_option(argc, argv, "-name");
+    const char *tcp = helper_option(argc, argv, "-tcp");
     /* "-md external" (or none): an external modem is read in MD mode, without DCI (diag_start), the SoC's own over DCI;
      * "-md auto": whichever modem, the SoC's too; "-md <processor>": that processor whatever the modem; "-md off": DCI
      * only. */
@@ -1419,8 +1441,9 @@ int main(int argc, char **argv) {
     long app_uid = uid ? strtol(uid, NULL, 10) : -1;
     sip_cap_init(&sip_cap, sip_on_msg);
     if (name) socket_name = name;
-    if (app_uid < 0) {
-        fprintf(stderr, "usage: %s -uid <app uid> [-name <socket name>] [-md external|auto|<processor>|off]\n", argv[0]);
+    if (!tcp && app_uid < 0) {
+        fprintf(stderr, "usage: %s -uid <app uid> [-name <socket name>] [-md external|auto|<processor>|off]\n"
+                        "       %s -tcp <[ip:]port> [-md external|auto|<processor>|off]\n", argv[0], argv[0]);
         return 2;
     }
     /* Asked to exit, the helper shuts down in order (releasing the modem properly); a connection the app dropped
@@ -1438,11 +1461,13 @@ int main(int argc, char **argv) {
 
     /* The socket before the modem: its name is taken while a helper runs, so a second one exits here, having touched
      * nothing. */
-    int listener = helper_listen(socket_name, 2);
+    int listener = tcp ? helper_listen_tcp(tcp, 4) : helper_listen(socket_name, 2);
     if (listener < 0) {
-        fprintf(stderr, "cannot listen as @%s: %s\n", socket_name, strerror(errno));
+        if (tcp) fprintf(stderr, "cannot listen on TCP %s: %s\n", tcp, strerror(errno));
+        else fprintf(stderr, "cannot listen as @%s: %s\n", socket_name, strerror(errno));
         return 1;
     }
+    if (tcp) fprintf(stderr, "efira-diagd %s listening on TCP %s\n", HELPER_VERSION, tcp);
     /* No DCI client, or an external modem: the helper's own memory-device session; where none can be had but the
      * modem's DIAG service is on QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for
      * SIP capture even when no DIAG or QRTR path is open yet. */
@@ -1478,8 +1503,8 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&lock);
     struct client app = { .fd = -1 };
     for (;;) {
-        /* Until told to exit, or the app has been silent too long. */
-        if (ending || now_ms() - last_request >= WATCHDOG_MS) break;
+        /* Until told to exit, or (in local Unix mode) the app has been silent too long. */
+        if (ending || (!tcp && now_ms() - last_request >= WATCHDOG_MS)) break;
         /* poll() skips a descriptor of -1, so the app's slot stays in the list while nobody is connected. */
         struct pollfd wait[] = { { .fd = listener, .events = POLLIN }, { .fd = app.fd, .events = POLLIN } };
         if (poll(wait, 2, TURN_MS) < 0 && errno != EINTR) break;
@@ -1503,7 +1528,7 @@ int main(int argc, char **argv) {
         if (!probe_ms && now_ms() - started >= PROBE_AFTER_MS) modem_probe();
         stream_idle(now_ms());
         stream_tick(now_ms());
-        if (wait[0].revents & POLLIN) client_accept(&app, listener, app_uid);
+        if (wait[0].revents & POLLIN) client_accept(&app, listener, app_uid, tcp != NULL);
         if (app.fd >= 0 && (wait[1].revents & (POLLIN | POLLHUP | POLLERR))) client_read(&app, &last_request);
     }
 
