@@ -26,6 +26,9 @@ internal object SiteLabels {
 
     fun whole(names: List<String>): String = if (names.size == 1) whole(names[0]) else lines(names, LINE)
 
+    /** The [names] that stand under a mast's first one close up, its numbers among them. */
+    fun under(names: List<String>): String = lines(names, LINE)
+
     /**
      * «eNB 100000 (19–24)», a mast with some of an eNB's cells, without the «eNB»: with it the line has no room for the
      * number, and the cells alone are the same at every such eNB.

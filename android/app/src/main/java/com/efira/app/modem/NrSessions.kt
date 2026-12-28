@@ -38,7 +38,17 @@ class PduSession(
     val pcscf: List<String> = emptyList(),
     /** All authorized QoS flows of this PDU session (TS 24.501 §9.11.4.12), ordered by QFI. */
     val qosFlows: List<NrQosFlow> = emptyList(),
-)
+) {
+    /** Whether NAS told more of it than the identity: a modification may leave no more behind, as a call's end does. */
+    val told: Boolean get() = qosFlows.isNotEmpty() || listOf(fiveQi, dnn, ipv4, ipv6, ambrDown, ambrUp, sst).any { it != null }
+
+    /**
+     * Whether this is the session of [link]. One set up before the log began shows with a call, by the voice flow added to
+     * it, and only the IMS session has one (GSMA NG.114).
+     */
+    fun carries(link: DataLink): Boolean =
+        link.pduSession == identity || sameConnection(dnn, ipv4, ipv6, link) || dnn == null && link.isIms && qosFlows.any { it.fiveQi == 1 }
+}
 
 /**
  * Minimal 5G NAS parsing (TS 24.501): the 5G-GUTI from a Registration Accept or Configuration Update Command, and from

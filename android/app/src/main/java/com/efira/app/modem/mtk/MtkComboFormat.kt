@@ -29,6 +29,8 @@ internal class MtkComboFormat(
     /** MOD_NRRC_MAIN and MOD_NRRC_MAIN_2. */
     val nrModules: List<Int>,
     val traces: List<Trace>,
+    /** The modem branch ("MOLY.NR17.R2.MP1") when these are another build's of it, not out of this firmware's database ([ofBranch]). */
+    val branch: String? = null,
 ) {
     /** Whether NR combinations can be put together: a trace for them and one for their feature set combinations. */
     val hasNr: Boolean get() = traces.any { it.kind == Kind.COMBO } && traces.any { it.kind == Kind.SETS }
@@ -176,11 +178,13 @@ internal class MtkComboFormat(
         val trace = traceById[(id and 0xFFFFF).toInt()] ?: return null
         val sim = nrModules.indexOf(number(record, at + 6, 2).toInt()) + 1
         if (sim == 0) return null
+        // Another build may have another trace under this number: its parameters must fill the record exactly.
+        if (branch != null && record.size != at + PARAMETERS + trace.size) return null
         return NrLine(sim, trace, trace.values(record, at + PARAMETERS) ?: return null)
     }
 
     fun toJson(): JSONObject = JSONObject().put("dhl", dhl).put("lteModules", JSONArray(lteModules)).put("lte", JSONArray(lte.map { it.toJson() }))
-        .put("nrModules", JSONArray(nrModules)).put("traces", JSONArray(traces.map { it.toJson() }))
+        .put("nrModules", JSONArray(nrModules)).put("traces", JSONArray(traces.map { it.toJson() })).put("branch", branch)
 
     companion object {
         private const val HEAD = 8
@@ -212,10 +216,21 @@ internal class MtkComboFormat(
 
         private fun field(json: JSONArray) = MtkInject.Field(json.getInt(0), json.getInt(1))
 
+        /** Formats by modem branch, each out of the database of one of its builds. */
+        const val BRANCHES = "mtk_combo_formats.json"
+
+        /**
+         * For firmware [version] whose database cannot be had: the format of its branch in [branches] ([BRANCHES]), null for a
+         * branch that has none. The numbers are the same in the builds of a branch seen so far, and a message is read only if
+         * its length and layout agree too.
+         */
+        fun ofBranch(version: String, branches: JSONObject): MtkComboFormat? =
+            branches.keys().asSequence().firstOrNull { version.startsWith("$it.") }?.let { of(branches.getJSONObject(it).put("branch", it)) }
+
         fun of(json: JSONObject): MtkComboFormat {
             fun ints(name: String) = json.getJSONArray(name).let { a -> List(a.length()) { a.getInt(it) } }
             fun <T> objects(name: String, make: (JSONObject) -> T) = json.getJSONArray(name).let { a -> List(a.length()) { make(a.getJSONObject(it)) } }
-            return MtkComboFormat(json.getInt("dhl"), ints("lteModules"), objects("lte", Lte::of), ints("nrModules"), objects("traces", Trace::of))
+            return MtkComboFormat(json.getInt("dhl"), ints("lteModules"), objects("lte", Lte::of), ints("nrModules"), objects("traces", Trace::of), json.optString("branch").ifEmpty { null })
         }
 
         /** The column families [parse] reads. */

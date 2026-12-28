@@ -29,6 +29,8 @@ internal class RawStream(private val source: Int) {
             if (on) runCatching { helper.request(JSONObject().put("cmd", "diag").put("on", false)) }
             on = false
             level = -1
+            // What came after the last reply went with the ring, as wanted: no loss to tell of when it is on again.
+            since = 0
             return
         }
         val started = android.os.SystemClock.elapsedRealtime()

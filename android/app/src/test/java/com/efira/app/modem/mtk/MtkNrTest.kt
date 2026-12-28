@@ -76,7 +76,9 @@ class MtkNrTest {
                 "MIMO PDSCH Throughput0" to 37_500, "MIMO PDSCH Throughput1" to 12_500, "DL TB0 Size" to 28_000, "DL TB1 Size" to 9_000, "Total DL Assign Num" to 1500))))!!,
             MtkNr.record(100, raw(MtkNrLayouts.PDSCH, body(MtkNrLayouts.PDSCH, 13, mapOf("Carrier Index" to 1, "DL BLER" to 5, "MIMO PDSCH Throughput0" to 5_000))))!!,
             MtkNr.record(100, raw(MtkNrLayouts.CSI, body(MtkNrLayouts.CSI, 7, emptyMap(), listOf(
-                mapOf("Carrier Index" to 0, "WB CQI0 Valid" to 1, "WB CQI0 Value" to 13, "RI Valid" to 1, "RI Value" to 3),
+                mapOf("Carrier Index" to 0, "WB CQI0 Valid" to 1, "WB CQI0 Value" to 13, "RI Valid" to 1, "RI Value" to 3,
+                    "CRI Valid" to 1, "CRI Value" to 2, "WB PMI i1_1 Valid" to 1, "WB PMI i1_1 Value" to 3, "WB PMI i1_2 Valid" to 1, "WB PMI i1_2 Value" to 7,
+                    "WB PMI i1_3 Valid" to 1, "WB PMI i1_3 Value" to 1, "WB PMI i2 Valid" to 1, "WB PMI i2 Value" to 1, "Report Id" to 5),
                 mapOf("Carrier Index" to 1, "WB CQI0 Valid" to 1, "WB CQI0 Value" to 9, "RI Valid" to 0, "RI Value" to 1),
             ))))!!,
             MtkNr.record(100, raw(MtkNrLayouts.UL, body(MtkNrLayouts.UL, 14, mapOf("Carrier Index" to 0, "UL BLER" to 8, "UL throughput" to 3_125, "Total UL Assignment num" to 400))))!!,
@@ -100,6 +102,7 @@ class MtkNrTest {
         assertEquals(listOf(-91.0, -93.0), p.rsrpRx)
         assertEquals(13, p.cqi)
         assertEquals(4, p.ri)
+        assertEquals(com.efira.app.modem.NrPmi(4, 2, 5, 1, listOf(3, 7, 1), i11Bits = 4), p.pmi)
         // The rate counts passed blocks; all scheduled ones: 37 000 bytes × 1500.
         assertEquals(444.0, p.dlPhyMbps!!, 1e-9)
         assertEquals(400.0, p.dlMacMbps!!, 1e-9)
@@ -121,8 +124,9 @@ class MtkNrTest {
         assertEquals(28, s.band)
         assertEquals(-100.0, s.rsrp!!, 0.0)
         assertEquals(9, s.cqi)
-        // Its RI is flagged invalid.
+        // Its RI is flagged invalid, and it has no precoder.
         assertNull(s.ri)
+        assertNull(s.pmi)
         assertEquals(40.0, s.dlMacMbps!!, 1e-9)
         assertEquals(40 / 0.95, s.dlPhyMbps!!, 1e-9)
         assertEquals(2.0, s.layers!!, 0.0)

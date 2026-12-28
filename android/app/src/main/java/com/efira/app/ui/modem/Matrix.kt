@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import com.efira.app.ui.settings.Text
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -117,6 +118,9 @@ internal class NameFit(private val measurer: TextMeasurer) {
 
 /** Extra px over a name's measured width, so its last letter is never clipped. */
 private const val NAME_SLACK = 2
+
+/** Duration of a title's change to the values' ink or back, ms. */
+private const val TITLE_MARK_MS = 220
 
 /** Duration of the names' move to the left or back, ms. */
 private const val NAMES_MOVE_MS = 240
@@ -266,12 +270,13 @@ private fun MatrixName(label: String, color: Color, lines: Int) {
 
 /**
  * Column headers over a matrix; without [named] the columns take the full width (no name column). [weights]: the
- * columns' width shares where uneven (matching the [MatrixLine]s below).
+ * columns' width shares where uneven (matching the [MatrixLine]s below). [marked]: the column in use, in the ink and
+ * weight of the values.
  */
 @Composable
 internal fun MatrixTitles(
     titles: List<String>, label: String? = null, labelColor: Color? = null, named: Boolean = true, weights: List<Float>? = null,
-    lead: (@Composable () -> Unit)? = null,
+    marked: Int? = null, lead: (@Composable () -> Unit)? = null,
 ) {
     // Closer to the values below than to the line above: a title belongs to what follows.
     Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -284,7 +289,12 @@ internal fun MatrixTitles(
             Spacer(nameColumn())
         }
         titles.forEachIndexed { index, title ->
-            Text(title, style = AppType.xs.copy(fontWeight = FontWeight(500)), color = appColors.mutedForeground, textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(weights?.getOrNull(index) ?: 1f))
+            val used = index == marked
+            val ink = if (used) ModemInk.value else appColors.mutedForeground
+            Text(
+                title, style = AppType.xs.copy(fontWeight = FontWeight(if (used) 600 else 500)), color = if (marked == null) ink else animateColorAsState(ink, tween(TITLE_MARK_MS), label = "title").value,
+                textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(weights?.getOrNull(index) ?: 1f),
+            )
         }
     }
 }

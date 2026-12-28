@@ -7,7 +7,6 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
@@ -34,8 +33,8 @@ final class Dump {
 
     private static Object of(Object value, int depth, IdentityHashMap<Object, Boolean> seen) {
         if (value == null) return null;
-        if (value instanceof Double d) return d.isNaN() || d.isInfinite() ? null : Math.round(d * 100) / 100.0;
-        if (value instanceof Float f) return f.isNaN() || f.isInfinite() ? null : Math.round(f * 100) / 100.0;
+        if (value instanceof Double d) return figure(d);
+        if (value instanceof Float f) return figure(f);
         if (value instanceof Number || value instanceof Boolean || value instanceof String) return value;
         if (value instanceof Character c) return String.valueOf(c);
         if (value instanceof Enum<?> e) return e.name();
@@ -72,7 +71,10 @@ final class Dump {
         }
         if (value instanceof double[] numbers) {
             JSONArray out = new JSONArray();
-            for (int i = 0; i < Math.min(numbers.length, LONGEST); i++) out.put(Double.isFinite(numbers[i]) ? Math.round(numbers[i] * 100) / 100.0 : JSONObject.NULL);
+            for (int i = 0; i < Math.min(numbers.length, LONGEST); i++) {
+                Object figure = figure(numbers[i]);
+                out.put(figure == null ? JSONObject.NULL : figure);
+            }
             return out;
         }
         if (!value.getClass().getName().startsWith("com.efira.app.")) return null;
@@ -87,7 +89,7 @@ final class Dump {
             } catch (ReflectiveOperationException | RuntimeException failed) {
                 continue;
             }
-            Object item = field instanceof Double d && fine(value, getter) ? hundredthsOfKbps(d) : of(field, depth + 1, seen);
+            Object item = of(field, depth + 1, seen);
             if (item != null) out.put(name(getter), item);
             // An enum's words beside its name (RachResult.NO_RESPONSE → «Failure at Msg2», RanVendor.HUAWEI → «Huawei»):
             // the page writes what the app writes.
@@ -100,13 +102,12 @@ final class Dump {
         return out;
     }
 
-    /** A 3G rate: the page writes it in whole kbps below 1 Mbps, two decimals of a Mbps are too few. */
-    private static boolean fine(Object owner, Method getter) {
-        return owner.getClass().getSimpleName().contains("Wcdma") && getter.getName().toLowerCase(Locale.ROOT).contains("mbps");
-    }
-
-    private static Object hundredthsOfKbps(double mbps) {
-        return Double.isFinite(mbps) ? Math.round(mbps * 1e5) / 1e5 : null;
+    /**
+     * A figure to six decimals, null for none. The page rounds it as it writes it: rounded before to the decimals it
+     * writes, 504.4955 came out as 505.
+     */
+    private static Double figure(double value) {
+        return Double.isFinite(value) ? Math.round(value * 1e6) / 1e6 : null;
     }
 
     /** The app's words for an enum value: its {@code label} or {@code title}, where it has one. */

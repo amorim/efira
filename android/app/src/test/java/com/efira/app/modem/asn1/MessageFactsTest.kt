@@ -55,6 +55,35 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.BARRING_DATA, "50"), fact(FactKind.LTE_CARRIERS, "B7 › B20")), facts(L3Layer.LTE_RRC, "System Information", barred))
     }
 
+    /** Beside LTE a modem can log an NR configuration twice: inside the LTE message and on its own, in either order. */
+    @Test
+    fun theSecondCopyOfAnNrConfigurationSaysTheSame() {
+        fun config(vararg parts: AsnNode) = node("measConfig", *parts)
+        val setup = config(
+            list("measObjectToAddModList", node("x", leaf("measObjectId", "1"), node("measObject", node("measObjectNR", leaf("ssbFrequency", "635232"), leaf("freqBandIndicatorNR", "78"))))),
+            list("reportConfigToAddModList", node("x", leaf("reportConfigId", "1"), node("reportConfig", node("reportConfigNR", node("reportType", node("eventTriggered", node("eventId", node("eventA5")))))))),
+            list("measIdToAddModList", node("x", leaf("measId", "1"), leaf("measObjectId", "1"), leaf("reportConfigId", "1"))),
+        )
+        val removal = config(list("measIdToRemoveList", leaf("x", "1")))
+        val scell = node("x", leaf("sCellIndex", "1"), node("sCellConfigCommon", node("downlinkConfigCommon", node("frequencyInfoDL", list("frequencyBandList", leaf("x", "78"))))))
+        val add = node("secondaryCellGroup", list("sCellToAddModList", scell))
+        val drop = node("secondaryCellGroup", list("sCellToReleaseList", leaf("x", "1")))
+        for (carriedFirst in listOf(true, false)) {
+            val facts = MessageFacts()
+            fun told(at: Long, carried: Boolean, vararg parts: AsnNode): List<MessageFact> {
+                val tree = node("DL-DCCH-Message", if (carried) node("nr-Config-r15", node("nr-SecondaryCellGroupConfig-r15", *parts)) else node("rrcReconfiguration", *parts))
+                val name = if (carried) "RRC Connection Reconfiguration" else "RRC Reconfiguration"
+                return facts.of(L3Message(1, at, 1, if (carried) L3Layer.LTE_RRC else L3Layer.NR_RRC, false, null, name, null, null, null, ByteArray(0))) { tree }
+            }
+            fun both(at: Long, vararg parts: AsnNode) = listOf(told(at, carriedFirst, *parts), told(at + 2, !carriedFirst, *parts))
+            for (said in both(1_000, add, setup)) assertEquals(setOf(FactKind.NR_CA, FactKind.MEASURES), said.map { it.kind }.toSet())
+            val gone = setOf(fact(FactKind.NR_CA_RELEASED, "−n78"), fact(FactKind.MEASURES_OFF, "A5 n78"))
+            for (said in both(2_000, drop, removal)) assertEquals(gone, said.toSet())
+            // The same words a second later are another configuration: nothing is left to name.
+            assertEquals(setOf(fact(FactKind.NR_CA_RELEASED, "−1"), fact(FactKind.MEASURES_OFF_ANY)), told(3_000, carriedFirst, drop, removal).toSet())
+        }
+    }
+
     @Test
     fun aReconfigurationSaysWhatChanges() {
         val sync = node(
@@ -1294,8 +1323,8 @@ class MessageFactsTest {
 
     @Test
     fun anLteCellsPowerIsCountedFromItsReferenceSignalAndPb() {
-        fun MessageFacts.said(name: String, tree: AsnNode, pci: Int?, earfcn: Int?) =
-            of(L3Message(1, 0, 1, L3Layer.LTE_RRC, false, "BCCH", name, null, pci, earfcn, ByteArray(0))) { tree }
+        fun MessageFacts.said(name: String, tree: AsnNode, pci: Int?, earfcn: Int?, at: Long = 0) =
+            of(L3Message(1, at, 1, L3Layer.LTE_RRC, false, "BCCH", name, null, pci, earfcn, ByteArray(0))) { tree }
         fun mib(width: String, ports: String? = null) = node("LTE MIB Message", *listOfNotNull(ports?.let { leaf("Num TX Antennas", it) }, leaf("DL Bandwidth", width)).toTypedArray())
         fun sib2(power: String, ratio: String) =
             node("BCCH-DL-SCH-Message", node("sib2", node("radioResourceConfigCommon", node("pdsch-ConfigCommon", leaf("referenceSignalPower", power), leaf("p-b", ratio)))))
@@ -1303,23 +1332,34 @@ class MessageFactsTest {
         fun power(tree: AsnNode, pci: Int? = 110, earfcn: Int? = 1600) = facts.said("System Information", tree, pci, earfcn).filter { it.kind != FactKind.REFERENCE_POWER }
         // 17 dBm is 50.12 mW: × 1200 subcarriers / 2 = 30.14 W on each of two ports.
         facts.said("Master Information Block", mib("20 MHz", "2"), 110, 1600)
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×30 W", "1", "−3")), power(sib2("17", "1")))
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×60 W", "0", "0")), power(sib2("17", "0")))
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×20 W", "2", "−4.77")), power(sib2("17", "2")))
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×15 W", "3", "−6")), power(sib2("17", "3")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×30 W", "1", "−3", "B3")), power(sib2("17", "1")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×60 W", "0", "0", "B3")), power(sib2("17", "0")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×20 W", "2", "−4.77", "B3")), power(sib2("17", "2")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×15 W", "3", "−6", "B3")), power(sib2("17", "3")))
         // The message itself, without the ports, keeps those the modem's record gave the cell.
         facts.said("Master Information Block", node("BCCH-BCH-Message", leaf("dl-Bandwidth", "n100")), 110, 1600)
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "2×30 W", "1", "−3")), power(sib2("17", "1")))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×30 W", "1", "−3", "B3")), power(sib2("17", "1")))
         // Another cell, whose MIB was not read.
         assertEquals(listOf(fact(FactKind.PDSCH_RATIO, "1")), power(sib2("17", "1"), pci = 111))
         // Small cells.
         facts.said("Master Information Block", mib("1.4 MHz", "1"), 5, 1600)
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "1×1.8 W", "1", "−3")), power(sib2("17", "1"), pci = 5))
-        assertEquals(listOf(fact(FactKind.CELL_POWER, "1×23 mW", "0", "0")), power(sib2("-5", "0"), pci = 5))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "1×1.8 W", "1", "−3", "B3")), power(sib2("17", "1"), pci = 5))
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "1×23 mW", "0", "0", "B3")), power(sib2("-5", "0"), pci = 5))
         // Messages that name no cell: the width of the MIB before them, and no ports, not even those of an earlier one.
         facts.said("Master Information Block", mib("10 MHz", "4"), null, null)
         facts.said("Master Information Block", mib("10 MHz"), null, null)
         assertEquals(listOf(fact(FactKind.CELL_POWER_PORT, "15 W", "1", "−3")), power(sib2("17", "1"), null, null))
+        // The band is the one the cell's SIB1 names, also just before the MIB, until the MIB of a next cell.
+        fun sib1(vararg band: AsnNode) = node("BCCH-DL-SCH-Message", node("systemInformationBlockType1", node("cellAccessRelatedInfo", leaf("cellBarred", "notBarred")), *band))
+        facts.said("System Information Block Type 1", sib1(leaf("freqBandIndicator", "1")), null, null)
+        assertEquals(listOf(fact(FactKind.CELL_POWER_PORT_BAND, "15 W", "1", "−3", "B1")), power(sib2("17", "1"), null, null))
+        facts.said("Master Information Block", mib("10 MHz"), null, null, at = 49)
+        assertEquals(listOf(fact(FactKind.CELL_POWER_PORT_BAND, "15 W", "1", "−3", "B1")), power(sib2("17", "1"), null, null))
+        facts.said("Master Information Block", mib("10 MHz"), null, null, at = 1_000)
+        assertEquals(listOf(fact(FactKind.CELL_POWER_PORT, "15 W", "1", "−3")), power(sib2("17", "1"), null, null))
+        // SIB1 goes before the channel, also with a band past 64.
+        facts.said("System Information Block Type 1", sib1(leaf("freqBandIndicator", "64"), leaf("freqBandIndicator-v9e0", "66")), 110, 1600)
+        assertEquals(listOf(fact(FactKind.CELL_POWER_BAND, "2×30 W", "1", "−3", "B66")), power(sib2("17", "1")))
     }
 
     @Test
@@ -1512,6 +1552,35 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.EPS_FALLBACK), fact(FactKind.HANDOVER, "B3 · PCI 123")), facts(L3Layer.NR_RRC, "Mobility From NR Command", toLte))
         assertEquals(listOf(fact(FactKind.HANDOVER, "LTE")), facts(L3Layer.NR_RRC, "Mobility From NR Command", node("DL-DCCH-Message", leaf("targetRAT-Type", "eutra"), leaf("targetRAT-MessageContainer", "22"))))
         assertEquals(listOf(fact(FactKind.EPS_FALLBACK)), facts(L3Layer.NR_RRC, "RRC Release", node("DL-DCCH-Message", leaf("voiceFallbackIndication-r16", "true"))))
+        // LTE hands the UE to 5G: the embedded NR reconfiguration names the cell; unread, only the RAT is known.
+        val sync = node(
+            "reconfigurationWithSync",
+            node(
+                "spCellConfigCommon", leaf("physCellId", "298"),
+                node(
+                    "downlinkConfigCommon",
+                    node("frequencyInfoDL", leaf("absoluteFrequencySSB", "431070"), list("frequencyBandList", leaf("x", "1")), list("scs-SpecificCarrierList", node("x", leaf("subcarrierSpacing", "kHz15"), leaf("carrierBandwidth", "106")))),
+                ),
+            ),
+        )
+        fun toNr(container: AsnNode, csfb: String = "false") =
+            node("DL-DCCH-Message", leaf("cs-FallbackIndicator", csfb), node("purpose", node("handover", leaf("targetRAT-Type", "nr"), container)))
+        val named = facts(L3Layer.LTE_RRC, "Mobility From EUTRA Command", toNr(node("targetRAT-MessageContainer", node("masterCellGroup", node("spCellConfig", sync)))))
+        assertEquals(listOf(fact(FactKind.HANDOVER, "n1 · PCI 298 · 20 MHz")), named)
+        assertEquals(listOf("NR(431070/298) PCI 298"), cells(named))
+        assertEquals(listOf(fact(FactKind.HANDOVER, "5G")), facts(L3Layer.LTE_RRC, "Mobility From EUTRA Command", toNr(leaf("targetRAT-MessageContainer", "11"))))
+        // LTE hands the UE to 3G: the first radio link's cell, with its cell ID if given, then the links beside it.
+        fun link(code: String, vararg more: AsnNode) = node("x", node("modeSpecificInfo", node("fdd", node("primaryCPICH-Info", leaf("primaryScramblingCode", code)))), *more)
+        fun to3g(vararg container: AsnNode) = facts(
+            L3Layer.LTE_RRC, "Mobility From EUTRA Command",
+            node("DL-DCCH-Message", node("handover", leaf("targetRAT-Type", "utra"), node("targetRAT-MessageContainer", *container))),
+        )
+        val carrier = node("frequencyInfo", node("modeSpecificInfo", node("fdd", leaf("uarfcn-UL", "2763"), leaf("uarfcn-DL", "2988"))))
+        val umts = to3g(list("dl-InformationPerRL-List", link("440", leaf("cell-id", bits(0x1234567, 28))), link("117")), carrier)
+        assertEquals(listOf(fact(FactKind.HANDOVER, "3G B8 · PSC 440 · RNC 291 · CID 17767 · +PSC 117")), umts)
+        assertEquals(listOf("WCDMA(2988/440 id 19088743)", "WCDMA(2988/117) PSC 117"), cells(umts))
+        assertEquals(listOf(fact(FactKind.HANDOVER, "3G B8 · PSC 440")), to3g(list("dl-InformationPerRL-List", link("440")), carrier))
+        assertEquals(listOf(fact(FactKind.HANDOVER, "3G")), to3g(leaf("rest", "00")))
     }
 
     @Test
@@ -1641,6 +1710,13 @@ class MessageFactsTest {
         assertEquals(listOf(fact(FactKind.CALL_OUT, "+4915112345678"), fact(FactKind.VIDEO_CALL)), sip(video, uplink = true))
         val forwarded = "INVITE sip:me SIP/2.0\r\nFrom: <tel:+4917000000000>;tag=1\r\nTo: <tel:+4915112345678>\r\nCSeq: 1 INVITE\r\nHistory-Info: <sip:+4930000000@ims.example.org?Reason=SIP%3Bcause%3D480>;index=1\r\n"
         assertEquals(listOf(fact(FactKind.CALL_IN, "+4917000000000"), fact(FactKind.CALL_FORWARDED)), sip(forwarded, uplink = false))
+        // A short number is a number; the start of an address or an identifier is not.
+        fun called(to: String) = sip("INVITE sip:a SIP/2.0\r\nTo: $to\r\nCSeq: 1 INVITE\r\n", uplink = true)
+        for (to in listOf("<tel:17;phone-context=ims.mnc001.mcc001.3gppnetwork.org>", "<sip:17@ims.example.org;user=phone>", "tel:17", "<sip:17;phone-context=example.org@ims.example.org>"))
+            assertEquals(to, listOf(fact(FactKind.CALL_OUT, "17")), called(to))
+        assertEquals(listOf(fact(FactKind.CALL_OUT, "5")), called("<tel:5>"))
+        for (to in listOf("<sip:192.0.2.6:40228>", "<sip:3a37df6c-4dce-4327-ae67-9f554239d9c6@192.0.2.6>", "<sip:anonymous@anonymous.invalid>"))
+            assertEquals(to, listOf(fact(FactKind.CALL_OUT_ANY)), called(to))
         assertEquals(listOf(fact(FactKind.CALL_PROGRESS)), sip("SIP/2.0 183 Session Progress\r\nCSeq: 1 INVITE\r\n", uplink = false))
         assertEquals(listOf(fact(FactKind.CALL_FORWARDING)), sip("SIP/2.0 181 Call Is Being Forwarded\r\nCSeq: 1 INVITE\r\n", uplink = false))
         assertEquals(listOf(fact(FactKind.CALL_TRANSFER)), sip("REFER sip:a SIP/2.0\r\nCSeq: 4 REFER\r\nRefer-To: <sip:b>\r\n", uplink = true))

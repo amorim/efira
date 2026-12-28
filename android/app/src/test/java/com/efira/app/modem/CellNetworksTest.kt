@@ -11,7 +11,6 @@ import com.efira.app.modem.log.RrcMaskTest
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.sec.SdmState
-import com.efira.app.ui.modem.networksText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -41,8 +40,8 @@ class CellNetworksTest {
 
     @Test
     fun theListAsText() {
-        assertEquals("262 / 01 Telekom · primary\n262 / 02 Vodafone", networksText(listOf("262-01", "262-02"), "262-01", names))
-        assertEquals("262 / 02\n262 / 01", networksText(listOf("262-02", "262-01"), "999-99", null))
+        assertEquals(listOf("262 / 01 Telekom · primary", "262 / 02 Vodafone"), networkLines(listOf("262-01", "262-02"), "262-01", names))
+        assertEquals(listOf("262 / 02", "262 / 01"), networkLines(listOf("262-02", "262-01"), "999-99", null))
         assertNull(CellNetworks.join(listOf("262-01", "262-01")))
     }
 

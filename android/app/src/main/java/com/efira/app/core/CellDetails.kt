@@ -1,5 +1,6 @@
 package com.efira.app.core
 
+import com.efira.app.modem.AntennaDirection
 import java.time.LocalDate
 
 /**
@@ -35,7 +36,7 @@ class Prevailing(val value: Int, val lead: Int) {
  * What the phone has learned of a cell it was on, whether or not a file has the cell: its downlink width, its antenna
  * [ports] (LTE: those of the cell-specific signals; NR: CSI-RS ports as the network set them for the phone, not a count of
  * antennas) and the direction its antenna looks, worked out from where the phone was on it
- * ([com.efira.app.modem.AntennaDirection]).
+ * ([AntennaDirection]).
  */
 class CellDetails(
     val key: CellKey,
@@ -95,7 +96,9 @@ class CellDetails(
                 val parts = line.split(';')
                 fun told(at: Int) = parts[at].toIntOrNull()?.let { Prevailing(it, parts[at + 1].toInt()) }
                 val key = CellKey(parts[0].toInt(), CellTech.valueOf(parts[1]), parts[2].toLong())
-                out[key] = CellDetails(key, told(3), told(5), parts[7].toInt(), LocalDate.parse(parts[8]))
+                // Older versions kept the estimate to the degree.
+                val azimuth = parts[7].toInt().let { if (it >= 0) AntennaDirection.usual(it) else it }
+                out[key] = CellDetails(key, told(3), told(5), azimuth, LocalDate.parse(parts[8]))
             }
             return out
         }

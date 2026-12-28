@@ -8,5 +8,9 @@
             android:name=".widget.WidgetSnapshots"
             android:exported="true"
             android:permission="android.permission.DUMP" />
+        <!-- In the place of Motorola's log service (modem/moto/MotoServiceRig.kt). -->
+        <service
+            android:name=".modem.moto.MotoServiceRig"
+            android:exported="false" />
     </application>
 </manifest>

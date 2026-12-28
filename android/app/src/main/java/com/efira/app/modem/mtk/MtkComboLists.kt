@@ -12,10 +12,12 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * A MediaTek modem's band combinations: what to look for in its log ([format], read from the modem's database once per
- * firmware and kept) and the lists found there ([MtkCombos]), given to [onLists] by 0-based slot.
+ * firmware and kept; its branch's where the database cannot be had) and the lists found there ([MtkCombos]), given to
+ * [onLists] by 0-based slot.
  */
 class MtkComboLists internal constructor(private val context: Context, private val scope: CoroutineScope, private val onLists: (Map<Int, CaComboSet>) -> Unit) {
     sealed interface State {
@@ -24,7 +26,8 @@ class MtkComboLists internal constructor(private val context: Context, private v
         data object Reading : State
         /** The log is searched for [lte] lists, [nr] lists. */
         class Ready(val lte: Boolean, val nr: Boolean) : State
-        class Failed(val why: String) : State
+        /** [closed]: this phone's logger never gives the database. */
+        class Failed(val why: String, val closed: Boolean) : State
     }
 
     private val current = MutableStateFlow<State>(State.Unread)
@@ -34,6 +37,8 @@ class MtkComboLists internal constructor(private val context: Context, private v
     internal var format: MtkComboFormat? = null
         private set
     private val lists = MtkCombos(File(context.filesDir, "modem"))
+    private val reading = AtomicBoolean()
+    private val borrowed = AtomicBoolean()
 
     /** What an earlier run on this firmware read; blocks for a moment. */
     fun recall() {
@@ -47,24 +52,49 @@ class MtkComboLists internal constructor(private val context: Context, private v
         runCatching { lists.known(read) }.getOrNull()?.takeIf { it.isNotEmpty() }?.let(onLists)
     }
 
-    /** Reads the modem's database through [source], unless it has been (again after a failure): seconds, and some 60 MB for them. */
+    private fun keep(read: MtkComboFormat) =
+        file(context).apply { parentFile?.mkdirs() }.writeText(JSONObject().put("version", VERSION).put("firmware", Build.FINGERPRINT).put("format", read.toJson()).toString())
+
+    /** Takes the format of modem [version]'s branch, if there is one and nothing better; blocks for a moment. */
+    internal fun borrow(version: String): Boolean {
+        if (version.isEmpty() || format != null || !borrowed.compareAndSet(false, true)) return format != null
+        kept(context)?.let { take(it); return true }
+        val read = runCatching { MtkComboFormat.ofBranch(version, JSONObject(context.assets.open(MtkComboFormat.BRANCHES).bufferedReader().use { it.readText() })) }.getOrNull() ?: return false
+        lists.forget()
+        runCatching { keep(read) }
+        ModemJournal.add("MediaTek: combination lists: no database, taken as in other builds of ${read.branch}")
+        take(read)
+        return true
+    }
+
+    /**
+     * Reads the modem's database through [source], unless it has been (again after a failure, or in place of [borrow]ed
+     * numbers): seconds, and some 60 MB for them.
+     */
     internal fun read(source: MediatekSource) {
-        val now = current.value
-        if (now is State.Reading || now is State.Ready) return
-        current.value = State.Reading
+        val own = format?.branch == null
+        val done = when (val now = current.value) {
+            is State.Ready -> own || source.databaseClosed
+            is State.Failed -> now.closed && source.databaseClosed
+            else -> false
+        }
+        if (done || !reading.compareAndSet(false, true)) return
+        if (current.value !is State.Ready) current.value = State.Reading
         scope.launch(Dispatchers.IO) {
             try {
                 val started = System.nanoTime()
                 val read = MtkComboFormat.parse(MtkDatabaseFile.tables(source.database()) { it in MtkComboFormat.TABLES })
                     ?: throw IOException("the modem's database names no combination lists")
                 // Records kept from another firmware have its numbers.
-                lists.forget()
-                file(context).writeText(JSONObject().put("version", VERSION).put("firmware", Build.FINGERPRINT).put("format", read.toJson()).toString())
+                if (own) lists.forget()
+                keep(read)
                 ModemJournal.add("MediaTek: combination lists named by the modem's database in ${(System.nanoTime() - started) / 1_000_000} ms: LTE ${read.lte.map { it.number }}, NR ${read.traces.size} traces")
                 take(read)
             } catch (failure: Exception) {
                 ModemJournal.add("MediaTek: combination lists: ${failure.message ?: failure.javaClass.simpleName}")
-                current.value = State.Failed(failure.message ?: failure.javaClass.simpleName)
+                if (current.value !is State.Ready && !borrow(source.firmware)) current.value = State.Failed(failure.message ?: failure.javaClass.simpleName, source.databaseClosed)
+            } finally {
+                reading.set(false)
             }
         }
     }

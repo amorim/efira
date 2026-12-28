@@ -124,6 +124,20 @@ class VendorWaysTest {
         var lockRefused = false
         var keepsLock = true
 
+        /** A whole channel sent with cell −1 reads back as cell 0; [zeroAlone]: sent alone too. */
+        var zeroForWhole = false
+        var zeroAlone = false
+
+        /** NR locks: refused, or taken and not shown. */
+        var nrRefused = false
+        var nrHidden = false
+
+        private fun shown(fields: List<String>): String = when {
+            zeroForWhole && fields.getOrNull(4) == "-1" -> fields.toMutableList().also { it[4] = "0" }
+            zeroAlone && fields.size == 4 -> fields + "0"
+            else -> fields
+        }.joinToString(",")
+
         fun answer(command: String): String {
             sent += command
             return when {
@@ -140,7 +154,9 @@ class VendorWaysTest {
                 command == "AT+EMMCHLCK=?" -> "+EMMCHLCK: (0-1),(0,2,7,11),(0,1),(0-3279165),(0-1007),(0-3)\nOK"
                 command == "AT+EMMCHLCK?" -> if (lockRefused) "+CME ERROR: 100" else "$lock\nOK"
                 command == "AT+EMMCHLCK=0" -> "OK".also { lock = "+EMMCHLCK: 0" }
-                command.startsWith("AT+EMMCHLCK=1,") -> "OK".also { if (keepsLock) lock = "+EMMCHLCK: " + command.substringAfter('=') }
+                nrRefused && command.startsWith("AT+EMMCHLCK=1,11,") -> "ERROR"
+                nrHidden && command.startsWith("AT+EMMCHLCK=1,11,") -> "OK".also { lock = "+EMMCHLCK: 0" }
+                command.startsWith("AT+EMMCHLCK=1,") -> "OK".also { if (keepsLock) lock = "+EMMCHLCK: " + shown(command.substringAfter('=').split(',')) }
                 else -> "OK"
             }
         }
@@ -148,10 +164,8 @@ class VendorWaysTest {
 
     private class Stand(val modem: Modem, val radio: FakeRadio, val memory: FakeMemory, val way: MediatekWay)
 
-    private fun stand(): Stand {
-        val modem = Modem()
+    private fun stand(modem: Modem = Modem(), memory: FakeMemory = FakeMemory()): Stand {
         val radio = FakeRadio()
-        val memory = FakeMemory()
         val phone = Phone(qualcomm = false, mediatek = true, model = "Maker.Model")
         var now = 0L
         val restart = RadioRestart(radio, pause = { now += it }, clock = { now })
@@ -186,6 +200,70 @@ class VendorWaysTest {
         stand.way.releaseCells(sim, emptyMap())
         assertEquals(emptyList<CellLock>() to emptyList<CellLock>(), stand.way.cells(0))
     }
+
+    @Test
+    fun aWholeChannelIsLockedByTheModem() = runBlocking {
+        for ((rat, act) in listOf(Rat.LTE to 7, Rat.NR to 11)) {
+            val stand = stand()
+            assertEquals(emptyList<Remark>(), stand.way.lockCell(sim, rat, 6400, emptyList(), 20, emptyMap()))
+            assertEquals(listOf("AT+EMMCHLCK=1,$act,0,6400,-1,3"), stand.modem.locks())
+            val held = listOf(CellLock(6400, -1))
+            assertEquals(if (rat == Rat.LTE) held to emptyList() else emptyList<CellLock>() to held, stand.way.cells(0))
+            assertEquals(listOf("radio off", "radio on"), stand.radio.calls)
+            assertTrue(stand.radio.requests.isEmpty())
+        }
+    }
+
+    @Test
+    fun aWholeChannelReadBackAsCellZeroIsSentAloneAndShownWhole() = runBlocking {
+        val whole = listOf(CellLock(6400, -1)) to emptyList<CellLock>()
+        val stand = stand(Modem().apply { zeroForWhole = true })
+        assertEquals(emptyList<Remark>(), stand.way.lockCell(sim, Rat.LTE, 6400, emptyList(), 20, emptyMap()))
+        assertEquals(listOf("AT+EMMCHLCK=1,7,0,6400,-1,3", "AT+EMMCHLCK=1,7,0,6400"), stand.modem.locks())
+        assertEquals(whole, stand.way.cells(0))
+        // Cell 0 either way: still the whole channel, in a new process too.
+        val zero = stand(Modem().apply { zeroForWhole = true; zeroAlone = true })
+        zero.way.lockCell(sim, Rat.LTE, 6400, emptyList(), 20, emptyMap())
+        assertEquals("+EMMCHLCK: 1,7,0,6400,0", zero.modem.lock)
+        assertEquals(whole, zero.way.cells(0))
+        assertEquals(whole, stand(zero.modem, zero.memory).way.cells(0))
+        // PCI 0 asked for is a cell.
+        zero.way.lockCell(sim, Rat.LTE, 6400, listOf(0), 20, emptyMap())
+        assertEquals(listOf(CellLock(6400, 0)) to emptyList<CellLock>(), zero.way.cells(0))
+    }
+
+    @Test
+    fun anNrLockIsTheModemsAloneAndItsRefusalIsTheAnswer() = runBlocking {
+        val refusing = stand(Modem().apply { nrRefused = true })
+        refusing.way.lockCell(sim, Rat.LTE, 6400, emptyList(), 20, emptyMap())
+        val failure = runCatching { refusing.way.lockCell(sim, Rat.NR, 154570, emptyList(), 28, emptyMap()) }.exceptionOrNull()
+        assertEquals("AT+EMMCHLCK=1,11,0,154570: ERROR", failure?.message)
+        // Nothing went through Android's radio, and the LTE lock stands.
+        assertTrue(refusing.radio.requests.isEmpty())
+        assertEquals(listOf(CellLock(6400, -1)) to emptyList<CellLock>(), refusing.way.cells(0))
+
+        val hiding = stand(Modem().apply { nrHidden = true })
+        val hidden = runCatching { hiding.way.lockCell(sim, Rat.NR, 154570, listOf(201), 28, emptyMap()) }.exceptionOrNull() as Refusal
+        assertEquals(Remark(R.string.shizuku_mtk_nr_not_held), hidden.remark)
+        assertEquals("AT+EMMCHLCK=0", hiding.modem.sent.last { it.startsWith("AT+EMMCHLCK=") })
+        assertTrue(hiding.radio.requests.isEmpty())
+        // LTE still goes by the modem's own lock.
+        assertFalse(hiding.way.locksThroughRadio(0))
+        hiding.way.lockCell(sim, Rat.LTE, 1300, listOf(429), 3, emptyMap())
+        assertEquals(listOf(CellLock(1300, 429)) to emptyList<CellLock>(), hiding.way.cells(0))
+    }
+
+    @Test
+    fun anNrLockTheModemHoldsBringsItsOwnLockBackForLte() = runBlocking {
+        val stand = stand(memory = FakeMemory().apply { set("mtkLockIgnored.Maker.Model", "1") })
+        assertTrue(stand.way.locksThroughRadio(0))
+        stand.way.lockCell(sim, Rat.NR, 154570, emptyList(), 28, emptyMap())
+        assertTrue(stand.radio.requests.isEmpty())
+        assertFalse(stand.way.locksThroughRadio(0))
+        assertEquals(emptyList<CellLock>() to listOf(CellLock(154570, -1)), stand.way.cells(0))
+    }
+
+    private fun Modem.locks() = sent.filter { it.startsWith("AT+EMMCHLCK=1,") }
 
     @Test
     fun aModemThatDoesNotKeepItsLockIsLockedThroughTheRadioFromThenOn() = runBlocking {

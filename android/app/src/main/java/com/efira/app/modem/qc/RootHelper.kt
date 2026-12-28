@@ -101,7 +101,7 @@ internal object RootShell {
     @Synchronized
     fun ask(): RootAccess {
         access.value.takeIf { it != RootAccess.UNKNOWN }?.let { return it }
-        val answer = when (isRoot()) {
+        val answer = when (if (leftOut()) null else isRoot()) {
             null -> RootAccess.NO_SU
             false -> RootAccess.DENIED
             true -> RootAccess.GRANTED
@@ -109,6 +109,11 @@ internal object RootShell {
         access.value = answer
         return answer
     }
+
+    /** Debug builds can pretend the phone has no `su`: `adb shell setprop debug.efira.noroot 1`, then [forget] or a restart. */
+    fun leftOut(): Boolean = com.efira.app.BuildConfig.DEBUG && runCatching {
+        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "debug.efira.noroot") == "1"
+    }.getOrDefault(false)
 
     /** Drops the answer and the open shells, so the root manager is asked anew. */
     @Synchronized
@@ -151,6 +156,22 @@ internal object RootShell {
     const val SHELL_USER = "2000"
 
     private fun isRoot(): Boolean? = run("id -u")?.let { it.code == 0 && it.out.trim() == "0" }
+}
+
+/**
+ * Whether a helper that already runs answers. Root is asked first: a helper outlives the access it was started with (a
+ * temporary root, access taken back), and the modem read through it would count as read with root, which keeps
+ * Shizuku's readings out while nothing else of root works. Then [busy]: another app's helper in use isn't contacted at
+ * all, as it serves one client at a time and a request would wait out the whole timeout.
+ */
+internal inline fun reachRunning(ask: () -> RootAccess, busy: () -> Unit, connect: () -> Boolean): Boolean {
+    when (ask()) {
+        RootAccess.NO_SU -> throw RootFailure(RootFailure.Reason.NO_ROOT, "su not found")
+        RootAccess.DENIED, RootAccess.UNKNOWN -> throw RootFailure(RootFailure.Reason.NO_ROOT, "root denied")
+        RootAccess.GRANTED -> Unit
+    }
+    busy()
+    return connect()
 }
 
 /**
@@ -209,17 +230,8 @@ internal class RootHelper(
     @Synchronized
     override fun ensure() {
         if (socket != null) return
-        // Another app's helper in use isn't contacted at all: it serves one client at a time, so a request would wait
-        // out the whole timeout. Checked only once root is known (it needs a root shell).
-        if (RootShell.access.value == RootAccess.GRANTED) busy()
-        if (connect()) return
+        if (reachRunning(RootShell::ask, ::busy, ::connect)) return
 
-        when (RootShell.ask()) {
-            RootAccess.NO_SU -> throw RootFailure(RootFailure.Reason.NO_ROOT, "su not found")
-            RootAccess.DENIED, RootAccess.UNKNOWN -> throw RootFailure(RootFailure.Reason.NO_ROOT, "root denied")
-            RootAccess.GRANTED -> Unit
-        }
-        busy()
         clear()
         install()
         start()

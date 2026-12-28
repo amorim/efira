@@ -186,6 +186,41 @@ class FileSiteTilesTest {
         assertEquals(mark.lat to mark.lon, nrMark.lat to nrMark.lon)
     }
 
+    /** A collected mast at one place: an eNB that nobody has named and a gNB that the person has. */
+    @Test
+    fun aNamedMastHasItsNumbersCloseUp() {
+        val day = java.time.LocalDate.of(2026, 12, 28)
+        fun cell(rat: com.efira.app.modem.Rat, id: Long, name: String?) = com.efira.app.core.CollectedCell.ofItsOwnSite(
+            com.efira.app.modem.RadioCell(rat, com.efira.app.modem.CellRole.PRIMARY, "001", "01", tac = 7, cellId = id, pci = 5, arfcn = 1300), 24, day,
+        )!!.placedAt(52.5, 13.4, 0).called(name)
+        fun label(vararg cells: com.efira.app.core.CollectedCell): Map<String, Any> {
+            val own = com.efira.app.modem.FileCellIndex.build(emptyList(), cells.toList()).own!!
+            return FileSiteLayer.of(listOf(own), CellTech.ALL)!!.namesAt(52.5, 13.4, 14).single().values
+        }
+        val lte = com.efira.app.modem.Rat.LTE
+        val nr = com.efira.app.modem.Rat.NR
+        val mixed = label(cell(nr, (3000L shl 12) or 1, "Old Mill"), cell(lte, 1000L * 256 + 1, null))
+        assertEquals(listOf("Old Mill", "eNB 1000"), listOf(mixed["n"], mixed["m"]))
+        assertEquals("each number once", listOf("Old Mill", "eNB 1000\ngNB 3000"), listOf(mixed["l"], mixed["w"]))
+        val named = label(cell(nr, (3000L shl 12) or 1, "Old Mill"), cell(lte, 1000L * 256 + 1, "Old Mill"))
+        assertEquals("from afar the name alone", listOf("Old Mill", ""), listOf(named["n"], named["m"]))
+        assertEquals(listOf("Old Mill", "eNB 1000\ngNB 3000"), listOf(named["l"], named["w"]))
+        val plain = label(cell(lte, 1000L * 256 + 1, null))
+        assertEquals("its number is its name", listOf("eNB 1000", "", null), listOf(plain["n"], plain["m"], plain["l"]))
+    }
+
+    @Test
+    fun anAntennaForAllDirectionsHasACircle() {
+        val file = entry("a", "tech;site;lat;lon;channel;azimuth\nLTE;A;52.5;13.4;1300;omni\nLTE;A;52.5;13.4;1300;90")
+        val layer = FileSiteLayer.of(listOf(file), CellTech.ALL)!!
+        val (x, y) = tileOf(52.5, 13.4, 14)
+        val (circle, petal) = read(layer.petals(14, x, y), 14, x, y)
+        for (corner in circle.corners) assertEquals(55.0, com.efira.app.modem.Geo.distance(52.5, 13.4, corner.lat, corner.lon), 0.6)
+        assertTrue("all around", circle.corners.any { it.lon < 13.3995 } && circle.corners.any { it.lon > 13.4005 })
+        assertTrue("clockwise", circle.corners.indices.sumOf { i -> val a = circle.corners[i]; val b = circle.corners[(i + 1) % circle.corners.size]; (b.lon - a.lon) * (b.lat + a.lat) } > 0)
+        assertTrue("the direction has its petal as well", petal.corners.drop(1).all { it.lon > 13.4 })
+    }
+
     @Test
     fun petalsPointWhereTheAntennasLook() {
         val file = entry(

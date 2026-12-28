@@ -117,7 +117,7 @@ object QcDecode {
         if (stats == null) return this
         val sim = withDiagLeg(stats, lteConnected)
         val measured = stats.withoutGoneLeg(sim).withNrPrimary(sim.cells).withHeldSinr(sim.cells)
-        val filled = sim.cells.map { cell ->
+        val filled = sim.cells.withWcdmaServing(measured).map { cell ->
             if (cell.rat == Rat.NR) return@map cell.withNr(measured)
             if (cell.rat == Rat.WCDMA) return@map cell.withWcdma(measured)
             if (cell.rat == Rat.CDMA) return@map cell.withCdma(measured)
@@ -280,41 +280,66 @@ object QcDecode {
     }
 
     /**
-     * Enriches a QMI WCDMA serving cell with fresh diagnostics RSSI (0x4176), CQI (0x4222/0x421C) and RSCP / Ec/No
-     * (0x4179 / 0x4005) when QMI left them blank.
+     * Moves the 3G serving cell where the modem's active set already is: QMI names the old one for a second or two more
+     * after a reselection. The new cell has an identity only once 0x4127 names it; the old one stays as the modem still
+     * measures it ([withWcdmaCells]).
+     */
+    private fun List<RadioCell>.withWcdmaServing(measured: DiagStats): List<RadioCell> {
+        val w = measured.wcdma ?: return this
+        val own = firstOrNull { it.rat == Rat.WCDMA && it.role == CellRole.PRIMARY } ?: return this
+        val active = w.cells.filter { it.set == 0 && it.psc != null }
+        if (active.isEmpty() || active.any { it.uarfcn == own.arfcn && it.psc == own.pci }) return this
+        val now = active.first()
+        // Without the cell id, the area and network of another channel's cell are the old cell's (helpers before efira-149).
+        val told = w.cell?.takeIf { it.dlUarfcn == now.uarfcn && it.psc == now.psc && (it.cellId != null || now.uarfcn == own.arfcn) }
+        val serving = RadioCell(
+            rat = Rat.WCDMA, role = CellRole.PRIMARY, mcc = told?.mcc, mnc = told?.mnc, tac = told?.lac, cellId = told?.cellId,
+            pci = now.psc, arfcn = now.uarfcn, band = wcdmaBandForUarfcn(now.uarfcn), rsrp = now.rscp, rsrq = now.ecio,
+        )
+        return map { if (it === own) serving else it }.filterNot { it !== serving && it.rat == Rat.WCDMA && it.arfcn == now.uarfcn && it.pci == now.psc }
+    }
+
+    /**
+     * Gives a QMI WCDMA cell the levels of the modem's own search (0x4179 / 0x4005), and a serving one RSSI (0x4176) and
+     * CQI (0x421C). QMI holds its levels for several seconds.
      */
     private fun RadioCell.withWcdma(measured: DiagStats): RadioCell {
         val w = measured.wcdma ?: return this
-        if (role == CellRole.NEIGHBOUR) return this
         val hit = w.cells.firstOrNull { it.uarfcn == arfcn && it.psc == pci }
+        if (role == CellRole.NEIGHBOUR) return copy(rsrp = hit?.rscp ?: rsrp, rsrq = hit?.ecio ?: rsrq)
         val rssiVal = if (role == CellRole.PRIMARY) w.rssi else w.rssiSecondary
         return copy(
-            rsrp = rsrp ?: hit?.rscp,
-            rsrq = rsrq ?: hit?.ecio,
+            rsrp = hit?.rscp ?: rsrp,
+            rsrq = hit?.ecio ?: rsrq,
             rssi = rssiVal ?: rssi,
             cqi = if (role == CellRole.PRIMARY) w.hsdpa?.cqi?.let { Math.round(it).toInt() } ?: cqi else cqi,
         )
     }
 
     /**
-     * Appends WCDMA active-set / DC-HSDPA secondary cells and measured monitored/detected neighbours from 0x41AC,
-     * 0x4179 and 0x4005 that QMI did not list. Active only while WCDMA is the primary RAT.
+     * Appends the 3G cells of 0x41AC, 0x4179 and 0x4005 that QMI did not list ([wcdmaOthers]). Active only while WCDMA is
+     * the primary RAT.
      */
     private fun List<RadioCell>.withWcdmaCells(measured: DiagStats): List<RadioCell> {
         val w = measured.wcdma ?: return this
-        if (none { it.rat == Rat.WCDMA && it.role == CellRole.PRIMARY } || w.cells.isEmpty()) return this
-        val extra = ArrayList<RadioCell>()
-        for (c in w.cells) {
-            if (any { it.rat == Rat.WCDMA && it.arfcn == c.uarfcn && it.pci == c.psc }) continue
-            val role = if (c.set <= 1) CellRole.SECONDARY else CellRole.NEIGHBOUR
-            extra += RadioCell(
-                rat = Rat.WCDMA, role = role, pci = c.psc, arfcn = c.uarfcn,
-                band = wcdmaBandForUarfcn(c.uarfcn),
-                rsrp = c.rscp, rsrq = c.ecio,
-                rssi = if (c.set == 1) w.rssiSecondary else null,
-            )
-        }
+        val own = firstOrNull { it.rat == Rat.WCDMA && it.role == CellRole.PRIMARY } ?: return this
+        val extra = wcdmaOthers(w, own.arfcn).filter { c -> none { it.rat == Rat.WCDMA && it.arfcn == c.arfcn && it.pci == c.pci } }
         return if (extra.isEmpty()) this else (this + extra).ordered()
+    }
+
+    /**
+     * The modem's measured 3G cells as rows beside a primary on [channel]. Secondary: the active set, which is on the
+     * primary's channel, and DC-HSDPA's second carrier while connected. Left out: neighbours without a level (the network's
+     * list, not heard) and detected codes at −20 dB Ec/Io or less, where the search finds noise: a cell counts as
+     * detectable above that (TS 25.133, 8.1.2.2).
+     */
+    internal fun wcdmaOthers(w: DiagWcdma, channel: Int?): List<RadioCell> = w.cells.mapNotNull { c ->
+        val inUse = if (c.set == 0) c.uarfcn == channel else c.set == 1 && w.rrcState != "IDLE"
+        if (!inUse && (c.rscp == null || c.set == 3 && (c.ecio ?: 0.0) <= -20.0)) return@mapNotNull null
+        RadioCell(
+            rat = Rat.WCDMA, role = if (inUse) CellRole.SECONDARY else CellRole.NEIGHBOUR, pci = c.psc, arfcn = c.uarfcn,
+            band = wcdmaBandForUarfcn(c.uarfcn), rsrp = c.rscp, rsrq = c.ecio, rssi = if (c.set == 1) w.rssiSecondary else null,
+        )
     }
 
     /**

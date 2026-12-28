@@ -16,6 +16,8 @@ on:
       - android/modemd/**
       - .dockerignore
       - .github/workflows/viewer-image.yml
+      # Texts change nothing in it. Last: a later pattern overrules an earlier one.
+      - '!**/*.md'
   workflow_dispatch:
 
 permissions:

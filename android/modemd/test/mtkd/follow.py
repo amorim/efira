@@ -488,7 +488,465 @@ def run(folder, d, serial):
         s = h.until(lambda s: s['agent'] and told(case) == ['start', 'stop', 'start'], 40)
         check(case, 'the log is begun anew', s['agent'] and not s['error'] and told(case) == ['start', 'stop', 'start'], (s, told(case)))
         h.leave()
-        check(case, 'and stopped with it', told(case) == ['start', 'stop', 'start', 'stop'], told(case))
+        check(case, 'and stopped with it', told(case) == ['start', 'stop', 'start', 'stop'] and marks(case) == [], (told(case), marks(case)))
+
+    # ── A run left behind: its helper and guard gone at once ──
+
+    def marks(case):
+        """What the helpers have noted of their runs."""
+        return sh(f'ls -a {d}/{case} | grep efira-mtk-log').split()
+
+    def together(case):
+        """The helper, its guard and whatever they were sending, killed at once: so does Android."""
+        sh(f"kill -9 $(pgrep -f '[h]elper -follow {d}/{case}/')")
+        time.sleep(0.5)
+
+    def writing(case, folder='log'):
+        size = lambda: sh(f'cat {d}/{case}/{folder}/*/*.muxz.tmp 2>/dev/null | wc -c').strip()
+        first = size()
+        time.sleep(1.5)
+        return size() != first
+
+    def ends_by(case, s, *stops):
+        """What the state says of the recording: the file it is noted in, and the commands that stop it; none, no recording of this helper's."""
+        run = {'run': './' + marks(case)[0], 'stops': list(stops)} if stops else {}
+        check(case, f'told how it is stopped: {", ".join(stops) or "not by this one"}', {k: s[k] for k in ('run', 'stops') if k in s} == run, (s.get('run'), s.get('stops'), marks(case)))
+
+    def alone(case, s):
+        """The app, left alone with the logger, sends it what it was told: one command after the other."""
+        for command in s['stops']:
+            sh(f'CASE={case} {d}/am broadcast -e cmd_name {command} --ei cmd_target 2')
+        time.sleep(1.5)
+
+    def begin(case):
+        """The logger started by somebody else, or by itself after a restart of the phone."""
+        sh(f'CASE={case} setsid {d}/am -e cmd_name start </dev/null >/dev/null 2>&1 & sleep 1.5')
+
+    def begun(case, more=''):
+        """A run read, then left behind."""
+        sh(f'cd {d}/{case}; touch named slow dated; echo one > boot')
+        h = Helper(case, more)
+        s = h.until(lambda s: s['agent'], 15)
+        together(case)
+        check(case, 'the logger records on', s['agent'] and told(case)[-1:] == ['start'] and writing(case) and len(marks(case)) == 1, (s, told(case), marks(case)))
+        ends_by(case, s, 'stop')
+        return s
+
+    def restarted(case):
+        """The phone restarted: the file cut short, the clock of its start and its name anew."""
+        sh(f'cd {d}/{case}; touch cut; sleep 1.5; rm cut; echo two > boot; date +%s > started; sleep 1.1')
+
+    def ended(case, before, own=('start',), after=('stop',), more=''):
+        """The next helper stops what was left behind, begins its own, and that ends as any other."""
+        h = Helper(case, more)
+        first = h.ask(cmd='state')
+        s = h.until(lambda s: s['agent'] and told(case) == before + ['stop', *after[1:], *own], 40)
+        check(case, 'the next one stops it, then begins its own', s['agent'] and not s['error'] and told(case) == before + ['stop', *after[1:], *own], (s, told(case)))
+        check(case, 'told so, and never joined', 'left behind is stopped' in s['start'] and 'already recording' not in s['start'] and not first['agent'] and not first['error'], (first, s['start']))
+        check(case, 'with one note, its own', len(marks(case)) == 1, marks(case))
+        h.leave()
+        check(case, 'which ends as any other', ends(case, before + ['stop', *after[1:], *own, *after]) and marks(case) == [] and not writing(case), (told(case), marks(case)))
+
+    def joined(case, before):
+        """Somebody else's recording: read, and left running."""
+        h = Helper(case)
+        s = h.until(lambda s: s['agent'], 15)
+        check(case, "somebody else's is read", s['agent'] and "somebody else's recording" in s['start'] and 'already recording' in s['start'], s)
+        h.leave()
+        check(case, 'and left running', told(case) == before and writing(case), told(case))
+
+    def leftbehind(case):
+        begun(case)
+        ended(case, ['start'])
+        check(case, 'the filter at rest', same(case, 'menu/' + FILE, 'named-rest'))
+
+    def leftalone(case):
+        """The app stopped the logger by itself meanwhile; what else there was to do is done by the next helper."""
+        alone(case, begun(case))
+        check(case, 'stopped by the app, noted still', not writing(case) and told(case) == ['start', 'stop'] and len(marks(case)) == 1, (told(case), marks(case)))
+        h = Helper(case)
+        s = h.until(lambda s: s['agent'] and told(case) == ['start', 'stop', 'stop', 'start'], 40)
+        check(case, 'the run is ended, then the next begun', s['agent'] and not s['error'] and told(case) == ['start', 'stop', 'stop', 'start'] and 'a run left behind is ended' in s['start'] and len(marks(case)) == 1, (s, told(case), marks(case)))
+        ends_by(case, s, 'stop')
+        h.leave()
+        check(case, 'which ends as any other', ends(case, ['start', 'stop', 'stop', 'start', 'stop']) and marks(case) == [], (told(case), marks(case)))
+
+    def leftshared(case):
+        """Its storage is given back in between."""
+        sh(f'echo device_storage > {d}/{case}/storage')
+        more = f'-follow {d}/{case}/shared -public device_storage'
+        begun(case, more=more)
+        ended(case, [MOVED, 'start'], own=(MOVED, 'start'), after=('stop', BACK), more=more)
+
+    def lefttheirs(case):
+        """Stopped by hand since, and another recording begun: that is nobody's to stop. Once it is over, what was left is done."""
+        begun(case)
+        sh(f'touch {d}/{case}/stop; sleep 1.5')
+        begin(case)
+        joined(case, ['start', 'start'])
+        check(case, 'the note is kept meanwhile', len(marks(case)) == 1, marks(case))
+        sh(f'touch {d}/{case}/stop; sleep 1.5')
+        h = Helper(case)
+        s = h.until(lambda s: s['agent'], 30)
+        check(case, 'then ended', s['agent'] and told(case) == ['start', 'start', 'stop', 'start'] and 'a run left behind is ended' in s['start'] and len(marks(case)) == 1, (s, told(case), marks(case)))
+        h.leave()
+        check(case, 'nothing noted any more', marks(case) == [], marks(case))
+
+    def leftjoined(case):
+        """Killed beside somebody else's recording: nothing was left to be done."""
+        sh(f'cd {d}/{case}; touch named slow dated')
+        begin(case)
+        h = Helper(case)
+        h.until(lambda s: s['agent'], 15)
+        together(case)
+        h = Helper(case)
+        s = h.until(lambda s: s['agent'], 15)
+        check(case, 'read again', s['agent'] and 'already recording' in s['start'] and 'left behind' not in s['start'] and len(marks(case)) == 1, (s, marks(case)))
+        ends_by(case, s)
+        h.leave()
+        check(case, 'and left running', told(case) == ['start'] and writing(case) and marks(case) == [], (told(case), marks(case)))
+
+    def leftrestart(case):
+        """The logger goes on by itself after a restart of the phone, in a folder of another name."""
+        begun(case)
+        restarted(case)
+        begin(case)
+        ended(case, ['start', 'start'])
+
+    def leftpruned(case):
+        """The same, and the logger has deleted the run's own folder since: told by the moment."""
+        begun(case)
+        restarted(case)
+        sh(f'rm -r {d}/{case}/log/*')
+        begin(case)
+        ended(case, ['start', 'start'])
+
+    def leftlater(case):
+        """The same, but begun long after the restart: that may have been anybody."""
+        begun(case)
+        restarted(case)
+        sh(f'cd {d}/{case}; rm -r log/*; echo $(($(date +%s) - 2000)) > started')
+        begin(case)
+        joined(case, ['start', 'start'])
+
+    def leftstopped(case):
+        """Somebody has stopped the logger after the restart, and begun a recording of their own."""
+        begun(case)
+        restarted(case)
+        begin(case)
+        sh(f'touch {d}/{case}/stop; sleep 1.5')
+        begin(case)
+        joined(case, ['start'] * 3)
+
+    def leftothers(case):
+        """Somebody else's recording since, and the run's own folder deleted for it: what goes on after a restart may be theirs."""
+        begun(case)
+        sh(f'touch {d}/{case}/stop; sleep 1.5; rm -r {d}/{case}/log/*')
+        begin(case)
+        restarted(case)
+        begin(case)
+        joined(case, ['start'] * 3)
+
+    def leftclosed(case):
+        """Stopped by hand shortly before a restart: what somebody begins long after it is theirs."""
+        begun(case)
+        sh(f'touch {d}/{case}/stop; sleep 1.5')
+        restarted(case)
+        sh(f'cd {d}/{case}; echo $(($(date +%s) - 2000)) > started; touch -d "$(date -d @$(($(date +%s) - 2060)) +%Y-%m-%dT%H:%M:%S)" log/*/*.muxz')
+        begin(case)
+        joined(case, ['start', 'start'])
+
+    def leftunseen(case):
+        """Killed between the word to start and the first file: the recording is the run's."""
+        sh(f'cd {d}/{case}; touch named slow dated lazy; echo one > boot')
+        h = Helper(case)
+        h.until(lambda s: 'logger: start' in s['start'], 6)
+        together(case)
+        time.sleep(3)
+        check(case, 'the logger begins all the same', told(case) == ['start'] and writing(case) and len(marks(case)) == 1, (told(case), marks(case)))
+        ended(case, ['start'])
+
+    def leftunheard(case):
+        """The logger never began, and long after somebody starts it by hand."""
+        sh(f'cd {d}/{case}; touch named slow dated never; echo one > boot')
+        h = Helper(case)
+        h.until(lambda s: 'logger: start' in s['start'], 6)
+        time.sleep(1)
+        together(case)
+        sh(f'sleep 8; rm {d}/{case}/never')
+        begin(case)
+        joined(case, ['start', 'start'])
+
+    def downearly(case):
+        """The phone shut down right after the start: the stop may have come first, so that is kept in mind."""
+        sh(f'cd {d}/{case}; touch named slow dated lazy; echo one > boot')
+        h = Helper(case)
+        h.until(lambda s: 'logger: start' in s['start'], 6)
+        sh(f'touch {d}/{case}/down')
+        time.sleep(5)
+        together(case)
+        check(case, 'noted still', 'stop' in told(case) and len(marks(case)) == 1, (told(case), marks(case)))
+
+    def leftoff(case):
+        """The phone restarted, and nothing is recorded: the cut file is nobody's."""
+        begun(case)
+        restarted(case)
+        h = Helper(case)
+        s = h.until(lambda s: s['agent'], 30)
+        check(case, 'ended, then begun', s['agent'] and told(case) == ['start', 'stop', 'start'] and 'already recording' not in s['start'] and len(marks(case)) == 1, (s, told(case), marks(case)))
+        h.leave()
+        check(case, 'nothing noted any more', marks(case) == [], marks(case))
+
+    def leftdeaf(case):
+        """A stop that does not get through: noted still, for the next helper."""
+        sh(f'cd {d}/{case}; touch named slow dated misses; echo one > boot')
+        h = Helper(case)
+        h.until(lambda s: s['agent'], 15)
+        h.close()
+        for _ in range(80):
+            if not sh(f"pgrep -f '[h]elper -follow {d}/{case}/'").strip():
+                break
+            time.sleep(0.2)
+        check(case, 'the logger records on, and that is kept in mind', told(case) == ['start', 'stop'] and writing(case) and len(marks(case)) == 1, (told(case), marks(case)))
+        ended(case, ['start', 'stop'])
+
+    def down(case):
+        """The phone is being shut down: the logger is stopped at once, not to go on at the next start, and none is begun."""
+        sh(f'cd {d}/{case}; touch named slow dated; echo one > boot')
+        h = Helper(case)
+        h.until(lambda s: s['agent'], 15)
+        sh(f'touch {d}/{case}/down')
+        began = time.time()
+        check(case, 'stopped', ends(case, ['start', 'stop']) and time.time() - began < 6, (told(case), time.time() - began))
+        time.sleep(2)
+        s = h.ask(cmd='state')
+        check(case, 'closed, nothing left to be done, and the helper still answers', not writing(case) and marks(case) == [] and 'being shut down' in s['start'], (marks(case), s))
+        time.sleep(6)
+        check(case, 'nor started again', told(case) == ['start', 'stop'], told(case))
+        h.leave()
+        check(case, 'or stopped once more', told(case) == ['start', 'stop'], told(case))
+
+    def ending(case, more=''):
+        """The helper run to end what was left, and for nothing else; what it says."""
+        return sh(f'cd {d}/{case} && CASE={case} ./helper -end -follow {d}/{case}/log {more} -redirect-base {d}/{case}/base </dev/null').strip()
+
+    def leftunread(case):
+        """Nobody reads the log any more: it is stopped and none begun."""
+        begun(case)
+        said = ending(case)
+        check(case, 'stopped', 'left behind is stopped' in said and told(case) == ['start', 'stop'] and marks(case) == [] and not writing(case), (said, told(case), marks(case)))
+        began = time.time()
+        check(case, 'and nothing to do the next time', ending(case) == '' and told(case) == ['start', 'stop'] and time.time() - began < 5, (told(case), time.time() - began))
+        begin(case)
+        check(case, "somebody else's is not touched", ending(case) == '' and told(case) == ['start', 'stop', 'start'] and writing(case), told(case))
+
+    def besideread(case):
+        """The same beside a helper at work."""
+        sh(f'cd {d}/{case}; touch named slow dated')
+        h = Helper(case)
+        h.until(lambda s: s['agent'], 15)
+        said = ending(case)
+        s = h.ask(cmd='state')
+        check(case, 'left alone', said == '' and told(case) == ['start'] and s['agent'] and len(marks(case)) == 1 and writing(case), (said, told(case), s, marks(case)))
+        h.leave()
+        check(case, 'and stopped by its own', ends(case, ['start', 'stop']) and marks(case) == [], (told(case), marks(case)))
+
+    def beside(case):
+        """Another helper alive: the second joins its recording and takes nothing with it."""
+        sh(f'cd {d}/{case}; touch named slow dated')
+        first = Helper(case)
+        first.until(lambda s: s['agent'], 15)
+        second = Helper(case)
+        s = second.until(lambda s: s['agent'], 15)
+        check(case, 'the second joins', s['agent'] and 'already recording' in s['start'] and 'left behind' not in s['start'] and len(marks(case)) == 2, (s, marks(case)))
+        second.close()
+        time.sleep(3)
+        s = first.ask(cmd='state')
+        check(case, 'the first reads on', s['agent'] and not s['error'] and told(case) == ['start'] and writing(case) and len(marks(case)) == 1, (s, told(case), marks(case)))
+        first.leave()
+        check(case, 'and stops it', ends(case, ['start', 'stop']) and marks(case) == [], (told(case), marks(case)))
+
+    def leftpls(case):
+        """The daemon left in its PLS mode, its path in shared storage."""
+        base = f'{d}/{case}/base'
+        sh(f'mkdir -p {d}/{case}/log {base} {d}/{case}/emd; chmod 0 {d}/{case}/log; touch {d}/{case}/redirectapp {d}/{case}/pls {d}/{case}/named')
+        lines = lambda: sh(f'cat {d}/{case}/pls.log 2>/dev/null').splitlines()
+        h = Helper(case)
+        h.until(lambda s: s.get('pls_files', 0) >= 1, 25)
+        together(case)
+        time.sleep(2)
+        before, whole = lines(), ['silent_log_path,/data', 'silent_log_path,/data']
+        h = Helper(case)
+        s = h.until(lambda s: s.get('pls_files', 0) >= 1, 45)
+        after = lines()[len(before):]
+        check(case, '/data back, then its own', 'silent_log_path,/data' not in before and after[:2] == whole and 'deep_start,3' in after[2:] and s['pls_files'] >= 1 and len(marks(case)) == 1, (before, after, marks(case)))
+        check(case, 'the logger stopped in between', told(case)[:3] == ['stop', 'start', 'stop'], told(case))
+        h.leave()
+        check(case, 'and once more at the end', lines()[-2:] == whole and marks(case) == [], (lines()[-4:], marks(case)))
+
+    def leftalonepls(case):
+        """The same with the daemon still refusing to stop: the app frees it first."""
+        lines, sent = pls_daemon(case, 'loses')
+        h = Helper(case)
+        for _ in range(200):
+            if not sh(f'test -e {d}/{case}/loses && echo yes').strip():
+                break
+            time.sleep(0.1)
+        s = h.ask(cmd='state')
+        together(case)
+        ends_by(case, s, 'pull_mdlog_stop', 'stop')
+        runs = lambda: sh(f'ls {d}/{case}/dm | grep -E "noted|run"').split()
+        was = runs()
+        alone(case, s)
+        check(case, 'freed, then stopped', was == ['noted', 'run'] and runs() == [] and 'stop' not in lines('refused.log'), (was, runs(), lines('refused.log')))
+
+    def leftbridge(case):
+        """Where the folder is closed to this user, what goes on there is taken for the run's."""
+        sh(f'cd {d}/{case}; touch appbridge named slow dated noauto')
+        h = Helper(case, '-closed')
+        h.until(lambda s: s['agent'], 45)
+        together(case)
+        h = Helper(case, '-closed')
+        s = h.until(lambda s: s['agent'] and told(case) == ['start', 'stop', 'start'], 45)
+        check(case, 'stopped, then begun and copied out anew', s['agent'] and s['bridge'] and told(case) == ['start', 'stop', 'start'] and 'a run left behind is ended' in s['start'], (s, told(case)))
+        h.leave()
+        check(case, 'which ends as any other', ends(case, ['start', 'stop', 'start', 'stop']) and marks(case) == [], (told(case), marks(case)))
+
+    def leftredirect(case):
+        """The daemon left writing in shared storage: its own path is given back first."""
+        base = f'{d}/{case}/base'
+        sh(f'mkdir -p {d}/{case}/log {base} {d}/{case}/emd; chmod 0 {d}/{case}/log; cd {d}/{case}; touch redirectapp named slow dated')
+        lines = lambda: sh(f'cat {d}/{case}/emd_app.log 2>/dev/null').splitlines()
+        more, there, back = f'-follow {base}/debuglogger/mdlog1', [f'silent_log_path,{base}'], ['silent_log_path,/data'] * 2
+        h = Helper(case, more)
+        h.until(lambda s: s['agent'], 30)
+        together(case)
+        check(case, 'the logger records on there', writing(case, 'base/debuglogger/mdlog1') and told(case) == ['stop', 'start'] and lines() == there * 3, (told(case), lines()))
+        h = Helper(case, more)
+        s = h.until(lambda s: s['agent'] and told(case)[:3] == ['stop', 'start', 'stop'] and told(case)[-1] == 'start' and len(told(case)) > 4, 45)
+        check(case, 'stopped, its path back, then begun anew', s['agent'] and told(case) == ['stop', 'start', 'stop', 'stop', 'start'] and lines() == there * 3 + back + there * 3 and 'left behind is stopped' in s['start'], (s, told(case), lines()))
+        h.leave()
+        check(case, 'which ends as any other', ends(case, ['stop', 'start', 'stop', 'stop', 'start', 'stop']) and lines()[-2:] == back and marks(case) == [], (told(case), lines(), marks(case)))
+
+    def againpls(case):
+        """Another helper right after the first, where the recording can't be seen: it begins once that one's guard is through."""
+        base = f'{d}/{case}/base'
+        sh(f'mkdir -p {d}/{case}/log {base} {d}/{case}/emd; chmod 0 {d}/{case}/log; touch {d}/{case}/redirectapp {d}/{case}/pls {d}/{case}/named')
+        lines = lambda: sh(f'cat {d}/{case}/pls.log 2>/dev/null').splitlines()
+        h = Helper(case)
+        h.until(lambda s: s.get('pls_files', 0) >= 1, 25)
+        h.close()
+        h = Helper(case)
+        s = h.until(lambda s: s.get('pls_files', 0) >= 2, 45)
+        got = lines()
+        end = got.index('silent_log_path,/data') if 'silent_log_path,/data' in got else 0
+        check(case, 'read on, begun after the end of the first', s['pls_files'] >= 2 and got[end:end + 2] == ['silent_log_path,/data'] * 2 and got.count('silent_log_path,/data') == 2 and
+              got[:end].count('deep_start,3') == 1 and got[end:].count('deep_start,3') == 1, (s['pls_files'], got))
+        h.leave()
+        check(case, 'and ended as any other', lines()[-2:] == ['silent_log_path,/data'] * 2 and marks(case) == [], (lines()[-4:], marks(case)))
+
+    def leftorder(case):
+        """A Helio's order in force: ended while the recording left behind can still carry that."""
+        sh(f'cd {d}/{case}; mkdir -p log_config; : > log_config/filter_config; touch classic slow dated')
+        h = Helper(case, '-no-choice')
+        s = h.until(lambda s: s['filter'] == 'full', 30)
+        together(case)
+        check(case, 'the order stands', s['filter'] == 'full' and same(case, 'order.1', 'order-on') and told(case) == ['start'], (s, told(case)))
+        h = Helper(case, '-no-choice')
+        s = h.until(lambda s: s['filter'] == 'full' and told(case) == ['start', 'stop', 'start'], 40)
+        check(case, 'ended, then given anew', s['filter'] == 'full' and told(case) == ['start', 'stop', 'start'] and same(case, 'order.2', 'order-off') and same(case, 'order.3', 'order-on') and lies(case) == [], (s, told(case), lies(case)))
+        h.leave()
+        check(case, 'which ends as any other', same(case, 'order.4', 'order-off') and ends(case, ['start', 'stop', 'start', 'stop']) and marks(case) == [], (told(case), marks(case)))
+
+    def leftchoice(case):
+        """Killed while the order's file lay there to be chosen: it is taken back even beside somebody else's recording, which had nothing else."""
+        sh(f'cd {d}/{case}; mkdir -p log_config; : > log_config/filter_config; touch classic slow dated mute')
+        h = Helper(case, '-no-choice')
+        for _ in range(100):
+            if CHOICE in lies(case) and same(case, 'order.1', 'order-on'):
+                break
+            time.sleep(0.1)
+        together(case)
+        lay = lies(case)
+        sh(f'touch {d}/{case}/stop; sleep 1.5')
+        begin(case)
+        said = ending(case, '-no-choice')
+        check(case, 'the file and the choice gone', CHOICE in lay and lies(case) == [] and "somebody else's recording" in said, (lay, lies(case), said))
+        check(case, 'the recording goes on', told(case) == ['start', 'start', 'with-ours'] and len(marks(case)) == 1 and sh(f'ls {d}/{case}/log/*/c.muxz.tmp').count('c.muxz.tmp') == 1, (told(case), marks(case)))
+
+    def leftjoinedchoice(case):
+        """The same beside a recording that was somebody else's from the first."""
+        sh(f'cd {d}/{case}; mkdir -p log_config; : > log_config/filter_config; touch classic slow dated mute')
+        begin(case)
+        h = Helper(case, '-no-choice')
+        for _ in range(100):
+            if CHOICE in lies(case) and same(case, 'order.1', 'order-on'):
+                break
+            time.sleep(0.1)
+        together(case)
+        lay = lies(case)
+        ending(case, '-no-choice')
+        check(case, 'the file and the choice gone, the recording not', CHOICE in lay and lies(case) == [] and marks(case) == [] and told(case) == ['start'] and sh(f'ls {d}/{case}/log/*/c.muxz.tmp').count('c.muxz.tmp') == 1, (lay, lies(case), marks(case), told(case)))
+
+    def leftbetween(case):
+        """Killed as it tells the logger to go over to its memory: the recording before goes on, and is the run's."""
+        h = quieting(case, 'dated', 'lost')
+        h.until(lambda s: s['filter'] == 'setting' and s['bytes'] > 0, 30)
+        time.sleep(1.5)
+        together(case)
+        check(case, 'it goes on', told(case) == ['start'] and sh(f'ls {d}/{case}/log/*/c.muxz.tmp').count('c.muxz.tmp') == 1 and len(marks(case)) == 1, (told(case), marks(case)))
+        sh(f'rm {d}/{case}/lost')
+        h = quieting(case)
+        s = h.until(lambda s: 'left behind is stopped' in s['start'] and told(case).count('start') >= 2, 40)
+        check(case, 'stopped, then begun anew', 'left behind is stopped' in s['start'] and told(case)[:5] == ['start', 'pause', 'path', 'stop', 'start'], (s, told(case)))
+        h.leave()
+        check(case, 'nothing left lying', strewn(case) == [] and marks(case) == [], (strewn(case), marks(case)))
+
+    def leftquiet(case):
+        """Killed while the daemon keeps a Helio's log in memory, for an order."""
+        h = quieting(case, 'unread')
+        for _ in range(100):
+            if 'memory' in told(case):
+                break
+            time.sleep(0.2)
+        ends_by(case, h.ask(cmd='state'), 'deep_pause', f'silent_log_path,{d}/{case}/log', 'stop')
+        together(case)
+        h = quieting(case)
+        s = h.until(lambda s: s['classic'], 40)
+        check(case, 'the daemon gets its path back first', told(case)[:8] == ['start', 'pause', 'path', 'memory', 'pause', 'path', 'stop', 'start'] and s['classic'] and s['folder'] == f'{d}/{case}/log', (s, told(case)))
+        h.leave()
+        check(case, 'nothing left lying', strewn(case) == [] and marks(case) == [] and sh(f'cat {d}/{case}/quiet.path').strip() == f'{d}/{case}/log', (strewn(case), marks(case)))
+
+    def leftasked(case):
+        """Killed while the logger asks the person about a log on the public storage: its question goes, the storage is as it was."""
+        before = [MOVED, 'start', 'stop', LENT, 'start']
+        h = lending(case)
+        asked(case, h)
+        ends(case, before)
+        ends_by(case, h.ask(cmd='state'), MOVED, 'stop')
+        together(case)
+        h = lending(case)
+        s = h.until(lambda s: s['filter'] == 'once', 45)
+        check(case, 'closed, then begun as usual', s['filter'] == 'once' and told(case) == before + ['quit', MOVED, 'stop', BACK, MOVED, 'start'] and laid(case) == [], (s, told(case), laid(case)))
+        h.leave()
+        check(case, 'nothing noted any more', marks(case) == [], marks(case))
+
+    def leftlent(case):
+        """Killed in the midst of that log: it is deleted."""
+        sh(f'touch {d}/{case}/mute')
+        h = lending(case)
+        asked(case, h)
+        sh(f'touch {d}/{case}/ok')
+        for _ in range(60):
+            if same(case, 'order.1', 'order-on'):
+                break
+            time.sleep(0.3)
+        together(case)
+        lay = laid(case)
+        h = lending(case)
+        s = h.until(lambda s: s['layout'] == 'ready' and s['folder'] == f'{d}/{case}/log', 45)
+        check(case, 'the public log gone, on in the closed folder', lay != [] and laid(case) == [] and s['folder'] == f'{d}/{case}/log' and told(case)[5:] == [MOVED, 'stop', BACK, MOVED, 'start'], (lay, laid(case), s, told(case)))
+        h.leave()
 
     def told(case):
         return sh(f'cat {d}/{case}/am.log 2>/dev/null').split()
@@ -614,7 +1072,7 @@ def run(folder, d, serial):
         check(case, 'the path before the first flush, then once after each', got.count('log_flush') >= 2 and got[first - 1] == f'silent_log_path,{pdir}' and all(got[i + 1:i + 2] in ([f'silent_log_path,{pdir}'], []) and got[i + 2:i + 3] in (['log_flush'], []) for i, x in enumerate(got) if x == 'log_flush' and i > first), got)
         check(case, 'files known by their renaming, none left in /data', s['pls_told'] == s['pls_files'] and not sh(f'cat {d}/{case}/kept.log {d}/{case}/early.log 2>/dev/null').strip(), (s['pls_told'], s['pls_files']))
         h.leave()
-        check(case, 'the logger stopped, mode 2 and /data back', ends(case, ['stop', 'start', 'stop']) and lines()[-3:] == ['setauto,2', 'silent_log_path,/data', 'silent_log_path,/data'], (lines(), told(case)))
+        check(case, 'the logger stopped, its autostart left off, /data back', ends(case, ['stop', 'start', 'stop']) and lines()[-2:] == ['silent_log_path,/data'] * 2 and 'setauto,2' not in lines()[switch:], (lines(), told(case)))
         check(case, 'no flush file left', not sh(f'ls {pdir} 2>/dev/null').strip())
 
     def plsring(case):
@@ -784,7 +1242,7 @@ def run(folder, d, serial):
         waits = [next(t for n, t in when[i:] if n == 'meta_mdfilter,0') - at for i, (name, at) in enumerate(when) if name == 'deep_start,3']
         check(case, 'given as soon as the daemon had begun', len(waits) == 2 and 2.4 < waits[0] < 3.9 and 0.4 < waits[1] < 1.9, waits)
         h.leave()
-        check(case, 'the daemon refused nothing', not lines('refused.log') and lines('daemon.log')[-5:] == ['pull_mdlog_stop', 'stop', 'setauto,2', 'silent_log_path,/data', 'silent_log_path,/data'], (lines('refused.log'), lines('daemon.log')[-6:]))
+        check(case, 'the daemon refused nothing', not lines('refused.log') and lines('daemon.log')[-4:] == ['pull_mdlog_stop', 'stop', 'silent_log_path,/data', 'silent_log_path,/data'], (lines('refused.log'), lines('daemon.log')[-6:]))
         # The ranges are kept: the next helper gives the full one at its first start.
         h = Helper(case)
         s = h.until(lambda s: s.get('filter') == 'full', 25)
@@ -806,7 +1264,7 @@ def run(folder, d, serial):
             if lines('daemon.log')[-2:] == ['silent_log_path,/data'] * 2:
                 break
             time.sleep(0.3)
-        check(case, 'stopped, freed and set back', not sh(f'ls {d}/{case}/dm | grep -E "noted|run"').strip() and [x for x in lines('daemon.log') if x in ('pull_mdlog_stop', 'stop', 'setauto,2')][-3:] == ['pull_mdlog_stop', 'stop', 'setauto,2'] and not {'stop', 'setauto,2'} & set(lines('refused.log')), (lines('daemon.log'), lines('refused.log')))
+        check(case, 'stopped, freed and set back', not sh(f'ls {d}/{case}/dm | grep -E "noted|run"').strip() and [x for x in lines('daemon.log') if x in ('pull_mdlog_stop', 'stop', 'setauto,2')][-2:] == ['pull_mdlog_stop', 'stop'] and 'stop' not in lines('refused.log'), (lines('daemon.log'), lines('refused.log')))
 
     def plskept(case, *more):
         """A daemon that takes the filter back, or does not know the command: two more tries, then the log as the phone has it."""
@@ -892,6 +1350,7 @@ def run(folder, d, serial):
         sh(f'touch {d}/{case}/stop')
         s = h.until(lambda s: not s['agent'], 12)
         check(case, 'a logger stopped by hand is told', not s['agent'] and 'stopped' in s['error'], s)
+        ends_by(case, s)
         h.leave()
         check(case, 'and not started again', sh(f'cat {d}/{case}/am.log').split() == ['start'])
 
@@ -1602,6 +2061,74 @@ def run(folder, d, serial):
         check(case, 'the raw stream has every record', counts == {0x70: RECORDS} and 'lost' not in sums, (sums, counts))
         h.leave()
 
+    def pieces(case):
+        """A log handed over piece by piece: read when the state is asked for, on across the pieces and into the next file, aged
+        from the copy; and the app is called once the helper is gone."""
+        log = f'{d}/{case}/log'
+        size = os.path.getsize(f'{folder}/a.muxz')
+        # Cut in the middle of a block.
+        cut = size // 2 + 77
+        ahead = int(sh('date +%s%N').strip()[:13]) - int(time.time() * 1000)
+
+        def lay(name, command, back=0):
+            to = f'{log}/active/{name}-{int(time.time() * 1000) + ahead - back}.piece'
+            sh(f'{command} > {log}/part && mv {log}/part {to}')
+
+        sh(f'mkdir {log}/active')
+        lay('1n', f'head -c {cut} {d}/a.muxz')
+        h = Helper(case, f'-pieces {log} -gone gone/.Receiver')
+        since, total = 0, 0
+
+        def pull():
+            nonlocal since, total
+            while True:
+                state = h.ask(cmd='state', raw=2)
+                while True:
+                    head = h.ask(cmd='diag', since=since, all=True)
+                    data = h.p.stdout.read(head['bytes'])
+                    since = head['last']
+                    check(case, 'no overrun or short reply', not head['lost'] and len(data) == head['bytes'])
+                    at = 0
+                    while at < len(data):
+                        length = int.from_bytes(data[at + 10:at + 14], 'little')
+                        total += length
+                        at += 14 + length
+                    if not head['more']:
+                        break
+                if not state.get('left'):
+                    return state
+
+        s = pull()
+        check(case, 'read at once, with no filter to choose', total > 0 and s['pieces'] and s['piece'] == 1 and not s['pls'] and s['filter'] == 'unable', (total, s))
+        before = total
+        pull()
+        check(case, 'no replay', total == before, total)
+        # Two more before anybody asks again: the rest of the file, and the next one.
+        lay('2', f'tail -c +{cut + 1} {d}/a.muxz')
+        lay('10n', f'cat {d}/b.muxz', 3000)
+        s = pull()
+        check(case, 'all bytes and records across the pieces', (total, s['records'], s['bad'], s['piece']) == (made['bytes'], RECORDS, 0, 10), (total, s['records'], s['bad'], s['piece']))
+        records = h.ask(cmd='records')
+        now = int(time.time() * 1000) + ahead
+        check(case, 'the moment is that of the copy', 2000 <= now - records['now'] <= 60000, now - records['now'])
+        h.p.kill()
+        called = ''
+        for _ in range(20):
+            called = sh(f'cat {d}/{case}/gone.log 2>/dev/null; true')
+            if called:
+                break
+            time.sleep(0.5)
+        check(case, 'the app is called when the helper is gone', '-n gone/.Receiver' in called, called)
+        # The logger is the app's to stop here: nothing for a next helper to do.
+        more = f'-pieces {log} -gone gone/.Receiver'
+        h = Helper(case, more)
+        ends_by(case, h.ask(cmd='state'))
+        check(case, 'no run is noted', marks(case) == [], marks(case))
+        together(case)
+        said = ending(case, more)
+        told = sh(f'cat {d}/{case}/am.log 2>/dev/null; true')
+        check(case, 'nor left behind, and the logger is told nothing', (marks(case), said, told) == ([], '', ''), (marks(case), said, told))
+
     def everything(case):
         h = Helper(case)
         sums, counts = h.raw(True, 25, lambda sums, counts: sums.get(0x71, 0) >= made['bytes'])
@@ -1625,11 +2152,11 @@ def run(folder, d, serial):
         h.leave()
 
     threads = []
-    for case in (over, overfifteen, overbyhand, overmute, overempty, overunknown, whole, goesback, killed, recording, again, shared, card, moved, handed, brief, shut, redirect, redirectapp, pls, plsring, plspast, plsawait, plsodd, plslost, plsleft, plsfilter, plskilled, plskept, plsunknown, bridge, bridgeauto, none, mended, memory, asks, closed, never, woken, picked, sixteen, auto, autofail, older, section, nosection, exchange, exchangelate, exchangemute, exchangekilled, exchangenot, mute, retry, retryfull, other, records, everything, helio, trace, bare, ordered, chosen, fixed, deaf, early, rest, lentrest, samsung, newer, byhand, lent, eleven, unanswered, left, torn, refused, quiet, quietold, quietslow, quietunread, quietmute, quietleft, inject):
+    for case in (over, overfifteen, overbyhand, overmute, overempty, overunknown, whole, goesback, killed, recording, again, shared, card, moved, handed, brief, shut, redirect, redirectapp, pls, plsring, plspast, plsawait, plsodd, plslost, plsleft, plsfilter, plskilled, plskept, plsunknown, bridge, bridgeauto, none, mended, memory, asks, closed, never, woken, leftbehind, leftalone, leftshared, lefttheirs, leftjoined, leftrestart, leftpruned, leftlater, leftstopped, leftothers, leftclosed, leftunseen, leftunheard, downearly, leftoff, leftdeaf, down, leftunread, besideread, beside, leftpls, leftalonepls, leftbridge, leftredirect, againpls, leftorder, leftchoice, leftjoinedchoice, leftbetween, leftquiet, leftasked, leftlent, picked, sixteen, auto, autofail, older, section, nosection, exchange, exchangelate, exchangemute, exchangekilled, exchangenot, mute, retry, retryfull, other, records, pieces, everything, helio, trace, bare, ordered, chosen, fixed, deaf, early, rest, lentrest, samsung, newer, byhand, lent, eleven, unanswered, left, torn, refused, quiet, quietold, quietslow, quietunread, quietmute, quietleft, inject):
         # CASES="early rest" runs only those.
         if os.environ.get('CASES') and case.__name__ not in os.environ['CASES'].split():
             continue
-        sh(f"mkdir -p {d}/{case.__name__}/log; cp {d}/{'helper1' if case in (quiet, quietold, quietslow, quietunread, quietmute, quietleft) else 'helper0' if case in (helio, trace, bare, ordered, chosen, fixed, deaf, early, rest, lentrest, samsung, newer, byhand, lent, eleven, unanswered, left, torn, refused) else 'helper'} {d}/{case.__name__}/helper")
+        sh(f"mkdir -p {d}/{case.__name__}/log; cp {d}/{'helper1' if case in (leftbetween, leftquiet, quiet, quietold, quietslow, quietunread, quietmute, quietleft) else 'helper0' if case in (leftorder, leftchoice, leftjoinedchoice, leftasked, leftlent, helio, trace, bare, ordered, chosen, fixed, deaf, early, rest, lentrest, samsung, newer, byhand, lent, eleven, unanswered, left, torn, refused) else 'helper'} {d}/{case.__name__}/helper")
         threads.append(threading.Thread(target=case, args=(case.__name__,)))
     for t in threads:
         t.start()

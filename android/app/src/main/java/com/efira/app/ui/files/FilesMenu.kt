@@ -48,17 +48,22 @@ import com.efira.app.R
 import com.efira.app.core.CellFiles
 import com.efira.app.core.CellTech
 import com.efira.app.core.CollectedCell
+import com.efira.app.core.PetalStrength
+import com.efira.app.core.SiteLink
 import com.efira.app.core.Stored
 import com.efira.app.core.TooManyRows
 import com.efira.app.modem.FileCellIndex
 import com.efira.app.modem.log.LogSweep
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.filters.Reveal
 import com.efira.app.ui.filters.TICKS_GAP
 import com.efira.app.ui.filters.TickLabel
 import com.efira.app.ui.filters.TicksRow
 import com.efira.app.ui.filters.ToggleChip
 import com.efira.app.ui.settings.AppSwitch
+import com.efira.app.ui.settings.Segment
+import com.efira.app.ui.settings.Segmented
 import com.efira.app.ui.settings.SettingsGroup
 import com.efira.app.ui.settings.SettingsRow
 import com.efira.app.ui.settings.SwitchRow
@@ -244,9 +249,9 @@ private const val LOOKS_MS = 180
 /** How long a file read again for another network keeps the old sheet before the progress shows. */
 private const val READ_AGAIN_MS = 200L
 
-/** The files in the map's layers menu, with what is drawn of them there; [lines]: those from the phone to the sites it is on. */
+/** The files in the map's layers menu, with what is drawn of them there; [lines]: those from the phone to the sites it is on, [link] the serving one's look. */
 @Composable
-fun FilesMenuSection(files: CellFiles, actions: FileActions, lines: Stored<Boolean>) {
+fun FilesMenuSection(files: CellFiles, actions: FileActions, lines: Stored<Boolean>, link: Stored<SiteLink>) {
     val colors = appColors
     val kept by files.layers.collectAsStateWithLifecycle()
     val techs by files.techs.collectAsStateWithLifecycle()
@@ -303,13 +308,35 @@ fun FilesMenuSection(files: CellFiles, actions: FileActions, lines: Stored<Boole
         }
         AnimatedVisibility(kept.any { it.enabled }, enter = TECHS_IN, exit = TECHS_OUT) {
             val azimuths by files.azimuths.collectAsStateWithLifecycle()
+            val strength by files.azimuthStrength.collectAsStateWithLifecycle()
+            val details by files.details.collectAsStateWithLifecycle()
             val linesOn by lines.state.collectAsStateWithLifecycle()
-            TicksRow(stringResource(R.string.files_sites)) {
-                Row {
-                    AnimatedVisibility(kept.anyAzimuths(), enter = fadeIn(tween(200)) + expandHorizontally(tween(220)), exit = fadeOut(tween(140)) + shrinkHorizontally(tween(200))) {
-                        Row(Modifier.padding(end = TICKS_GAP)) { TickLabel(azimuths, stringResource(R.string.files_azimuths)) { files.setAzimuths(!azimuths) } }
+            val linkLook by link.state.collectAsStateWithLifecycle()
+            val known = kept.anyAzimuths() || remember(details) { details.values.any { it.azimuth >= 0 } }
+            Column {
+                TicksRow(stringResource(R.string.files_sites)) {
+                    Row {
+                        AnimatedVisibility(known, enter = fadeIn(tween(200)) + expandHorizontally(tween(220)), exit = fadeOut(tween(140)) + shrinkHorizontally(tween(200))) {
+                            Row(Modifier.padding(end = TICKS_GAP)) { TickLabel(azimuths, stringResource(R.string.files_azimuths)) { files.setAzimuths(!azimuths) } }
+                        }
+                        TickLabel(linesOn, stringResource(R.string.files_lines)) { lines.set(!linesOn) }
                     }
-                    TickLabel(linesOn, stringResource(R.string.files_lines)) { lines.set(!linesOn) }
+                }
+                Reveal(known && azimuths) {
+                    Segmented(
+                        listOf(
+                            Segment(PetalStrength.FAINT, stringResource(R.string.files_azimuths_faint)), Segment(PetalStrength.CLEAR, stringResource(R.string.files_azimuths_clear)),
+                            Segment(PetalStrength.BOLD, stringResource(R.string.files_azimuths_bold)),
+                        ),
+                        strength, {}, Modifier.padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp), onPick = files::setAzimuthStrength,
+                    )
+                }
+                // Without a direction there is only the line.
+                Reveal(known && linesOn) {
+                    Segmented(
+                        listOf(Segment(SiteLink.LINE, stringResource(R.string.files_link_line)), Segment(SiteLink.BEAM, stringResource(R.string.files_link_beam))),
+                        linkLook, {}, Modifier.padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 8.dp), onPick = link::set,
+                    )
                 }
             }
         }

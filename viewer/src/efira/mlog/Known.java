@@ -98,6 +98,13 @@ final class Known {
         }
         told.put("totalMbps", Dump.of(DiagStatsKt.getDownMbps(diag)));
         told.put("totalUlMbps", Dump.of(DiagStatsKt.getUpMbps(diag)));
+        // The heads have the one LTE power there is, the PUSCH's too.
+        Double power = DiagStatsKt.getLteTxPower(diag);
+        if (power != null) {
+            JSONObject totals = told.optJSONObject("totals");
+            if (totals == null) told.put("totals", totals = new JSONObject());
+            totals.put("lteTxPower", Dump.of(power));
+        }
         Known known = of(session);
         // Not told by the readings [some] looks at: all of them, once.
         if (!known.bySlot.containsKey(sim.getSlot()) && !known.some) {
@@ -199,6 +206,7 @@ final class Known {
             if (serving != null && serving.getRat() == Rat.NR && serving.getCsiRsrp() != null) fields.nr.add("csiRsrp");
         }
         if (diag.getTotals() != null) add(diag.getTotals(), fields.totals);
+        if (DiagStatsKt.getLteTxPower(diag) != null) fields.totals.add("lteTxPower");
     }
 
     /** The names of [object]'s fields that have a value, into [found]. */

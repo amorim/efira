@@ -22,6 +22,7 @@ data class Registration(
     val text: String get() = if (reject != null && reject > 0) "$state, ${RejectCauses.text(reject)}" else state
 
     val registered: Boolean get() = state == HOME || state == ROAMING
+    val roaming: Boolean get() = state == ROAMING
 
     companion object {
         const val HOME = "Home"
@@ -37,7 +38,11 @@ data class CarrierFacts(
     val volte: Boolean? = null,
     val vonr: Boolean? = null,
     val vowifi: Boolean? = null,
-)
+) {
+    /** What the config decides, by name. */
+    val known: List<Pair<String, Boolean>>
+        get() = listOf("5G NSA" to nsa, "5G SA" to sa, "VoLTE" to volte, "VoNR" to vonr, "VoWiFi" to vowifi).mapNotNull { (name, on) -> on?.let { name to it } }
+}
 
 /**
  * Network state Android gives any app besides cells (no root): per-domain registration, NR availability and state,
@@ -101,7 +106,14 @@ data class AndroidRates(
  * ([com.efira.app.modem.qc.DataSimLog]; null when the log does not say) and what its IMS voice is registered over
  * ([com.efira.app.modem.qc.ImsVoiceLog]; null when not registered or not logged).
  */
-data class AndroidSide(val network: AndroidNetwork? = null, val rates: AndroidRates? = null, val data: Boolean? = null, val ims: ImsVoice? = null) {
+data class AndroidSide(
+    val network: AndroidNetwork? = null, val rates: AndroidRates? = null, val data: Boolean? = null, val ims: ImsVoice? = null,
+    /** [ims] was read: null then means not registered. */
+    val imsTold: Boolean = false,
+) {
+    /** Calls may go over IMS: the SIM is registered for them. Null: not known. */
+    val imsVoice: Boolean? get() = if (imsTold) ims != null else network?.imsVoice
+
     /**
      * Mobile data used this SIM: from the log, else (older logs) wherever Android's traffic counters were, since they
      * are attributed to that SIM alone (AndroidExtras, without root and on MediaTek).

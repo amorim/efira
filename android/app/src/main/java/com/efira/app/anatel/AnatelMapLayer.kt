@@ -885,9 +885,15 @@ class AnatelMapLayer {
         val maxScreenM = (MAX_SECTOR_DP * radiusScale) * metersPerDp
         val radiusM = baseM.coerceIn(minScreenM, maxScreenM).coerceAtMost(MAX_SECTOR_METERS * radiusScale)
         sb.append("""{"type":"Feature","geometry":{"type":"Polygon","coordinates":[[""")
-        Sectors.outline(sec.azimuthDeg.toDouble(), half, radiusM) { east, south ->
+        fun appendOffset(east: Double, south: Double) {
             sb.append('[').append(lon + east / (METRES_PER_DEGREE * cosLat)).append(',')
             sb.append(lat - south / METRES_PER_DEGREE).append("],")
+        }
+        appendOffset(0.0, 0.0)
+        val steps = maxOf(2, (half * 2 / Sectors.STEP).toInt())
+        for (step in 0..steps) {
+            val angle = Math.toRadians(sec.azimuthDeg.toDouble() - half + half * 2 * step / steps)
+            appendOffset(sin(angle) * radiusM, -cos(angle) * radiusM)
         }
         sb.append('[').append(lon).append(',').append(lat).append(']')
         sb.append("""]]},"properties":{"c":"""").append(colorHex).append("""","az":""").append(sec.azimuthDeg).append("}}")

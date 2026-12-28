@@ -29,8 +29,18 @@ internal class SiteFinder(private val dir: File) {
         return place(nodes)
     }
 
-    /** By what is kept; null if nothing is. */
-    fun place(node: NodeKey): WorkedOutPlace? = SitePlacer.place(sights(node))
+    /** By what is kept, of [cells] alone if they are given; null if nothing is. */
+    fun place(node: NodeKey, cells: Set<Long>? = null): WorkedOutPlace? = SitePlacer.place(sights(node).filter { cells == null || it.cell in cells })
+
+    /** What is kept of [cells] is [to]'s from now on, not [from]'s. */
+    fun move(from: NodeKey, to: NodeKey, cells: Set<Long>) {
+        val (moved, left) = sights(from).partition { it.cell in cells }
+        if (moved.isEmpty() || from == to) return
+        for ((node, all) in listOf(to to moved.fold(sights(to), SitePlacer::add), from to left)) {
+            recent[node] = all
+            write(node, all)
+        }
+    }
 
     /**
      * Of a mast with several [nodes], by what is kept of them all; where that does not agree on one place, the surest of

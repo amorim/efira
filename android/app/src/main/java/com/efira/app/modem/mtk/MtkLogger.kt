@@ -1,15 +1,21 @@
 package com.efira.app.modem.mtk
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.Settings
 import com.efira.app.modem.mtk.MediatekSource.Companion.systemProperty
 import com.efira.app.modem.shizuku.ShizukuShell
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * The phone's own logger (emdlogger) as this firmware has it: the app it is started through, the folders it may write the
@@ -149,12 +155,57 @@ internal data class MtkLogger(
          * from that user until a switch in Developer options is on.
          */
         fun shellHeldBack(context: Context): Boolean {
-            val name = app(context)?.first ?: return false
             val packages = context.packageManager
-            val asked = runCatching { packages.getReceiverInfo(ComponentName(name, "$name.framework.LogReceiver"), 0).permission }.getOrNull() ?: return false
+            val asked = receiver(context)?.second ?: return false
             val shell = "com.android.shell"
             return runCatching { packages.getApplicationInfo(shell, 0) }.isSuccess && packages.checkPermission(asked, shell) != PackageManager.PERMISSION_GRANTED
         }
+
+        /** What takes the logger's commands, and the permission it asks of whoever sends one; null where the app can't be found. */
+        private fun receiver(context: Context): Pair<ComponentName, String?>? {
+            val name = app(context)?.first ?: return null
+            val receiver = ComponentName(name, "$name.framework.LogReceiver")
+            return runCatching { receiver to context.packageManager.getReceiverInfo(receiver, 0).permission }.getOrNull()
+        }
+
+        /** Whether the logger takes commands from this app itself. */
+        fun obeys(context: Context): Boolean {
+            val (_, asked) = receiver(context) ?: return false
+            return asked == null || context.checkSelfPermission(asked) == PackageManager.PERMISSION_GRANTED
+        }
+
+        /** Gives this app the permission for that, as the shell user. Throws with what the phone said. */
+        @Throws(IOException::class)
+        fun allow(context: Context) {
+            val (_, asked) = receiver(context) ?: throw IOException("the logger's app is not there")
+            val said = asked?.let { ShizukuShell.exec("pm grant ${context.packageName} $it 2>&1") }
+            if (!obeys(context)) throw IOException(said?.lineSequence()?.firstOrNull { "xception" in it || "rror" in it }?.trim()?.take(200) ?: "$asked is not given")
+        }
+
+        /** Sends the logger [commands] as this app, one after the other; [wait]: each once the one before was received. */
+        fun tell(context: Context, commands: List<String>, wait: Boolean) {
+            val (receiver, _) = receiver(context) ?: return
+            val orders = commands.map {
+                Intent("${receiver.packageName}.ADB_CMD").setComponent(receiver).putExtra("cmd_name", it).putExtra("cmd_target", MODEM_LOG)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+            }
+            if (!wait) return orders.forEach(context::sendBroadcast)
+            // Not told on the main thread, which may be waiting for this one.
+            val told = HandlerThread("efira-mtk-told").apply { start() }
+            for (order in orders) {
+                val received = CountDownLatch(1)
+                val receipt = object : BroadcastReceiver() {
+                    override fun onReceive(context: Context, intent: Intent) = received.countDown()
+                }
+                context.sendOrderedBroadcast(order, null, receipt, Handler(told.looper), 0, null, null)
+                received.await(RECEIVED_MS, TimeUnit.MILLISECONDS)
+            }
+            told.quitSafely()
+        }
+
+        /** Of the logs its app has. */
+        private const val MODEM_LOG = 2
+        private const val RECEIVED_MS = 3_000L
 
         /**
          * On a retail build the logger's app starts its service only with these on, and otherwise waits in a dialog. Android 17
@@ -180,7 +231,7 @@ internal data class MtkLogger(
                 "filter page ${if (logger?.picks == true) "yes" else "no"}",
                 "pinned to ${systemProperty("ro.vendor.customer_logpath").ifEmpty { "nothing" }}",
                 "developer options ${if (developerOptions(context)) "on" else "off"}", "airplane mode ${if (airplane(context)) "on" else "off"}",
-                "shell ${if (shellHeldBack(context)) "held back" else "allowed"}",
+                "shell ${if (shellHeldBack(context)) "held back" else "allowed"}", "this app ${if (obeys(context)) "allowed" else "not allowed"}",
             ).joinToString()
         }
     }

@@ -3,7 +3,8 @@
  * made-up captures: nothing depends on where a write ends; every file is read, in the order written, whatever its name; a
  * start answer kept from earlier does not set the time, nor do a call's voice records; bytes that are no record are passed over; the seconds inside a
  * write; a held back "state" is answered with the write; what was read is given back (Linux) and removed, unless the
- * recording was someone else's; a start that is refused or fails is said, and stays said; nothing is left when the helper goes. On the computer, and on a phone (its /sdcard: FUSE):
+ * recording was someone else's; a start that is refused or fails is said, and stays said; nothing is left when the helper goes; a run
+ * whose helper and guard were killed together is ended by the next helper. On the computer, and on a phone (its /sdcard: FUSE):
  *   cc -w -I android/modemd/test/host -o /tmp/silent_log_test android/modemd/test/silent_log_test.c && /tmp/silent_log_test /tmp
  *   aarch64-linux-android28-clang -w -o silent_log_test … && adb push … && adb shell /data/local/tmp/silent_log_test /sdcard
  * With a capture as well it prints the "state" of each second inside it, as the app is given them.
@@ -24,7 +25,7 @@ struct ucred { int pid, uid, gid; };
 #ifndef __ANDROID__
 #include <signal.h>
 #endif
-static char dir[200], folder[220], am[220], flag[220], logcat[220], logged[220];
+static char dir[200], folder[220], am[220], flag[220], logcat[220], logged[220], mark_file[220];
 static const char *em_status = "";      /* "0x0": the build asks for the one-time code */
 /* The logger runs while the flag file is there. */
 static int test_property(const char *name, char *value) {
@@ -34,6 +35,7 @@ static int test_property(const char *name, char *value) {
 #define __system_property_get(name, value) test_property(name, value)
 #define LOGGER_AM am
 #define LOGGER_LOGCAT logcat
+#define LOGGER_MARK mark_file
 #define FOLLOW_START_MS 2500
 #define FOLLOW_AGAIN_MS 1500
 #define FOLLOW_AM_MS 500
@@ -343,6 +345,62 @@ static void helper(void) {
     CHECK("the logger is stopped after the helper and nothing is left", access(flag, F_OK) != 0 && access(log, F_OK) != 0);
 }
 
+static pid_t helper_of(void) {
+    int q[2], a[2];
+    if (pipe(q) || pipe(a)) return -1;
+    fflush(stdout);
+    pid_t pid = fork();
+    if (!pid) {
+        close(q[1]); close(a[0]);
+        dup2(q[0], 0); dup2(a[1], 1);
+        follow_close();
+        follow_looked = 0; log_phase = LOG_OFF;
+        _exit(follow_main());
+    }
+    close(q[0]); close(a[1]);
+    asks = q[1]; said = fdopen(a[0], "r");
+    return pid;
+}
+
+/* The helper and its guard killed at once, as Android does: the logger records on until the next helper ends that. [run]: the logger's
+ * folder for it, or "" where its captures lie beside each other. */
+static void killed_together(const char *run) {
+    char at[300];
+    fresh(0);
+    snprintf(at, sizeof at, "rm -rf '%s/log'; rm -f '%s' '%s'", dir, flag, logged);
+    system(at);
+    FILE *f = fopen(am, "w");
+    fprintf(f, "#!/bin/sh\necho \"$*\" >> '%s'\ncase \"$*\" in *LOG_START*) mkdir -p '%s/%s'; touch '%s';; *LOG_STOP*) rm -f '%s';; esac\n", logged, folder, run, flag, flag);
+    fclose(f);
+    chmod(am, 0755);
+    pid_t pid = helper_of();
+    char *r = "";
+    for (int i = 0; i < 50 && !strstr(r = ask("{\"cmd\":\"state\"}"), "\"log\":\"reading\""); i++) usleep(100000);
+    made_n = 0;
+    log_of(T0, 2500);
+    if (run[0]) put_in(run, "a.sdm", made, made_n); else put("a.sdm", made, made_n);
+    for (int i = 0; i < 50 && !strstr(r = ask("{\"cmd\":\"state\"}"), "\"now\":1800000002490"); i++) usleep(20000);
+    struct mark m;
+    CHECK("a run is noted", mark_read(&m, "") && m.helper == pid && m.runs == 1);
+    kill(m.guard, SIGKILL);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(asks);
+    fclose(said);
+    CHECK("killed with its guard, the logger records on", access(flag, F_OK) == 0);
+    pid = helper_of();
+    CHECK("... the next helper answers at once", strstr(ask("{\"cmd\":\"state\"}"), "\"log\":\"starting\",\"joined\":false"));
+    for (int i = 0; i < 80 && !strstr(r = ask("{\"cmd\":\"state\"}"), "\"log\":\"reading\""); i++) usleep(100000);
+    snprintf(at, sizeof at, "%s/%s%sa.sdm", folder, run, run[0] ? "/" : "");
+    CHECK("... and reads a run of its own, the other's files gone", strstr(r, "\"log\":\"reading\",\"joined\":false") && access(at, F_OK) != 0);
+    close(asks);
+    waitpid(pid, NULL, 0);
+    fclose(said);
+    snprintf(at, sizeof at, "%s/log", dir);
+    for (int i = 0; i < 60 && (access(at, F_OK) == 0 || access(mark_file, F_OK) == 0); i++) usleep(100000);
+    CHECK("... which ends as any other", access(flag, F_OK) != 0 && access(at, F_OK) != 0 && access(mark_file, F_OK) != 0);
+}
+
 /* The logger does not start: said why, and it stays said while the start is tried again. [says]: what it logs at each. */
 static void turned_away(const char *says) {
     unlink(flag); unlink(logged);
@@ -411,6 +469,7 @@ int main(int argc, char **argv) {
 #endif
     snprintf(flag, sizeof flag, "%s/on", dir);
     snprintf(logged, sizeof logged, "%s/logged", dir);
+    snprintf(mark_file, sizeof mark_file, "%s/mark", dir);
     mkdir(dir, 0770);
     follow_dir = folder;
     snprintf(follow_root, sizeof follow_root, "%s/log", dir);
@@ -437,6 +496,8 @@ int main(int argc, char **argv) {
         unlink(flag);
         refused();
         helper();
+    killed_together("20260101_130000");
+    killed_together("");
         puts(failed ? "FAILED" : "all ok");
     }
     follow_close();

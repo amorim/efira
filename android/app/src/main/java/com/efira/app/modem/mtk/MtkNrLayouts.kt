@@ -33,6 +33,17 @@ internal object MtkNrLayouts {
 
     private fun f(bit: Int, width: Int) = Field(bit, width)
 
+    /** CSI Report from v3 on: the precoder's parts have a field each. Before, they come packed in an order not known here. */
+    private fun csiReport(vararg more: Pair<String, Field>): Layout {
+        val fields = mapOf(
+            "Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8),
+            "CRI Valid" to f(49, 1), "CRI Value" to f(50, 6), "WB PMI i1_1 Valid" to f(123, 1), "WB PMI i1_1 Value" to f(124, 4),
+            "WB PMI i1_2 Valid" to f(128, 1), "WB PMI i1_2 Value" to f(129, 3), "WB PMI i1_3 Valid" to f(132, 1), "WB PMI i1_3 Value" to f(133, 2),
+            "WB PMI i2 Valid" to f(135, 1), "WB PMI i2 Value" to f(136, 4),
+        ) + more
+        return Layout(fields, count = f(8, 5), stride = 288, records = fields.keys)
+    }
+
     val LAYOUTS: Map<Int, Map<Int, Layout>> = mapOf(
         SERVING to mapOf(
             1 to Layout(mapOf("PCI" to f(8, 10), "Carrier type" to f(18, 3), "SSB_SCS" to f(21, 3), "NARFCN" to f(32, 22), "Band" to f(54, 9), "SSB Index" to f(128, 8), "RSRP" to f(160, 16), "RSRP RX0" to f(176, 16), "RSRP RX1" to f(192, 16), "RSRQ" to f(256, 8), "SINR" to f(416, 8), "SINR RX0" to f(424, 8), "SINR RX1" to f(432, 8)), count = f(64, 5), stride = 384, records = setOf("SSB Index", "RSRP", "RSRP RX0", "RSRP RX1", "RSRQ", "SINR", "SINR RX0", "SINR RX1")),
@@ -60,11 +71,11 @@ internal object MtkNrLayouts {
         CSI to mapOf(
             1 to Layout(mapOf("WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 256, records = setOf("WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
             2 to Layout(mapOf("Carrier Index" to f(118, 3), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 256, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
-            3 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
-            4 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
-            5 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
-            6 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
-            7 to Layout(mapOf("Carrier Index" to f(119, 4), "WB CQI0 Valid" to f(59, 1), "WB CQI0 Value" to f(60, 4), "RI Valid" to f(69, 1), "RI Value" to f(70, 8)), count = f(8, 5), stride = 288, records = setOf("Carrier Index", "WB CQI0 Valid", "WB CQI0 Value", "RI Valid", "RI Value")),
+            3 to csiReport(),
+            4 to csiReport(),
+            5 to csiReport(),
+            6 to csiReport(),
+            7 to csiReport("Report Id" to f(145, 8)),
         ),
         UL to mapOf(
             1 to Layout(mapOf("Carrier Index" to f(22, 3), "UL BLER" to f(25, 7), "UL throughput" to f(64, 32), "UL iBLER" to f(32, 7), "UL rBLER" to f(39, 7))),

@@ -99,7 +99,7 @@ internal fun EngineeringSheet(visible: Boolean, onDismiss: () -> Unit, modem: Mo
         Row(Modifier.fillMaxWidth().padding(start = 6.dp, end = 16.dp, bottom = 6.dp).height(40.dp), verticalAlignment = Alignment.CenterVertically) {
             if (part != null) {
                 // Back from a part's first screen (the SIM prompt) leaves the part.
-                Box(Modifier.size(36.dp).pressable({ if (screen?.has("Select SIM") != false) leave() else step(back = true) { modem.engBack() } }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
+                Box(Modifier.size(36.dp).pressable({ if (screen?.asksSim != false) leave() else step(back = true) { modem.engBack() } }, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
                     AppIcon(R.drawable.ic_arrow_left, tint = colors.foreground, size = 18.dp, description = stringResource(R.string.modem_forcing_back))
                 }
             } else {

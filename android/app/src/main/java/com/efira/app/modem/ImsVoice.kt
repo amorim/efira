@@ -49,6 +49,9 @@ enum class ImsVoice(val key: Int, val label: String) {
             return voice
         }
 
+        /** Whether [read]'s null means that the SIM is not registered for calls: this Android can be asked. */
+        val readable: Boolean get() = METHODS != null
+
         private val METHODS: Pair<Method, Method>? by lazy {
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) org.lsposed.hiddenapibypass.HiddenApiBypass.setHiddenApiExemptions("L")

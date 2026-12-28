@@ -432,10 +432,11 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
             "Technology", technology.label, "Call Type", call?.takeIf { it.callId != null }?.let { if (it.video) "Video" else "Voice" }, // by the SDP
             "Latency", link?.latencyMs?.let { "$it ms" }, "State", call?.state?.label,
         )
-        Facts(
-            "Jitter", down?.jitterMs?.let { "${trim(it)} ms" }, "Payload", payloadSize(down, call)?.toString(),
-            "Loss Rate", down?.lossPercent?.let { "${trim(it)} %" },
-        )
+        FactCells {
+            Cell("Jitter", down?.jitterMs?.let { "${trim(it)} ms" }, 1f)
+            Cell("Payload", payloadSize(down, call)?.toString(), 1f)
+            Cell("Loss Rate", null, 1f) { Share(down?.lossPercent) }
+        }
         PartLine()
         MatrixTitles(listOf("Downlink", "Uplink"))
         MatrixLine("SSRC", 2) { Plain((if (it == 0) down else up)?.ssrcText) }
@@ -447,7 +448,8 @@ private fun VolteSection(call: VolteCall?, down: RtpStream?, up: RtpStream?, spe
         MatrixLine("RoHC Rate", 2) {
             val own = if (it == 0) link?.rohcDown else link?.rohcUp
             val found = if (own == null) rohcRate((if (it == 0) down else up)?.headerBytes, call) else null
-            Plain((own ?: found)?.let { rate -> (if (own == null) "~" else "") + "%.1f %%".format(Locale.US, rate) })
+            val rate = own ?: found
+            AmountBar(rate, 100.0, rate?.let { (if (own == null) "~" else "") + "%.1f %%".format(Locale.US, it) })
         }
         MatrixLine("Packets", 2) { Plain((if (it == 0) down else up)?.let { stream -> stream.total?.let { n -> "$n" + if (stream.totalLost > 0) " (−${stream.totalLost})" else "" } }) }
         // Shannon's own count of received packets dropped and late.

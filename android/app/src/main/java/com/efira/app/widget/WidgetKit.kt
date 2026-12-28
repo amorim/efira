@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.toArgb
 import com.efira.app.EfiraApp
 import com.efira.app.MainActivity
 import com.efira.app.R
+import com.efira.app.core.Lengths
 import com.efira.app.modem.ModemService
 import com.efira.app.modem.Rat
 import com.efira.app.ui.modem.LegendKey
@@ -192,9 +193,9 @@ internal object WidgetKit {
         String.format(Locale.ROOT, "%.0f", it).let { text -> if (text == "-0") "0" else text }.replace('-', '−')
     }
 
-    /** A distance: "850 m", "1.2 km", "14 km". */
-    /** [about]: to a site whose place is approximate. */
-    fun distance(metres: Double, about: Boolean): String = (if (about) "~" else "") + when {
+    /** A distance: "850 m", "1.2 km", "14 km"; "820 ft", "0.75 mi". [about]: to a site whose place is approximate. */
+    fun distance(context: Context, metres: Double, about: Boolean): String = (if (about) "~" else "") + when {
+        Lengths.imperial -> Lengths.imperialWay(metres).let { (unit, number) -> context.getString(unit, number) }
         metres < 1_000 -> String.format(Locale.ROOT, "%.0f m", metres)
         metres < 10_000 -> String.format(Locale.ROOT, "%.1f km", metres / 1_000)
         else -> String.format(Locale.ROOT, "%.0f km", metres / 1_000)

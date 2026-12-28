@@ -47,9 +47,12 @@ import com.efira.app.modem.mtk.MediatekSource
 import com.efira.app.modem.mtk.MediatekSource.LogState
 import com.efira.app.modem.mtk.MtkLogger
 import com.efira.app.modem.shizuku.ShizukuAccess
+import com.efira.app.ui.components.AppButton
+import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.settings.AppSwitch
 import com.efira.app.ui.settings.BtnKind
 import com.efira.app.ui.settings.Card
+import com.efira.app.ui.settings.RowHint
 import com.efira.app.ui.settings.SetButton
 import com.efira.app.ui.settings.SettingsRow
 import com.efira.app.ui.settings.plain
@@ -103,7 +106,7 @@ internal fun MediatekLogRow(modem: ModemMonitor, settings: Settings) {
     Column {
         SettingsRow(
             stringResource(R.string.mtk_log_title),
-            plain(stringResource(R.string.mtk_log_hint)),
+            plain(stringResource(if (modem.motoLogHere) R.string.moto_log_hint else R.string.mtk_log_hint)),
             onClick = { turn(!on) },
             switch = on,
             below = {
@@ -112,6 +115,8 @@ internal fun MediatekLogRow(modem: ModemMonitor, settings: Settings) {
         )
         // Outside the row: a tap here is not the switch's.
         Help(modem, state.takeIf { on }, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp))
+        val goesOn by modem.loggerGoesOn.collectAsStateWithLifecycle()
+        Folding(goesOn) { LoggerGoesOn(modem, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) }
         val read = state == LogState.Reading || state == LogState.Starting
         Folding(on && read && (filter.choosable || filter.state == LogFilter.State.ONCE || said(filter) != null)) {
             AnimatedContent(
@@ -144,12 +149,31 @@ internal fun MediatekLogAccess(modem: ModemMonitor, settings: Settings) {
     val turn = rememberLogTurn(modem, settings.modemMtkLog)
     Column {
         AccessLine(
-            R.drawable.ic_wave_square, stringResource(R.string.mtk_log_title), stringResource(R.string.modem_access_mediatek_log),
+            R.drawable.ic_wave_square, stringResource(R.string.mtk_log_title), stringResource(if (modem.motoLogHere) R.string.modem_access_moto_log else R.string.modem_access_mediatek_log),
             lit = on && state == LogState.Reading, onClick = { turn(!on) },
             // The modem is read under this page: the log starts with the next reading.
             below = { Folding(on) { State(if (state == LogState.Off) LogState.Starting else state, Modifier.padding(top = 4.dp)) } },
         ) { AppSwitch(on, onToggle = { turn(!on) }) }
         Help(modem, state.takeIf { on }, Modifier.padding(start = ACCESS_TEXT, end = ACCESS_EDGE, bottom = 12.dp))
+    }
+}
+
+/** The same for a line of the checks. */
+@Composable
+internal fun mediatekLogNow(modem: ModemMonitor, settings: Settings): NoRootNow {
+    val on by settings.modemMtkLog.state.collectAsStateWithLifecycle()
+    val state by modem.mediatekLogState.collectAsStateWithLifecycle()
+    val turn = rememberLogTurn(modem, settings.modemMtkLog)
+    // The log starts with the modem's next reading.
+    return NoRootNow(on, if (on) words(if (state == LogState.Off) LogState.Starting else state) else null, { turn(true) }) { Help(modem, state.takeIf { on }, it) }
+}
+
+/** Shizuku is gone, and the phone's logger may go on with a recording of this app's. */
+@Composable
+internal fun LoggerGoesOn(modem: ModemMonitor, modifier: Modifier = Modifier) {
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        RowHint(plain(stringResource(R.string.mtk_log_goes_on)))
+        AppButton(stringResource(R.string.mtk_log_stop), modem::stopLogger, kind = ButtonKind.OUTLINE, height = 36.dp)
     }
 }
 
@@ -445,7 +469,7 @@ private fun LogOffer(modem: ModemMonitor, settings: Settings) {
     val on by settings.modemMtkLog.state.collectAsStateWithLifecycle()
     val state by modem.mediatekLogState.collectAsStateWithLifecycle()
     val turn = rememberLogTurn(modem, settings.modemMtkLog)
-    LogOfferCard(stringResource(R.string.mtk_log_hint), on, { turn(true) }) {
+    LogOfferCard(stringResource(if (modem.motoLogHere) R.string.moto_log_hint else R.string.mtk_log_hint), on, { turn(true) }) {
         State(state)
         Help(modem, state, Modifier.padding(top = 6.dp))
     }

@@ -27,7 +27,10 @@ class Bearer(
     val ambrUp: String?,
     /** P-CSCF addresses from the bearer's PCO. */
     val pcscf: List<String> = emptyList(),
-)
+) {
+    /** Whether this is the default bearer of [link]. */
+    fun carries(link: DataLink): Boolean = default != false && sameConnection(apn, ipv4, ipv6, link)
+}
 
 /**
  * A data connection as Android's telephony holds it (no root: its registry read as the shell user via Shizuku). Not a
@@ -59,6 +62,11 @@ data class DataLink(
     val failCause: String? = null,
     /** Dedicated bearers (QoS flows in 5G), where the radio interface reports them (HAL 1.6+). */
     val flows: List<QosFlow> = emptyList(),
+    /** The PDU session identity and slice, where the radio interface reports them (HAL 1.6+). */
+    val pduSession: Int? = null,
+    val sst: Int? = null,
+    /** In hex, as [PduSession.sd]. */
+    val sd: String? = null,
 )
 
 /**
@@ -96,8 +104,8 @@ class SimSessions(
     /** 2G/3G: PDP contexts in transaction order. */
     val pdp: List<PdpContext> = emptyList(),
     /**
-     * Data connections as held by Android's telephony: without root, and on 5G SA with root while NAS has named no PDU
-     * session.
+     * Data connections as held by Android's telephony: without root, and with root on 5G SA when NAS had named no PDU
+     * session there.
      */
     val links: List<DataLink> = emptyList(),
     /** 5G: the PDU sessions as RRC configures them, and the 5G-GUTI the phone last named itself by in RRC. */

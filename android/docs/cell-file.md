@@ -46,7 +46,7 @@ does not know are left alone.
 | `code`    | –      | BSIC (0–63)           | PSC (0–511)             | PCI (0–503)         | PCI (0–1007)           |
 | `channel` | –      | ARFCN (BCCH)          | UARFCN (DL)             | EARFCN (DL)         | NR-ARFCN (SSB / DL)    |
 | `band`    | –      | `GSM900`, `DCS1800`   | `B1`, `B8`              | `B3`, `B20`         | `n78`                  |
-| `azimuth` | –      | degrees, 0–360⁵       | …                       | …                   | …                      |
+| `azimuth` | –      | degrees, 0–360, or `omni`⁵ | …                       | …                   | …                      |
 | `name`    | –      | the cell's own name   | …                       | …                   | …                      |
 | `gnb_bits`| –      |                       |                         |                     | gNB ID length, 22–32 (24 if not given) |
 | `accuracy`| –⁷     | metres                | …                       | …                   | …                      |
@@ -62,11 +62,13 @@ does not know are left alone.
    them it is the network itself: its cells are drawn by the name, and the modem matches them whatever network it is on. Only Ukraine's three operators
    (`Kyivstar`, `Vodafone`, `lifecell`, also in Ukrainian) stand for their codes, for sites in Ukraine.
 3. Rows with one `site` are one site (cells more than 1.5 km from the rest start another). Without the column a site is
-   the place (cells at the same point) of one network. Sites of one network within 30 m of each other, as the eNB and the
+   the place (cells at the same point) of one network, called what its cells' `name`s have in common («12 Mill Lane» for
+   «[S1] 12 Mill Lane» and «[S2] 12 Mill Lane»), or the first of them. Sites of one network within 30 m of each other, as the eNB and the
    gNB of a mast often are, are one mark on the map and one card, each under its name.
 4. `node` + `cell`, or `cid` alone: either names the cell. Everything but `tech`, the network and the place may be
    left empty — such a cell is drawn, but the modem cannot be matched with it.
-5. Anything else is no direction: exports write 999 (or leave it empty) where the azimuth is not known.
+5. `omni` is an antenna that looks everywhere, as small cells and indoor systems have: a circle on the map. Anything else
+   is no direction: exports write 999 (or leave it empty) where the azimuth is not known.
 6. It belongs to the site: the first row of it that has one decides.
 7. How far off the place may be, for one that is not known for certain. From 30 m on the site is an approximate one: its
    mark is pale, its name and the distances to it have «~» before them, and its card shows the circle it stands in. The
@@ -105,7 +107,9 @@ From zoom 13 the sites have their names, next to their marks. The operator's nam
 is «11134»): the mark says it. A long name is a line with its beginning and end from afar («Berlin…Süd 2»)
 and from zoom 15 the whole name in up to three lines, broken at spaces and after `_`, `-`, `/` and the like. Where there is
 no room clear of the marks and the other names, a name is not shown; larger sites keep theirs first. The sites of one mast
-have a line each, up to three, the first standing out. The site's card always has the whole names.
+have a line each, up to three, the first standing out. The site's card always has the whole names. A
+[collected](#collected-cells) site that was given a name has its numbers under it from zoom 15 («eNB 1000», «gNB 2000»); a
+file's sites have the file's names alone.
 
 ### Azimuths on the map
 
@@ -113,8 +117,15 @@ From zoom 13 a site has a petal in each direction its cells' `azimuth` points to
 «My files» turns them off). Directions less than 45° apart are one, their mean: azimuths worked out cell by cell differ
 that much on one antenna. The petal's size is not the cell's range but its band, by `channel`: 145 m and 68° wide below
 800 MHz, 110 m and 56° at 1800 MHz, 55 m and 32° at 3500 MHz; without `channel`, 97 m and 52°. A direction with several
-bands has a petal in a petal. The sector of the serving cell is brighter, with the cell's own azimuth at its end; those of
-the carriers it aggregates are a little brighter than the rest.
+bands has a petal in a petal. An antenna that looks everywhere (`omni`) has a circle, half as far as the petal would reach. The
+sector of the serving cell is brighter, with the cell's own azimuth at its end; those of the carriers it aggregates are a
+little brighter than the rest. «Faint», «Clear» and «Bold» under «Azimuths» say how much all of them stand out: bold where
+sites are few or the map is dark, faint in a city full of them.
+
+The serving site has a line from the phone, or with «Beam» under «Lines» its sector goes on past the petal as far as the phone
+and a little farther, paler the farther out. It is as wide as the band's petal, not the antenna's real beam, which the file does not give. The line
+is still there where a beam would not say enough: the phone is outside of it, or the cell has no azimuth or `omni`. Carriers
+on other sites and neighbours keep their lines.
 
 ### Example
 
@@ -134,7 +145,8 @@ GSM;001;02;SITE_0420;;;51.46900;-0.01410;31011;;4021;12;698;240;
 
 The modem's pages name the cells by the files that are turned on in «My files»: a serving cell by its identity (`cid`, or
 `node` + `cell`; GSM's CI and UMTS's C-Id within their `area`), a neighbour by `channel` + `code` — the nearest such cell
-of the files within 60 km. The name shows under the cell's row and in the serving panel (a tap opens the site on the
+of the files within 60 km. A cell is shown by its site's name, or by its own `name` where the file has none for the site.
+The name shows under the cell's row and in the serving panel (a tap opens the site on the
 map), the map's lines from the phone go to the file's sites, and it names the track's cells by them. Under the row the
 site's address stands after its name, going on under its own start, without its town where that is the nearest site's
 (the part after the last comma); a site without an address has its description there.
@@ -199,8 +211,10 @@ Carriers that were only aggregated have none: the modem does not say which cells
 
 Where the files have no azimuth of a cell, it is estimated: the mean direction from the site to the spots, 50 m apart, where
 the phone was on it, from 100 m to 6 km away. It is there only once these are spread over 60° or more as seen from the site:
-a road past a site shows one edge of a sector as readily as its middle. Against known azimuths it is typically 7° off, and
-was 17° at most (7 cells of 45 logs; at 30° of spread up to 67° off). A cell heard all around has none. Of a site whose place
+a road past a site shows one edge of a sector as readily as its middle. Against known azimuths that mean is typically 7° off,
+and was 17° at most (7 cells of 45 logs; at 30° of spread up to 67° off). Antennas are set to whole tens of degrees (90–97 %
+of known sectors) and else to fives, so the mean is given as the nearest ten, or as the five between two («~120°», «~125°»,
+«~130°»). A cell heard all around has none. Of a site whose place
 is approximate only spots three times as far as that may be off count.
 
 An estimate has «~» before it, in the card, under the cell's row and on the map, where its petal is paler with a dashed edge;
@@ -216,11 +230,19 @@ numbers. A site put on another's mast by «Merge» takes that one's name, or els
 back, and a name given to the whole mast stays with one of them. Two masts of one name stay two sites here; in a file they
 are one if they stand less than 1.5 km apart ([Columns](#columns), 3). A file's sites have the file's names.
 
-«Azimuth» in the card is for the collected cells of a mast, on a file's site too, except those the file has an azimuth of. The
-ray from the mast is turned by its handle, by a tap on the map where the antenna points, or by a degree with «−» and «+».
-Below are the cells it is for: at first those of one PCI, as the bands of a sector often have, and any others by a tap.
-«Set» keeps it for them and goes on to the next cells without one; «Clear» takes it back. An azimuth set by hand counts as a
-file's: it comes before the estimate, without «~», and has a petal of its own on the map.
+«Azimuth» in the card is for the collected cells of a mast, on a file's site too, except those the file has an azimuth of. It
+works by sectors: each has a ray from the mast and its cells. A ray is turned by its handle or by a tap on the map where the
+antenna points, both to a multiple of 5°, or by a degree with «−» and «+»; «Omni» makes it a circle, for an antenna that looks everywhere (`omni` in
+the CSV). «+» after the sectors adds one, a third of the circle on, then in the middle of the widest gap. The cells are listed
+as in the card, a carrier a line, each with its PCI and its sector's direction; a tap puts a cell into the picked sector or
+takes it out. Nothing changes before «Save». An azimuth set by hand counts as a file's: it comes before the estimate, without
+«~», and has a petal of its own on the map.
+
+A new sector comes with the cells that likely belong together: networks number a carrier's cells in a row, one a sector, in
+the same order on every carrier, LTE and NR. Beside known azimuths of four networks that is right for 94 to 99 pairs of 100,
+but only of carriers with three cells or more collected and no number left out between them; with two of three it is chance,
+so these are left to the person. An equal PCI tells nothing: right for 35 to 55 pairs of 100 in the three large networks.
+Cells collected later are offered for the sector they likely belong to.
 
 ### New sites
 
@@ -248,9 +270,23 @@ cells have its name and address, and «Merge into …» writes them so. «Separa
 What the places are worked out from, up to 60 spots a site, stays in the app's own files, is not in the shared CSV, and
 goes once the place is set or the cells are forgotten; of merged ones it is kept for «Separate».
 
-An eNB or gNB is taken for one mast. 1&1 in Germany (262-23) numbers up to four masts as one eNB, six cells each: there
+### An eNB at several places
+
+An eNB or gNB is taken for one mast. Those of small cells and of indoor antenna systems may have their cells at several
+places, miles apart. «Split» in a collected site's card is for picking the cells that stand elsewhere and putting the pin
+where: they are a site of their own from then on, «eNB 1000 #2» until it is named, with its own azimuths, «Merge» and
+place. The pin starts where the phone was on those cells, as far as that is known. «Undo split» takes them back, and so does
+«Merge» with the site they are from.
+
+A new cell of an eNB that was split stands nobody knows where, and an equal PCI does not tell: it is a site of its own
+without a place, until that is worked out or set, and «Merge» makes it one with another. A file's sites are not split here;
+in a file each place is a `site` of its own. The app's shared CSV has them so too, and once «Merge into …» has written them,
+new cells of that eNB are left, as of any that a file has at several places.
+
+1&1 in Germany (262-23) numbers up to four masts as one eNB, six cells each: there
 every six is a site («eNB 218088 (7–12)»), in the files' sites too. Where distances do not agree on one place, as they
-would not with such a number elsewhere, the site is not put on the map.
+would not with such a number elsewhere, the site is not put on the map: a tap on it in «Collected» sets it where some of its
+cells stand, and «Split» takes the others elsewhere.
 
 ### From saved logs
 

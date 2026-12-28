@@ -35,7 +35,9 @@ import com.efira.app.ui.filters.Reveal
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -77,7 +79,11 @@ import com.efira.app.modem.rxDifference
 import com.efira.app.modem.nrArfcnMhz
 import com.efira.app.modem.nrGscn
 import com.efira.app.modem.SimSessions
+import com.efira.app.modem.eutraCards
+import com.efira.app.modem.proxies
 import com.efira.app.modem.ratNow
+import com.efira.app.modem.saCards
+import com.efira.app.modem.stateName
 import com.efira.app.modem.qc.CarrierGap
 import com.efira.app.modem.qc.DiagCarrier
 import com.efira.app.modem.qc.DiagNrCarrier
@@ -86,6 +92,7 @@ import com.efira.app.modem.qc.downMbps
 import com.efira.app.modem.qc.downMbpsOf
 import com.efira.app.modem.qc.lteDownMbps
 import com.efira.app.modem.qc.lteDownlinkMhz
+import com.efira.app.modem.qc.lteTxPower
 import com.efira.app.modem.qc.lteUpMbps
 import com.efira.app.modem.qc.nrDownMbps
 import com.efira.app.modem.qc.nrUpMbps
@@ -100,9 +107,6 @@ import com.efira.app.ui.theme.appColors
 import kotlin.math.roundToInt
 
 private fun technology(sim: ResolvedSim): String = sim.primary?.cell?.rat?.label ?: "LTE"
-
-/** True on standalone NR (SA). */
-internal fun sa(sim: ResolvedSim): Boolean = sim.sim.mode == NetworkMode.NR_SA || sim.primary?.cell?.rat == Rat.NR
 
 /** True in EN-DC: NR beside an LTE anchor. */
 internal fun nsa(sim: ResolvedSim): Boolean = !sa(sim) && (
@@ -119,33 +123,6 @@ private fun prefix(sim: ResolvedSim): String = when {
     nsa(sim) -> "NSA"
     sa(sim) -> "SA"
     else -> technology(sim)
-}
-
-/**
- * The NR carriers of the aggregation, PCell first. If the modem marks none as primary (Qualcomm helpers before B823
- * when QMI's serving cell matched none), the first carrier not marked as an SCell is taken as the PCell.
- */
-internal fun nrCarriers(sim: ResolvedSim): List<DiagNrCarrier> {
-    val nr = sim.sim.diag?.nr.orEmpty()
-    if (nr.any { it.pcell == true }) return nr.sortedBy { if (it.pcell == true) 0 else 1 }
-    val first = nr.indexOfFirst { it.pcell != false }
-    return nr.mapIndexed { index, carrier -> carrier.copy(pcell = index == first) }.sortedBy { if (it.pcell == true) 0 else 1 }
-}
-
-/** [leg]: the carriers are an NR leg beside LTE, whose first one is the PSCell. */
-internal fun nrTitle(carrier: DiagNrCarrier, index: Int, leg: Boolean = false) = if (carrier.pcell != true) "SCell $index" else if (leg) "PSCell" else "PCell"
-
-/** Like [nrTitle], but NR-DC's secondary-group SpCell ([DiagNrCarrier.pscell]) is "PSCell", not an SCell. */
-internal fun nrTitles(list: List<DiagNrCarrier>, leg: Boolean = false): List<String> {
-    val pscell = list.indexOfFirst { it.pscell }
-    var scell = 0
-    return list.mapIndexed { index, carrier ->
-        when {
-            carrier.pcell == true -> nrTitle(carrier, 0, leg)
-            index == pscell -> "PSCell"
-            else -> "SCell ${++scell}"
-        }
-    }
 }
 
 /** The LTE carriers from the modem's diagnostics: the PCell, then the active SCells. */
@@ -515,8 +492,8 @@ internal fun DedicatedPage(
     Card {
         if (nr != null) {
             MatrixTitles(listOf("DL", "UL"))
-            if (nr.dlGrants != null || nr.ulGrants != null) {
-                MatrixLine("Grants", 2) { column -> Plain((if (column == 0) nr.dlGrants else nr.ulGrants)?.let(::grants)) }
+            if (dlGrants(nr) != null || nr.ulGrants != null) {
+                MatrixLine("Grants", 2) { column -> Plain(if (column == 0) dlGrants(nr) else nr.ulGrants?.let(::grants)) }
             }
             MatrixLine("RBs", 2) { column -> AmountBar(if (column == 0) nr.rbs else nr.ulRbs, 273.0) }
             // Each value under its direction: the CSI levels are downlink measurements, the transmit powers uplink.
@@ -579,10 +556,8 @@ internal fun DedicatedPage(
     if (debug != null && nr != null) {
         Spacer(Modifier.height(10.dp))
         AntennasCard(sim, debug)
-        debug.drx?.let {
-            Spacer(Modifier.height(10.dp))
-            DrxCard(it)
-        }
+        Beamforming(sim, history)
+        debug.drx?.let { DrxCard(it) }
     } else if (nr != null) {
         // Qualcomm: with its DCI log, which tells such a modem from the others with an SNR per antenna.
         val heard = nrCarriers(sim).takeIf { list -> nr.dciLevels != null && list.any { antennasOf(it) > 0 } }
@@ -590,11 +565,16 @@ internal fun DedicatedPage(
             Spacer(Modifier.height(10.dp))
             AntennaSnrCard(it, leg = !sa(sim))
         }
-        Unfold(sim.sim.diag?.drx) {
-            Spacer(Modifier.height(10.dp))
-            DrxCard(it)
-        }
+        Beamforming(sim, history)
+        Unfold(sim.sim.diag?.drx) { DrxCard(it) }
     }
+}
+
+/** [BeamformingCard] under the antennas, once the modem or RRC has told anything of the beams. */
+@Composable
+private fun Beamforming(sim: ResolvedSim, history: List<Sample>) {
+    val beams = remember(sim, history) { beamsOf(sim, history, leg = !sa(sim)).ifEmpty { null } }
+    Unfold(beams) { BeamformingCard(it) }
 }
 
 /** Sums several carriers' counts per modulation; null if none has counts. */
@@ -658,7 +638,7 @@ private val UL_MODS = listOf("BPSK") + DL_MODS
 
 /**
  * Throughput here is LTE's alone, also in NSA. Downlink values cover all carriers ([lteDown]); uplink values are the
- * PCell's. TxPower: the phone's, from a source that names no channel for it.
+ * PCell's. TxPower: the only one of a source without the modem's log ([lteTxPower]).
  */
 @Composable
 private fun CaHead(sim: ResolvedSim, list: List<DiagCarrier>, lead: @Composable () -> Unit) {
@@ -668,7 +648,7 @@ private fun CaHead(sim: ResolvedSim, list: List<DiagCarrier>, lead: @Composable 
     val all = carriers(sim)
     // A mean over carriers needs figures of each; a source without them has the PCell's.
     val down = if (diag.ratesMeasured) lteDown(all) else all.firstOrNull { it.slot == 0 }.let { LteDown(it?.rbs, it?.mcs, it?.modulation, it?.bler) }
-    val power = diag.totals?.lteTxPower
+    val power = diag.lteTxPower
     Card {
         MatrixTitles(listOf("Downlink", "Uplink"), lead = lead)
         Shown(rows, "Throughput", diag.lteDownMbps != null || diag.lteUpMbps != null) {
@@ -870,9 +850,9 @@ private fun transmissionModeName(mode: Int): String = when (mode) {
 }
 
 /** Crossfade timing (ms) when the matrix changes layout or a list its items. */
-private const val SHAPE_OUT_MS = 120
-private const val SHAPE_IN_MS = 200
-private const val SHAPE_IN_DELAY_MS = 70
+internal const val SHAPE_OUT_MS = 120
+internal const val SHAPE_IN_MS = 200
+internal const val SHAPE_IN_DELAY_MS = 70
 
 /**
  * Carriers in pairs per column, or one per column with [columnEach] ([columns] beyond the carriers stay blank;
@@ -1218,7 +1198,8 @@ internal fun LteCaUpPage(sim: ResolvedSim, problem: String?) {
         MatrixTitles(if (list.size <= 2) listOf("PCell", "SCell") else list.map(::title))
         Up("EARFCN", "–") { Value(it, uplinkEarfcn(list[it])?.toString()) }
         Up("Band/Width", "– / –") { Value(it, band(list[it])) }
-        Up("TxPower", has = DiagCarrier::ulPower) { LevelBar(Level.TX_POWER, list[it].ulPower, list[it].ulPower?.let { v -> "${trim(v)} dBm" }) }
+        // A source's only power stands in the head above.
+        if (sim.sim.diag?.lteTxPower == null) Up("TxPower", has = DiagCarrier::ulPower) { LevelBar(Level.TX_POWER, list[it].ulPower, list[it].ulPower?.let { v -> "${trim(v)} dBm" }) }
         Up("PUCCH TxPower", has = DiagCarrier::ulPucch) { LevelBar(Level.TX_POWER, list[it].ulPucch, list[it].ulPucch?.let { v -> "${trim(v)} dBm" }) }
         Up("ReTx Rate", has = DiagCarrier::ulBler) { LevelBar(Level.BLER, list[it].ulBler, list[it].ulBler?.let { v -> "${trim(v)} %" }) }
         // Path loss (RS power minus RSRP), which uplink power control uses; where the modem reports it.
@@ -1613,7 +1594,7 @@ private fun ProxyFacts(addresses: List<String>) {
  */
 @Composable
 internal fun ConfigPage(
-    sim: ResolvedSim, sessions: SimSessions?, network: com.efira.app.modem.AndroidNetwork? = null,
+    sim: ResolvedSim, sessions: SimSessions?, android: com.efira.app.modem.AndroidSide? = null,
     capability: CapabilityBands? = null, signalled: Boolean = false, vendor: EnbVendor? = null, frame: com.efira.app.modem.NrFrame? = null,
     rules: com.efira.app.modem.CellRules? = null, terms: Map<com.efira.app.modem.CoreDomain, com.efira.app.modem.NetworkTerms>? = null,
     umts: com.efira.app.modem.UmtsCellInfo? = null,
@@ -1623,10 +1604,16 @@ internal fun ConfigPage(
     val name = cell.bandName
     val number = name?.filter(Char::isDigit)?.toIntOrNull()
     val lte = cell.rat == Rat.LTE
+    val network = android?.network
+    // Whether the cell offers NR beside it: its own SIB2, else what Android keeps (no SIB2 is read while connected), else
+    // the last SIB2 read, maybe another cell's.
+    val endc = rules?.endc ?: network?.endc ?: frame?.upperLayer
+    val core = if (lte) com.efira.app.modem.CoreDomain.EPS else com.efira.app.modem.CoreDomain.FIVE_GS
+    val services = if (lte || cell.rat == Rat.NR) com.efira.app.modem.NetworkServices.of(lte, endc, terms?.get(core), android) else null
     if (cell.rat == Rat.NR) {
         NrConfigFacts(sim, cell, name, sessions, frame, vendor = madeBy(vendor), signalled = signalled) { BandLines(capability, nr = true, signalled) }
-        if (signalled) CellRulesCards(sim, cell, rules, terms)
-        NetworkFacts(network, sim, signalled)
+        if (signalled) CellRulesCards(sim, cell, rules, terms, network)
+        NetworkFacts(network, sim, signalled, services)
         return
     }
     // The NR leg: the first NR SCell, else the modem's first NR carrier (MediaTek cells come from Android). A leg with
@@ -1635,15 +1622,12 @@ internal fun ConfigPage(
         (sim.secondary.firstOrNull { it.cell.rat == Rat.NR }?.cell ?: nrCarriers(sim).firstOrNull()?.let(::legOf))?.takeIf { it.pci != null || it.arfcn != null }
     } else null
     if (leg != null) {
-        // Whether NR may be added: from the anchor's SIB2, else Android's EN-DC availability (no SIB2 is read while
-        // connected, so a log started in a connection has none).
-        val upper = frame?.upperLayer ?: network?.endc
-        NrConfigFacts(sim, leg, leg.bandName, sessions, frame?.secondary, anchor = cell, vendor = madeBy(vendor), signalled = signalled, upperLayer = upper) {
+        NrConfigFacts(sim, leg, leg.bandName, sessions, frame?.secondary, anchor = cell, vendor = madeBy(vendor), signalled = signalled, upperLayer = endc) {
             BandLines(capability, nr = false, signalled)
         }
         // The anchor's: the phone camps on it and is registered through it.
-        if (signalled) CellRulesCards(sim, cell, rules, terms)
-        NetworkFacts(network, sim, signalled)
+        if (signalled) CellRulesCards(sim, cell, rules, terms, network)
+        NetworkFacts(network, sim, signalled, services)
         return
     }
     Card {
@@ -1675,9 +1659,9 @@ internal fun ConfigPage(
         BandLines(capability, nr = false, signalled)
         Spacer(Modifier.height(4.dp))
     }
-    if (lte && signalled) CellRulesCards(sim, cell, rules, terms)
-    if (cell.rat == Rat.WCDMA && signalled) CallAndDataCard(sim, Rat.WCDMA, terms, umts?.t3212)
-    NetworkFacts(network, sim, signalled)
+    if (lte && signalled) CellRulesCards(sim, cell, rules, terms, network)
+    if (cell.rat == Rat.WCDMA && signalled) CallAndDataCard(sim, Rat.WCDMA, terms, umts?.t3212, network)
+    NetworkFacts(network, sim, signalled, services)
 }
 
 /** A modem NR carrier as a cell of the NR leg, for when no cell is listed for it. */
@@ -1729,7 +1713,7 @@ private fun AreaSessionFacts(cell: com.efira.app.modem.RadioCell, sessions: SimS
         Facts("APN", main.apn, null, null, copies = CopyFirst)
         AmbrLines(main.ambrDown, main.ambrUp)
     }
-    ProxyFacts(sessions?.bearers.orEmpty().flatMap { it.pcscf }.distinct())
+    ProxyFacts(if (cell.rat == Rat.LTE) sessions?.run { proxies(bearers.flatMap { it.pcscf }) }.orEmpty() else sessions?.bearers.orEmpty().flatMap { it.pcscf }.distinct())
 }
 
 /**
@@ -1830,17 +1814,14 @@ internal fun caBands(cells: List<RadioCell>): List<Int>? {
 }
 
 /**
- * Network state any app can read from Android, then the operator's carrier config for the SIM. Beside the modem's own log
- * ([signalled]) only what that seldom tells: it names these in a registration or a SIB2, which may be long past.
+ * Beside the modem's own log ([signalled]) what the network offers a SIM on LTE or NR ([services], null on 2G and 3G);
+ * without it all that Android tells any app of the network, then the operator's carrier config for the SIM.
  */
 @Composable
-private fun NetworkFacts(network: com.efira.app.modem.AndroidNetwork?, sim: ResolvedSim, signalled: Boolean) {
-    if (network == null || network.empty) return
-    val seldom = network.endc != null || network.dcnrRestricted != null || network.vops != null || network.imsVoice != null
-    Reveal(!signalled || seldom, top = 10.dp) {
+private fun NetworkFacts(network: com.efira.app.modem.AndroidNetwork?, sim: ResolvedSim, signalled: Boolean, services: com.efira.app.modem.NetworkServices?) {
+    Reveal(if (signalled) services != null else network != null && !network.empty, top = 10.dp) {
         Card {
-            TitleChip("Network", ModemInk.second)
-            // The modem's log is there within seconds of the start: the other rows fold away then.
+            // The modem's log is there within seconds of the start: the card changes over then.
             AnimatedContent(
                 signalled,
                 transitionSpec = {
@@ -1848,11 +1829,19 @@ private fun NetworkFacts(network: com.efira.app.modem.AndroidNetwork?, sim: Reso
                         androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using androidx.compose.animation.SizeTransform(clip = true)
                 },
                 label = "network-facts",
-            ) { beside -> Column { if (beside) SeldomTold(network) else AndroidFacts(network, sim) } }
+            ) { beside ->
+                Column {
+                    if (beside) ServiceFacts(services, standalone = sim.primary?.cell?.rat == Rat.NR)
+                    else if (network != null) {
+                        TitleChip("Network", ModemInk.second)
+                        AndroidFacts(network, sim)
+                    }
+                }
+            }
             Spacer(Modifier.height(4.dp))
         }
     }
-    val config = network.config
+    val config = network?.config
     Reveal(!signalled && config != null, top = 10.dp) {
         Card {
             TitleChip("Operator Config", ModemInk.second)
@@ -1864,17 +1853,9 @@ private fun NetworkFacts(network: com.efira.app.modem.AndroidNetwork?, sim: Reso
     }
 }
 
-private fun yes(value: Boolean?) = value?.let { if (it) "Yes" else "No" }
-private fun endc(network: com.efira.app.modem.AndroidNetwork) = network.endc?.let { if (it) "Available" else "No" }
-private fun dcnr(network: com.efira.app.modem.AndroidNetwork) = network.dcnrRestricted?.let { if (it) "Restricted" else "Allowed" }
-
-/** Whether NR may be added to LTE here (the cell's word, then the network's), and whether calls may go over the data network. */
-@Composable
-private fun SeldomTold(network: com.efira.app.modem.AndroidNetwork) {
-    // On 5G SA nothing is said of EN-DC.
-    if (network.endc == null && network.dcnrRestricted == null) Facts("VoPS", yes(network.vops), "IMS Voice", yes(network.imsVoice))
-    else Facts("EN-DC", endc(network), "DCNR", dcnr(network), "VoPS", yes(network.vops), "IMS Voice", yes(network.imsVoice))
-}
+internal fun yes(value: Boolean?) = value?.let { if (it) "Yes" else "No" }
+internal fun endcText(offered: Boolean?) = offered?.let { if (it) "Available" else "No" }
+internal fun dcnrText(restricted: Boolean?) = restricted?.let { if (it) "Restricted" else "Allowed" }
 
 /** All Android tells of the SIM's network. */
 @Composable
@@ -1888,7 +1869,7 @@ private fun AndroidFacts(network: com.efira.app.modem.AndroidNetwork, sim: Resol
     listOfNotNull(voice?.takeIf { it.reject != null }?.let { "CS" to it }, data?.takeIf { it.reject != null }?.let { "PS" to it }).forEach { (domain, registration) ->
         Facts("$domain reject", registration.text.substringAfter(", "), null, null)
     }
-    Facts("NR State", network.nrState, "NR Range", network.nrRange, "EN-DC", endc(network), "DCNR", dcnr(network))
+    Facts("NR State", network.nrState, "NR Range", network.nrRange, "EN-DC", endcText(network.endc), "DCNR", dcnrText(network.dcnrRestricted))
     Facts("VoPS", yes(network.vops), "Emergency Bearer", yes(network.emergencyBearer), "IMS", network.ims?.let { if (it) "Registered" else "No" }, "IMS Voice", yes(network.imsVoice))
     // The modem's last carrier count, NSA's NR included (Android shows that nowhere else). It's stale when idle, so
     // it shows only during a connection (AndroidSource; in older logs, while the cells list an SCell). The widths
@@ -1901,55 +1882,114 @@ private fun AndroidFacts(network: com.efira.app.modem.AndroidNetwork, sim: Resol
     if (service.isNotEmpty()) Facts("Service", service.joinToString(" · "), null, null)
 }
 
-/** The GUTI and EPS bearers, as NAS signalling named them. */
+/** The GUTI and the connections ([eutraCards]). */
 @Composable
-internal fun SessionsPage(sessions: SimSessions?, standalone: Boolean = false, ims: com.efira.app.modem.qc.DebugIms? = null) {
+internal fun SessionsPage(
+    sessions: SimSessions?,
+    standalone: Boolean = false,
+) {
     if (standalone) {
-        NrSessionsPage(sessions, ims)
+        NrSessionsPage(sessions)
         return
     }
     PageHeading("EUTRA Sessions")
-    ims?.let { ImsCard(it) }
     val guti = sessions?.guti
     if (guti != null) {
         Card { Facts("GUTI", "${guti.plmn.replace('-', ' ')} ${guti.mmeGroup} ${guti.mmeCode} ${hideId("H:" + guti.tmsi.uppercase())}", null, null, copies = CopyFirst) }
         Spacer(Modifier.height(10.dp))
     }
-    // A bearer set up or released: crossfade, the height following. New values of the same bearers update in place.
-    SessionsShape(sessions?.bearers.orEmpty(), { it.identity }, "eutra-sessions") { bearers ->
-        if (bearers.isEmpty()) Hint(stringResource(R.string.modem_sessions_none))
-        for ((index, bearer) in bearers.withIndex()) {
-            if (index > 0) Spacer(Modifier.height(10.dp))
-            Card {
-                TitleChip("Session #${index + 1}", ModemInk.second)
-                // Known bearers are set up and not yet released, so always "Active". One known only from a modification
-                // leaves its kind, APN and addresses as dashes.
-                Facts("Context", bearer.default?.let { if (it) "Default" else "Dedicated" }, "QCI", bearer.qci, "BearerID", bearer.identity.toString(), "State", "Active")
-                if (bearer.default != false) {
-                    Facts("APN", bearer.apn, null, null, copies = CopyFirst)
-                    AmbrBesideAddresses(bearer.ambrDown, bearer.ambrUp, bearer.ipv4, bearer.ipv6)
-                } else {
-                    Facts("Linked bearer", bearer.linked?.toString(), null, null)
-                }
-                Spacer(Modifier.height(4.dp))
+    val cards = sessions?.eutraCards().orEmpty()
+    SessionCards(cards, nr = false)
+    SessionsNote(if (cards.isEmpty()) R.string.modem_sessions_none else R.string.modem_sessions_android.takeIf { cards.any { !it.agreed } })
+}
+
+/**
+ * The connections, each in a card of the same rows whoever told of it: a value that comes later takes its dash's place. A
+ * card folds in and out as its connection comes and goes.
+ */
+@Composable
+private fun SessionCards(cards: List<com.efira.app.modem.SessionCard>, nr: Boolean) {
+    val places = remember { mutableIntStateOf(0) }
+    if (cards.size > places.intValue) places.intValue = cards.size
+    // The cards the page opens with are there at once.
+    val opened = remember { booleanArrayOf(false) }
+    SideEffect { opened[0] = true }
+    for (index in 0 until places.intValue) key(index) {
+        val card = cards.getOrNull(index)
+        val held = remember { mutableStateOf(card) }
+        if (card != null) held.value = card
+        val there = remember { androidx.compose.animation.core.MutableTransitionState(!opened[0]) }
+        there.targetState = card != null
+        AnimatedVisibility(
+            there,
+            enter = fadeIn(tween(SESSION_MS)) + expandVertically(tween(SESSION_MS)),
+            exit = fadeOut(tween(SESSION_MS)) + shrinkVertically(tween(SESSION_MS)),
+        ) {
+            Column {
+                if (index > 0) Spacer(Modifier.height(10.dp))
+                held.value?.let { SessionCard(index, it, nr) }
             }
         }
     }
 }
 
-/** A list of session cards that crossfades when an item comes or goes (by [id]) and updates in place otherwise. */
 @Composable
-private fun <T> SessionsShape(items: List<T>, id: (T) -> Any, label: String, content: @Composable (List<T>) -> Unit) {
-    androidx.compose.animation.AnimatedContent(
-        items,
-        transitionSpec = {
-            androidx.compose.animation.fadeIn(tween(SHAPE_IN_MS, delayMillis = SHAPE_IN_DELAY_MS)) togetherWith
-                androidx.compose.animation.fadeOut(tween(SHAPE_OUT_MS)) using androidx.compose.animation.SizeTransform(clip = false)
-        },
-        contentKey = { list -> list.map(id) },
-        label = label,
-    ) { shown -> Column { content(shown) } }
+private fun SessionCard(index: Int, card: com.efira.app.modem.SessionCard, nr: Boolean) {
+    Card {
+        TitleChip("Session #${index + 1}", ModemInk.second)
+        // The rows stand still: what is on both sides keeps its brightness while the new values come in.
+        androidx.compose.animation.AnimatedContent(
+            card,
+            transitionSpec = {
+                fadeIn(tween(SESSION_MS)) togetherWith fadeOut(tween(SESSION_MS / 2, delayMillis = SESSION_MS / 2)) using
+                    androidx.compose.animation.SizeTransform(clip = false)
+            },
+            label = "session",
+        ) { shown -> Column { SessionRows(shown, nr) } }
+        Spacer(Modifier.height(4.dp))
+    }
 }
+
+/** An EPS bearer or a PDU session ([nr]). A known one is set up and not yet released, hence "Active". */
+@Composable
+private fun SessionRows(card: com.efira.app.modem.SessionCard, nr: Boolean) {
+    val qos = if (nr) "5QI" else "QCI"
+    Facts(
+        "Context", card.default?.let { if (it) "Default" else "Dedicated" }, qos, card.qosClass,
+        if (nr) "Sess. ID" else "BearerID", card.identity?.toString(), if (nr) "Sess. State" else "State", card.state,
+    )
+    if (card.default == false) {
+        Facts("Linked bearer", card.linked?.toString(), null, null)
+        return
+    }
+    if (nr) {
+        MiddlePair("DNN", card.name, "Slice (SD/SST)", card.sst?.let { "${card.sd ?: "–"} / $it" }, copy = AsShown)
+    } else {
+        Facts("APN", card.name, null, null, copies = CopyFirst)
+    }
+    AmbrBesideAddresses(card.ambrDown, card.ambrUp, card.ipv4, card.ipv6)
+    for (flow in card.dedicated) DedicatedFacts(flow, qos)
+    if (nr) QosFlowsSection(card.flows, card.qosClass?.toIntOrNull())
+}
+
+/** A dedicated bearer (QoS flow) as Android has it: the guaranteed bit rate, else the maximum. */
+@Composable
+private fun DedicatedFacts(flow: com.efira.app.modem.QosFlow, qos: String) {
+    fun rate(guaranteed: Int?, most: Int?) = (guaranteed ?: most)?.let { "$it kbps" }
+    Facts("Dedicated", "#${flow.id}", qos, flow.qci, "DL", rate(flow.guaranteedDownKbps, flow.maxDownKbps), "UL", rate(flow.guaranteedUpKbps, flow.maxUpKbps))
+}
+
+/** The line under the cards; null for none. */
+@Composable
+private fun SessionsNote(@androidx.annotation.StringRes text: Int?) {
+    androidx.compose.animation.AnimatedContent(
+        text,
+        transitionSpec = { fadeIn(tween(SESSION_MS)) togetherWith fadeOut(tween(SESSION_MS / 2)) using androidx.compose.animation.SizeTransform(clip = false) },
+        label = "sessions-note",
+    ) { shown -> Column(Modifier.fillMaxWidth()) { if (shown != null) Hint(stringResource(shown)) } }
+}
+
+private const val SESSION_MS = 220
 
 /**
  * Data connections as Android telephony holds them, read as the shell user through Shizuku. Not the network's
@@ -1973,31 +2013,20 @@ internal fun DataLinksPage(
     }
 }
 
-/** One of Android's data connections; [standalone]: on the 5G SA page, where the APN is the DNN. */
+/** One of Android's data connections. */
 @Composable
-private fun DataLinkCard(index: Int, link: com.efira.app.modem.DataLink, dataRat: Int?, standalone: Boolean = false) {
+private fun DataLinkCard(index: Int, link: com.efira.app.modem.DataLink, dataRat: Int?) {
     Card {
         TitleChip("Session #${index + 1}", ModemInk.second)
-        val state = when (link.state) {
-            "CONNECTED" -> "Active"
-            "DISCONNECTED" -> "Failed"
-            // Moving between LTE and Wi-Fi (Android's DATA_HANDOVER_IN_PROGRESS); its own name doesn't fit the column.
-            "HANDOVERINPROGRESS", "HANDOVER_IN_PROGRESS" -> "Handover"
-            else -> link.state.lowercase().replaceFirstChar(Char::uppercase)
-        }
         val use = MAIN_USES.firstOrNull { it in link.types } ?: link.types.firstOrNull()
         // NrQos carries a 5QI, EpsQos a QCI; where the source doesn't say (older logs), the connection's RAT decides.
-        val nr = link.nrQos ?: (standalone || link.network == "NR")
+        val nr = link.nrQos ?: (link.network == "NR")
         fun qosClass(nrQos: Boolean) = if (nrQos) "5QI" else "QCI"
         // Logs of older builds keep the 0 a radio gives for no class.
-        Facts("Type", use, qosClass(nr), link.qci?.takeIf { it != "0" }, "RAT", link.ratNow(dataRat)?.replace('_', ' '), "State", state)
+        Facts("Type", use, qosClass(nr), link.qci?.takeIf { it != "0" }, "RAT", link.ratNow(dataRat)?.replace('_', ' '), "State", link.stateName)
         // Android hides a connection's APN from apps: shown only when read through Shizuku or root.
-        if (link.apn != null) Facts(if (standalone) "DNN" else "APN", link.apn, null, null, copies = CopyFirst)
-        // Dedicated bearers: the guaranteed bit rate, else the maximum.
-        for (flow in link.flows) {
-            fun rate(guaranteed: Int?, most: Int?) = (guaranteed ?: most)?.let { "$it kbps" }
-            Facts("Dedicated", "#${flow.id}", qosClass(flow.nrQos ?: nr), flow.qci, "DL", rate(flow.guaranteedDownKbps, flow.maxDownKbps), "UL", rate(flow.guaranteedUpKbps, flow.maxUpKbps))
-        }
+        if (link.apn != null) Facts("APN", link.apn, null, null, copies = CopyFirst)
+        for (flow in link.flows) DedicatedFacts(flow, qosClass(flow.nrQos ?: nr))
         if (link.ipv4 != null || link.ipv6 != null) {
             NamedLines("IP Addresses", listOf("IPv4" to link.ipv4?.let { hideId(it) }, "IPv6" to link.ipv6?.let { hideId(it) }), copy = AsShown)
         }
@@ -2079,9 +2108,9 @@ internal fun ShellDataPage(stats: com.efira.app.modem.ShellStats?, heading: Bool
  */
 @Composable
 private fun LayerRates(diag: DiagStats) {
-    // PHY shows 0 rather than a dash while no blocks arrive, as on the matrix.
+    // 0 rather than a dash while no blocks go, as on the matrix.
     val none = 0.0.takeUnless { diag.stalled }
-    LayerRatesCard(diag.nrLayers, diag.nrPhyDown ?: none, diag.nrPhyUp ?: none)
+    LayerRatesCard(diag.nrLayers, diag.nrPhyDown ?: none, diag.nrPhyUpShown)
 }
 
 /** NR's rate and transmit power as a whole, from a source that has them by no layer and no carrier. */
@@ -2129,7 +2158,7 @@ private fun LegRates(diag: DiagStats) {
 private fun LegTotals(diag: DiagStats, rows: RowsOf) {
     val down = listOf(diag.lteDownMbps, diag.nrDownMbps)
     val up = listOf(diag.lteUpMbps, diag.nrUpMbps)
-    val powers = listOf(diag.totals?.lteTxPower, diag.totals?.nrTxPower)
+    val powers = listOf(diag.lteTxPower, diag.totals?.nrTxPower)
     fun known(values: List<Double?>) = values.any { it != null }
     Shown(rows, "DC totals", known(down) || known(up) || known(powers)) {
         Card {
@@ -2178,10 +2207,7 @@ internal fun NrCaDownPage(sim: ResolvedSim, problem: String?) {
         AntennaSnrCard(list.take(1), leg, received = true)
     }
     // Other sources' is on the modulation page, which one of text screens lacks.
-    if (sim.sim.diag?.ratesMeasured == false) Unfold(sim.sim.diag?.drx) {
-        Spacer(Modifier.height(10.dp))
-        DrxCard(it)
-    }
+    if (sim.sim.diag?.ratesMeasured == false) Unfold(sim.sim.diag?.drx) { DrxCard(it) }
     // Without per-carrier figures (Shannon) the modem counts the group as one: say so.
     if (!byCarrier && sim.sim.diag?.ratesMeasured != false) Hint(stringResource(if (leg) R.string.modem_nsa_group_note else R.string.modem_sa_group_note))
 }
@@ -2350,7 +2376,7 @@ private fun NrCaMatrix(
             Line("CQI", has = { it.carrier.cqi }) { AmountBar(list[it].carrier.cqi?.toDouble(), 31.0, color = CqiAmber) }
             Line("MCS", has = { it.carrier.mcs }) { AmountBar(list[it].carrier.mcs, 31.0) }
             Line("Modulation", has = { it.carrier.modulation }) { Value(it, list[it].carrier.modulation) }
-            Line("Grants", has = { it.own(byCarrier)?.dlGrants }) { Value(it, list[it].own(byCarrier)?.dlGrants?.let(::grants)) }
+            Line("Grants", has = { it.own(byCarrier)?.let(::dlGrants) }) { Value(it, list[it].own(byCarrier)?.let(::dlGrants)) }
             Line("1024Q Util.", has = { it.carrier.mods }) { Share(shareNow(list[it].carrier.mods, 4)) }
             Line("256Q Util.", has = { it.carrier.mods }) { Share(shareNow(list[it].carrier.mods, 3)) }
             Line("64Q Util.", has = { it.carrier.mods }) { Share(shareNow(list[it].carrier.mods, 2)) }
@@ -2419,7 +2445,7 @@ private fun NrCaTables(list: List<NrShown>, byCarrier: Boolean, rows: RowsOf) {
         "Quality",
         TableColumn("BLER", 1f, { blerLevel(it.carrier) }) { shown, width -> LevelBar(Level.BLER, blerLevel(shown.carrier), blerText(shown.carrier), Modifier.weight(width), rat = Rat.NR) },
         TableColumn("CQI", 0.9f, { it.carrier.cqi }) { shown, width -> AmountBar(shown.carrier.cqi?.toDouble(), 31.0, modifier = Modifier.weight(width), color = CqiAmber) },
-        text("Grants", 0.7f) { it.own(byCarrier)?.dlGrants?.let(::grants) },
+        text("Grants", 0.7f) { it.own(byCarrier)?.let(::dlGrants) },
         text("TP/PRB", 0.9f) { it.tpPrb(byCarrier)?.let { bits -> String.format(Locale.US, "%.1f", bits) } },
     )
     Table(
@@ -2479,6 +2505,7 @@ private fun NrCaCards(list: List<NrShown>, byCarrier: Boolean, rows: RowsOf) {
                         listOfNotNull(
                             carrier.activated?.let(::scellState), carrier.scsKhz?.let { "$it kHz" }, nrPortsMimo(carrier)?.let { "MIMO $it" }, carrier.ri?.let { "Rank $it" },
                             carrier.layers?.let { "${trim(it)} L" }, carrier.modulation,
+                            shown.own(byCarrier)?.takeIf { !rows.all }?.let(::dlGrants)?.let { "Grants $it" },
                         ).joinToString("  ·  ").ifEmpty { "–" },
                         style = AppType.xs, color = colors.mutedForeground, maxLines = 1,
                     )
@@ -2521,7 +2548,7 @@ private fun NrCaUpPage(sim: ResolvedSim, problem: String?) {
         if (standalone) {
             // The whole group's PHY rate, as in the SA head: Shannon's PCell figure alone would miss the SCells. 0
             // rather than a dash when idle, so it doesn't blink.
-            MatrixLine("Throughput", 2) { Plain(((if (it == 0) diag.nrPhyDown else diag.nrPhyUp) ?: 0.0.takeUnless { diag.stalled })?.let { v -> "${rate(v)} Mbps" }) }
+            MatrixLine("Throughput", 2) { Plain((if (it == 0) diag.nrPhyDown ?: 0.0.takeUnless { diag.stalled } else diag.nrPhyUpShown)?.let { v -> "${rate(v)} Mbps" }) }
         } else {
             MatrixLine("DC Thput", 2) { Plain((if (it == 0) diag.downMbps else diag.upMbps)?.let { v -> "${rate(v)} Mbps" }) }
         }
@@ -2609,6 +2636,9 @@ private fun NrCaUpMatrix(up: List<DiagNrCarrier>, titles: List<String>, columns:
 /** Grants (or DL assignments) per second, as a whole number. */
 private fun grants(perSecond: Double): String = perSecond.roundToInt().toString()
 
+/** A carrier's DL grants per second, or the share of slots with one where the source has only that. */
+private fun dlGrants(carrier: DiagNrCarrier): String? = carrier.dlGrants?.let(::grants) ?: carrier.dlSlots?.let { "${it.roundToInt()} %" }
+
 /**
  * In NSA ([anchor]) [cell] is the leg's PSCell and [frame] the secondary group's, while registration, cell identity
  * and session come from the anchor ([vendor] when [signalled]). The leg's serving group and cell index come from its
@@ -2673,7 +2703,7 @@ private fun NrConfigFacts(
                 Facts("DNN", data.dnn, null, null, copies = CopyFirst)
                 AmbrLines(data.ambrDown, data.ambrUp)
             }
-            ProxyFacts(sessions?.pduSessions.orEmpty().flatMap { it.pcscf }.distinct())
+            ProxyFacts(sessions?.run { proxies(pduSessions.flatMap { it.pcscf }) }.orEmpty())
         }
         bands()
         Spacer(Modifier.height(4.dp))
@@ -2704,9 +2734,8 @@ private fun TddFacts(cell: com.efira.app.modem.RadioCell, frame: com.efira.app.m
 }
 
 @Composable
-private fun NrSessionsPage(sessions: SimSessions?, ims: com.efira.app.modem.qc.DebugIms?) {
+private fun NrSessionsPage(sessions: SimSessions?) {
     PageHeading("SA Sessions")
-    ims?.let { ImsCard(it) }
     // The network may have assigned another since the phone sent this one, in a message the modem did not log.
     val sent = sessions?.sentGuti.takeIf { sessions?.nrGuti == null }
     val guti = sessions?.nrGuti ?: sent
@@ -2714,56 +2743,32 @@ private fun NrSessionsPage(sessions: SimSessions?, ims: com.efira.app.modem.qc.D
         Card { Facts(if (sent != null) "Last sent 5G-GUTI" else "5G-GUTI", "${guti.mcc} ${guti.mnc} ${guti.amf} ${hideId(guti.tmsiHex)}", null, null, copies = CopyFirst) }
         Spacer(Modifier.height(10.dp))
     }
-    SessionsShape(saSessionItems(sessions), { it.id }, "sa-sessions") { list ->
-        for ((index, item) in list.withIndex()) {
-            if (index > 0 && item !is SaSessionItem.Note) Spacer(Modifier.height(10.dp))
-            val session = when (item) {
-                is SaSessionItem.Agreed -> item.session
-                is SaSessionItem.Link -> { DataLinkCard(index, item.link, android.telephony.TelephonyManager.NETWORK_TYPE_NR, standalone = true); continue }
-                is SaSessionItem.Radio -> { RadioSessionsCard(item.sessions); continue }
-                is SaSessionItem.Note -> { Hint(stringResource(item.text)); continue }
-            }
-            Card {
-                TitleChip("Session #${index + 1}", ModemInk.second)
-                // These values are the default QoS flow's. Known sessions are set up and not released, so always "Active".
-                Facts("Context", "Default", "5QI", session.fiveQi?.toString(), "Sess. ID", session.identity.toString(), "Sess. State", "Active")
-                MiddlePair("DNN", session.dnn, "Slice (SD/SST)", session.sst?.let { "${session.sd ?: "–"} / $it" }, copy = AsShown)
-                AmbrBesideAddresses(session.ambrDown, session.ambrUp, session.ipv4, session.ipv6)
-                QosFlowsSection(session.qosFlows, session.fiveQi)
-                Spacer(Modifier.height(4.dp))
-            }
+    val cards = sessions?.saCards().orEmpty()
+    // RRC's sessions stay beside the cards while NAS has not named them all: neither names the other, and pairing them by
+    // time or count can swap internet and IMS.
+    val all = cards.isNotEmpty() && cards.all { it.agreed }
+    val radio = sessions?.radioSessions.orEmpty().takeUnless { all }.orEmpty()
+    SessionCards(cards, nr = true)
+    val held = remember { mutableStateOf(radio) }
+    if (radio.isNotEmpty()) held.value = radio
+    AnimatedVisibility(
+        radio.isNotEmpty(),
+        enter = fadeIn(tween(SESSION_MS)) + expandVertically(tween(SESSION_MS)),
+        exit = fadeOut(tween(SESSION_MS)) + shrinkVertically(tween(SESSION_MS)),
+    ) {
+        Column(Modifier.animateContentSize(tween(SESSION_MS))) {
+            if (cards.isNotEmpty()) Spacer(Modifier.height(10.dp))
+            RadioSessionsCard(held.value)
         }
     }
-}
-
-/** What the 5G SA sessions page lists, in order. */
-internal sealed class SaSessionItem(val id: String) {
-    /** A PDU session the network set up, from NAS. */
-    class Agreed(val session: com.efira.app.modem.PduSession) : SaSessionItem("nas-${session.identity}")
-    /** Without NAS: a connection as Android holds it. */
-    class Link(val link: com.efira.app.modem.DataLink) : SaSessionItem("link-${link.iface ?: link.id}")
-    /** Without NAS: the PDU sessions RRC has configured bearers for. */
-    class Radio(val sessions: List<com.efira.app.modem.NrRadioSession>) : SaSessionItem("radio-" + sessions.joinToString(",") { "${it.identity}:${maxOf(1, it.bearers.size)}" })
-    class Note(@androidx.annotation.StringRes val text: Int) : SaSessionItem("note-$text")
-}
-
-/**
- * The network's sessions from NAS; without any, Android's connections and RRC's sessions, side by side: neither names
- * the other, and pairing them by time or count can swap internet and IMS.
- */
-internal fun saSessionItems(sessions: SimSessions?): List<SaSessionItem> {
-    val agreed = sessions?.pduSessions.orEmpty()
-    if (agreed.isNotEmpty()) return agreed.map { SaSessionItem.Agreed(it) }
-    return buildList {
-        sessions?.links?.forEach { add(SaSessionItem.Link(it)) }
-        sessions?.radioSessions?.takeIf { it.isNotEmpty() }?.let { add(SaSessionItem.Radio(it)) }
-        val note = when {
+    SessionsNote(
+        when {
+            all -> null
             sessions?.nasSilent == true -> R.string.modem_sessions_nas_silent
-            isEmpty() -> R.string.modem_sessions_none
+            cards.isEmpty() && radio.isEmpty() -> R.string.modem_sessions_none
             else -> R.string.modem_sessions_partial
-        }
-        add(SaSessionItem.Note(note))
-    }
+        },
+    )
 }
 
 /** PDU sessions with their data bearers and QoS flows as RRC maps them; dashes for a session without a bearer now. */

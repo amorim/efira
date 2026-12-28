@@ -821,8 +821,8 @@ class CaComboSet(
      */
     val nrdc: List<CaCombo>? = null,
 ) {
-    /** A list as far as it arrived: [got] of the [total] records the modem counted. */
-    class Partial(val name: String, val got: Int, val total: Int) {
+    /** A list as far as it arrived: [got] of the [total] records the modem counted; [gaps]: the missing ones, where known. */
+    class Partial(val name: String, val got: Int, val total: Int, val gaps: List<IntRange> = emptyList()) {
         val missing: Int get() = total - got
     }
 
@@ -1007,14 +1007,14 @@ class CaComboSet(
             if (lte == null && kept.isEmpty() && nrca == null && noNrdc == null && unread.isEmpty()) return null
             if (unread.isNotEmpty()) at = maxOf(at, unread.maxOf { it.at })
             val partial = ArrayList<Partial>()
-            endcList?.let { if (it.got() < it.total) partial += Partial(ENDC, it.got(), it.total) }
+            endcList?.let { if (it.got() < it.total) partial += Partial(ENDC, it.got(), it.total, it.gaps()) }
             if (nrcaList != null && nrdcList != null && nrcaList.total == nrdcList.total && !nrcaList.overlaps(nrdcList)) {
                 // One numbering for both: NR-DC packets continue where NR CA ones end.
                 val got = nrcaList.got() + nrdcList.got()
                 if (got < nrcaList.total) partial += Partial(NRCA_NRDC, got, nrcaList.total)
             } else {
-                nrcaList?.let { if (it.got() < it.total) partial += Partial(NRCA, it.got(), it.total) }
-                nrdcList?.let { if (it.got() < it.total) partial += Partial(NRDC, it.got(), it.total) }
+                nrcaList?.let { if (it.got() < it.total) partial += Partial(NRCA, it.got(), it.total, it.gaps()) }
+                nrdcList?.let { if (it.got() < it.total) partial += Partial(NRDC, it.got(), it.total, it.gaps()) }
             }
             return CaComboSet(
                 lte?.let(::tidy), endcList?.combos()?.let(::tidy), nrca?.let(::tidy), lteVersion, nrVersion, unknown, at,
@@ -1066,6 +1066,16 @@ class CaComboSet(
                 covered += (end - from).coerceAtLeast(0)
             }
             return covered.coerceAtMost(total)
+        }
+
+        /** The records no part covers. */
+        fun gaps(): List<IntRange> = buildList {
+            var end = 0
+            for ((start, part) in parts) {
+                if (start > end) add(end until start)
+                end = maxOf(end, start + part.count)
+            }
+            if (end < total) add(end until total)
         }
 
         /** Whether a record number is in both lists: two separate lists, not two halves of one numbering. */

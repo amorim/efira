@@ -35,6 +35,15 @@ class AntennaDirectionTest {
     }
 
     @Test
+    fun itIsAnAzimuthAntennasAreSetTo() {
+        assertEquals(130, of((87..167 step 10).map { spot(it) }))
+        assertEquals("over north", 0, of((-44..36 step 10).map { spot(it) }))
+        val usual = mapOf(0 to 0, 4 to 0, 5 to 5, 6 to 10, 120 to 120, 124 to 120, 125 to 125, 127 to 130, 354 to 350, 355 to 355, 356 to 0, 359 to 0)
+        assertEquals(usual, usual.mapValues { (degrees, _) -> AntennaDirection.usual(degrees) })
+        assertTrue((0..359).map(AntennaDirection::usual).all { it in 0..359 && it % 5 == 0 })
+    }
+
+    @Test
     fun aNarrowViewTellsNothing() {
         assertNull("a road along one edge", of((80..130 step 5).map { spot(it) }))
         assertNull("too few spots", of(listOf(80, 110, 150).map { spot(it) }))

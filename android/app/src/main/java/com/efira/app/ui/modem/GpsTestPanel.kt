@@ -37,12 +37,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
+import com.efira.app.core.Lengths
 import com.efira.app.modem.GnssReceiver
 import com.efira.app.modem.GnssSat
 import com.efira.app.modem.GnssState
 import com.efira.app.modem.GnssWatch
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.Spoofing
+import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
@@ -133,7 +135,7 @@ internal fun GpsTestPanel(sim: ResolvedSim?, spoofing: Spoofing?, onClose: () ->
                             if (baseband) add(sat.basebandCn0?.takeIf { it > 0 }?.roundToInt()?.toString() ?: "–")
                             add("${sat.elevation.roundToInt()}°")
                             add("${sat.azimuth.roundToInt()}°")
-                            add(if (sat.used) "✓" else "")
+                            add(if (sat.used) TICK else "")
                             add("${if (sat.almanac) "A" else "–"} ${if (sat.ephemeris) "E" else "–"}")
                         }
                     }, inks = now.sats.map { cn0Color(it.cn0) }, inkColumn = 2)
@@ -239,8 +241,8 @@ private fun FixGrid(state: GnssState) {
         }
         add(stringResource(R.string.gps_msl) to msl?.let { metres(it, 1) })
         add(stringResource(R.string.gps_vacc) to fix?.takeIf { it.hasVerticalAccuracy() }?.let { metres(it.verticalAccuracyMeters.toDouble(), 1) })
-        add(stringResource(R.string.gps_speed) to fix?.takeIf { it.hasSpeed() }?.let { stringResource(R.string.gps_kmh, String.format(Locale.getDefault(), "%.1f", it.speed * 3.6)) })
-        add(stringResource(R.string.gps_speed_acc) to fix?.takeIf { it.hasSpeedAccuracy() }?.let { stringResource(R.string.gps_kmh, String.format(Locale.getDefault(), "%.1f", it.speedAccuracyMetersPerSecond * 3.6)) })
+        add(stringResource(R.string.gps_speed) to fix?.takeIf { it.hasSpeed() }?.let { stringResource(Lengths.speedUnit, String.format(Locale.getDefault(), "%.1f", Lengths.speed(it.speed.toDouble()))) })
+        add(stringResource(R.string.gps_speed_acc) to fix?.takeIf { it.hasSpeedAccuracy() }?.let { stringResource(Lengths.speedUnit, String.format(Locale.getDefault(), "%.1f", Lengths.speed(it.speedAccuracyMetersPerSecond.toDouble()))) })
         add(stringResource(R.string.gps_bearing) to fix?.takeIf { it.hasBearing() }?.let { "${it.bearing.roundToInt()}°" })
         add(stringResource(R.string.gps_bearing_acc) to fix?.takeIf { it.hasBearingAccuracy() }?.let { "${it.bearingAccuracyDegrees.roundToInt()}°" })
         add("PDOP" to nmea?.pdop?.let { String.format(Locale.US, "%.1f", it) })
@@ -302,7 +304,7 @@ private fun GpsSection(title: String) {
     Text(title, style = AppType.xsSemibold, color = appColors.mutedForeground, modifier = Modifier.padding(top = 4.dp))
 }
 
-/** A plain table: header names with weights, then rows; [inks] colours one column ([inkColumn]) per row. */
+/** A plain table: header names with weights, then rows, [TICK] drawn as one; [inks] colours one column ([inkColumn]) per row. */
 @Composable
 private fun GpsTable(head: List<Pair<String, Float>>, rows: List<List<String>>, inks: List<Color>? = null, inkColumn: Int = -1) {
     val colors = appColors
@@ -316,9 +318,15 @@ private fun GpsTable(head: List<Pair<String, Float>>, rows: List<List<String>>, 
                 Modifier.fillMaxWidth()
                     .then(if (index % 2 == 0) Modifier.background(colors.foreground.copy(alpha = 0.04f), RoundedCornerShape(4.dp)) else Modifier)
                     .padding(vertical = 3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically,
             ) {
                 row.forEachIndexed { column, text ->
+                    if (text == TICK) {
+                        Box(Modifier.weight(head[column].second), contentAlignment = Alignment.Center) {
+                            AppIcon(R.drawable.ic_check, tint = colors.emerald, size = 14.dp, description = head[column].first)
+                        }
+                        return@forEachIndexed
+                    }
                     val ink = if (column == inkColumn) inks?.getOrNull(index) ?: colors.foreground else colors.foreground
                     Text(text, style = cell, color = ink, textAlign = TextAlign.Center, maxLines = 1, modifier = Modifier.weight(head[column].second))
                 }
@@ -326,6 +334,9 @@ private fun GpsTable(head: List<Pair<String, Float>>, rows: List<List<String>>, 
         }
     }
 }
+
+/** A table cell that says yes. */
+private const val TICK = "✓"
 
 /** C/N0 colour: green from 30 dB-Hz, amber from 20, red below, grey when absent. */
 @Composable
@@ -338,7 +349,8 @@ private fun cn0Color(cn0: Double): Color = when {
 
 @Composable
 private fun metres(value: Double, decimals: Int): String =
-    stringResource(R.string.gps_m, String.format(Locale.getDefault(), "%.${decimals}f", value))
+    if (Lengths.imperial) stringResource(R.string.length_ft, String.format(Locale.getDefault(), "%.0f", Lengths.feet(value)))
+    else stringResource(R.string.gps_m, String.format(Locale.getDefault(), "%.${decimals}f", value))
 
 @Composable
 private fun fixType(state: GnssState): String? = when (state.nmea?.fixType) {

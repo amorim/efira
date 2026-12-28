@@ -4,10 +4,12 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationManager
 import android.location.LocationRequest
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.telephony.CellInfo
@@ -34,6 +36,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -53,9 +56,18 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
     /** Number of current GNSS listeners, and since when there has been none. */
     private val listening = MutableStateFlow(0)
     private var quietSince = 0L
+    private var listeningSince = 0L
 
     /** Non-null while GNSS is spoofed and the network location is used; null when trusted or nobody listens. */
     val spoofing: Flow<Spoofing?> = combine(guard.spoofing, listening) { found, count -> found.takeIf { count > 0 } }.distinctUntilChanged()
+
+    /**
+     * True while GNSS is listened to and its receiver has had no fix for [SkyLoss.LOST_MS]. The receiver's own fixes
+     * count: the fused ones go on without it, from Wi-Fi and cells. Collecting this doesn't keep the receiver on.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val skyLost: Flow<Boolean> = listening.map { it > 0 }.distinctUntilChanged()
+        .flatMapLatest { on -> if (on) watchSky() else flowOf(false) }.distinctUntilChanged()
 
     /** When modem readings last reported the networks (Android isn't queried meanwhile). */
     @Volatile
@@ -131,7 +143,10 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
 
     private fun begin() {
         if (listening.value == 0 && quietSince > 0 && SystemClock.elapsedRealtime() - quietSince > FORGET_MS) guard.forget()
-        if (listening.value == 0) guard.begin(SystemClock.elapsedRealtime())
+        if (listening.value == 0) {
+            listeningSince = SystemClock.elapsedRealtime()
+            guard.begin(listeningSince)
+        }
         listening.update { it + 1 }
     }
 
@@ -140,8 +155,60 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
         if (listening.value == 0) quietSince = SystemClock.elapsedRealtime()
     }
 
-    private fun granted(): Boolean = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        .any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+    private fun granted(): Boolean = holds(Manifest.permission.ACCESS_FINE_LOCATION) || holds(Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    private fun holds(permission: String): Boolean = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    /** [skyLost] while GNSS is listened to. Every listener here is passive; the receiver needs the precise location. */
+    @SuppressLint("MissingPermission")
+    private fun watchSky(): Flow<Boolean> = callbackFlow {
+        val manager = context.getSystemService(LocationManager::class.java)
+        if (manager == null || LocationManager.GPS_PROVIDER !in manager.allProviders) {
+            send(false)
+            awaitClose()
+            return@callbackFlow
+        }
+        while (!holds(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            send(false)
+            delay(1_000)
+        }
+        fun now() = SystemClock.elapsedRealtime()
+        val lastFix = runCatching { manager.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull()?.let { it.elapsedRealtimeNanos / 1_000_000 } ?: 0L
+        val loss = SkyLoss(now(), maxOf(lastFix, listeningSince))
+        val fixes = LocationListenerCompat { if (it.provider == LocationManager.GPS_PROVIDER) loss.fix(now()) }
+        val status = object : GnssStatus.Callback() {
+            override fun onStarted() = loss.on(now())
+            override fun onSatelliteStatusChanged(status: GnssStatus) = loss.on(now())
+            override fun onStopped() = loss.off(now())
+        }
+        launch {
+            runCatching {
+                hearPassively(manager, fixes)
+                // The executor overload is Android 11+.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) manager.registerGnssStatusCallback(ContextCompat.getMainExecutor(context), status)
+                else manager.registerGnssStatusCallback(status, Handler(Looper.getMainLooper()))
+            }
+            while (true) {
+                loss.lost(now(), manager.isProviderEnabled(LocationManager.GPS_PROVIDER))?.let { send(it) }
+                delay(SKY_CHECK_MS)
+            }
+        }
+        awaitClose {
+            manager.removeUpdates(fixes)
+            manager.unregisterGnssStatusCallback(status)
+        }
+    }.flowOn(Dispatchers.Main)
+
+    /** The receiver's fixes that others ask for; before Android 12 every provider's. Costs no power. */
+    @SuppressLint("MissingPermission")
+    private fun hearPassively(manager: LocationManager, listener: LocationListenerCompat) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val request = LocationRequest.Builder(LocationRequest.PASSIVE_INTERVAL).setMinUpdateIntervalMillis(0).build()
+            manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, request, ContextCompat.getMainExecutor(context), listener)
+        } else {
+            manager.requestLocationUpdates(LocationManager.PASSIVE_PROVIDER, 0L, 0f, listener, Looper.getMainLooper())
+        }
+    }
 
     /**
      * Location listeners for [source]. GNSS: Android's fused provider where available (and GNSS-only wasn't requested),
@@ -236,15 +303,11 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
             if (guard.clockProven && !prefs.getBoolean(CLOCK_PROVEN, false)) prefs.edit().putBoolean(CLOCK_PROVEN, true).apply()
         }
 
-        /** Passive: costs no power, the receiver runs for others. */
         private fun hearBehind(on: Boolean) {
             if (on == hearsBehind || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
             hearsBehind = on
             if (!on) return manager.removeUpdates(behind)
-            runCatching {
-                val request = LocationRequest.Builder(LocationRequest.PASSIVE_INTERVAL).setMinUpdateIntervalMillis(0).build()
-                manager.requestLocationUpdates(LocationManager.GPS_PROVIDER, request, ContextCompat.getMainExecutor(context), behind)
-            }
+            runCatching { hearPassively(manager, behind) }
         }
 
         private fun ask(provider: String, everyMs: Long, listener: LocationListenerCompat) {
@@ -379,6 +442,8 @@ class PhonePlace(private val context: Context, private val guarded: StateFlow<Bo
         const val HEARD_KEPT_MS = 600_000L
 
         const val LOCATE_EVERY_MS = 1_000L
+
+        const val SKY_CHECK_MS = 1_000L
 
         /** Spoof state is forgotten after nobody listened for this long. */
         const val FORGET_MS = 300_000L

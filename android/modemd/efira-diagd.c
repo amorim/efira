@@ -61,7 +61,7 @@
 #include "efira_socket.h"
 
 /* The app checks the version and replaces a helper of another build with its own. */
-#define HELPER_VERSION "efira-147"
+#define HELPER_VERSION "efira-151"
 /* The socket name; "-name <abstract name>" overrides it, so two helper builds can run on one phone. */
 static const char *socket_name = "efira_diag";
 #define WATCHDOG_MS 15000             /* the app asks about once a second; after this much silence the helper exits */
@@ -528,6 +528,7 @@ static int nr_serving_log(uint16_t code) {
 /* Dispatches a log to its reader by kind. */
 static void read_log(uint16_t code, int sub, const uint8_t *ptr, const uint8_t *payload, int size) {
     if (nr_serving_log(code)) S->nr_heard_at = S->last_log;
+    if (nr_mac_log(code)) S->nr_mac_at = S->last_log;
     if (code == 0x156E) modem_sip_seen = 1;
     if (l3_code(code)) {
         if (nas_keep(code, sub, payload, size)) l3_keep(code, sub, payload, size);
@@ -582,6 +583,7 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
         stream_keep(0x10, sub, ptr, len);
         return;
     }
+    if (!scg) sub = nr_log_sim(code, sub, payload, size);
     sim_select(sub - 1);
     /* Once the modem names logs' SIMs, a log without the header is not taken as a sign of the modem: the raw stream's
      * ranges also bring other processors' logs (0x19DA at 400/s on a Snapdragon 750G), which go on while
@@ -589,7 +591,8 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
     if (tagged) tags_seen = 1;
     if (tagged || !tags_seen) S->last_log = heard_ms = now_ms();
     n_logs++;
-    /* The raw stream and the samples keep the original subscription, so a secondary group's log stays distinct. */
+    /* The raw stream and the samples keep the original subscription, so a secondary group's log stays distinct, and one
+     * given to another SIM (nr_log_sim) is as the modem sent it. */
     stream_keep(0x10, given, ptr, len);               /* the raw stream, while the app asks for it */
     raw_keep(code, given, payload, size);             /* as it came, subscription byte included */
     if (twin) {                                       /* from here on, the base log */

@@ -63,6 +63,7 @@ import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.offset
 import com.efira.app.ui.components.pressTint
 import androidx.compose.runtime.SideEffect
@@ -171,11 +172,12 @@ internal fun TitleLines(title: @Composable () -> Unit, line: @Composable () -> U
 private val TITLE_LINE_STEP = 17.sp
 
 /**
- * A title's subtitle: [text], shortened when the line is full, then [voice] (VoLTE, VoNR…) whole. The voice part
- * fades in and out of its place and its width eases, so the line does not jump when the registration changes.
+ * A title's subtitle: [text], shortened when the line is full, then [voice] (VoLTE, VoNR…) whole and a mark while
+ * [gpsLost] ([com.efira.app.modem.PhonePlace.skyLost]). The last two fade in and out of their place and their width
+ * eases, so the line does not jump when they change.
  */
 @Composable
-internal fun SubtitleWithVoice(text: String, voice: String?, style: androidx.compose.ui.text.TextStyle, color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
+internal fun SubtitleWithVoice(text: String, voice: String?, gpsLost: Boolean, style: androidx.compose.ui.text.TextStyle, color: androidx.compose.ui.graphics.Color, modifier: Modifier = Modifier) {
     Row(modifier) {
         Text(text, Modifier.weight(1f, fill = false), style = style, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
         androidx.compose.animation.AnimatedContent(
@@ -188,6 +190,14 @@ internal fun SubtitleWithVoice(text: String, voice: String?, style: androidx.com
         ) { shown ->
             if (shown != null) Text(if (text.isEmpty()) shown else " · $shown", style = style, color = color, maxLines = 1)
         }
+        AnimatedVisibility(gpsLost, Modifier.align(Alignment.CenterVertically), enter = MarkEnter, exit = MarkExit) {
+            AppIcon(
+                R.drawable.ic_gps_off, Modifier.padding(start = 5.dp), tint = appColors.amber,
+                // With the text, so the font scale keeps it within the line.
+                size = with(LocalDensity.current) { (style.fontSize * 1.1f).toDp() },
+                description = androidx.compose.ui.res.stringResource(R.string.modem_gps_lost),
+            )
+        }
     }
 }
 
@@ -198,13 +208,7 @@ internal fun SubtitleWithVoice(text: String, voice: String?, style: androidx.com
  */
 @Composable
 internal fun RowScope.SatelliteMark(shown: Boolean, size: androidx.compose.ui.unit.Dp) {
-    AnimatedVisibility(
-        shown,
-        enter = fadeIn(tween(VOICE_IN_MS, delayMillis = VOICE_OUT_MS / 2)) +
-            expandHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), expandFrom = Alignment.Start),
-        exit = fadeOut(tween(VOICE_OUT_MS)) +
-            shrinkHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), shrinkTowards = Alignment.Start),
-    ) {
+    AnimatedVisibility(shown, enter = MarkEnter, exit = MarkExit) {
         AppIcon(
             R.drawable.ic_satellite_network, Modifier.padding(end = size * 0.3f), tint = appColors.foreground, size = size,
             description = androidx.compose.ui.res.stringResource(R.string.modem_satellite),
@@ -216,6 +220,12 @@ internal fun RowScope.SatelliteMark(shown: Boolean, size: androidx.compose.ui.un
 private const val VOICE_IN_MS = 200
 private const val VOICE_OUT_MS = 140
 private const val VOICE_SIZE_MS = 240
+
+/** A mark in a title: it fades in as its room opens, in step with the voice part. */
+private val MarkEnter = fadeIn(tween(VOICE_IN_MS, delayMillis = VOICE_OUT_MS / 2)) +
+    expandHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), expandFrom = Alignment.Start)
+private val MarkExit = fadeOut(tween(VOICE_OUT_MS)) +
+    shrinkHorizontally(tween(VOICE_SIZE_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing), shrinkTowards = Alignment.Start)
 
 /**
  * SIM switch with a glass lens ([GlassLens]). [picked] and [onSim] are slots; a picked SIM missing from [sims] shows

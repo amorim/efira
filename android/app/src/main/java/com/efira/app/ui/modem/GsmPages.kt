@@ -52,7 +52,10 @@ private fun servingSelection(sim: ResolvedSim, info: GsmCellInfo?): GsmCellSelec
 
 /** The serving cell's camping and reselection parameters, and the GPRS timers. */
 @Composable
-internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?, signalled: Boolean = false, terms: Map<CoreDomain, NetworkTerms>? = null) {
+internal fun GsmConfigPage(
+    sim: ResolvedSim, info: GsmCellInfo?, signalled: Boolean = false, terms: Map<CoreDomain, NetworkTerms>? = null,
+    network: com.efira.app.modem.AndroidNetwork? = null,
+) {
     PageHeading("GSM Cell Config")
     val cell = sim.primary?.cell ?: return
     val selection = servingSelection(sim, info)
@@ -75,7 +78,7 @@ internal fun GsmConfigPage(sim: ResolvedSim, info: GsmCellInfo?, signalled: Bool
         )
         Spacer(Modifier.height(4.dp))
     }
-    if (signalled) CallAndDataCard(sim, Rat.GSM, terms, selection?.let { if (it.t3212 == 0) "deactivated" else "${it.t3212 * 6} min" })
+    if (signalled) CallAndDataCard(sim, Rat.GSM, terms, selection?.periodicUpdate, network)
     if (selection == null) Hint(stringResource(R.string.modem_gsm_broadcast_wait))
 }
 
@@ -356,16 +359,17 @@ internal fun GsmDedicatedPage(sim: ResolvedSim, info: GsmCellInfo?) {
         // Rates from the frames (0x5079); without them, the channel mode's codec.
         val speech = sim.sim.diag?.gsm?.speech
         val named = channel?.let { c -> c.mode?.let { codec(it, c.type) } }
-        // Else the frames' codec as the modem names it (MediaTek).
+        // Else the frames' codec as the modem names it (MediaTek), or a text screen.
         val spoken = sim.sim.diag?.speech
+        val told = sim.sim.diag?.gsm?.codec
         Facts(
-            "Speech Codec DL", speech?.let { speechRate(it, down = true) } ?: spoken?.down?.let(::kbpsNamed) ?: named,
-            "Speech Codec UL", speech?.let { speechRate(it, down = false) } ?: spoken?.up?.let(::kbpsNamed) ?: named,
+            "Speech Codec DL", speech?.let { speechRate(it, down = true) } ?: (spoken?.down ?: told)?.let(::kbpsNamed) ?: named,
+            "Speech Codec UL", speech?.let { speechRate(it, down = false) } ?: (spoken?.up ?: told)?.let(::kbpsNamed) ?: named,
         )
         Facts("Speech Quality DL", speech?.quality?.let { SPEECH_QUALITY.getOrNull(it) }, "Speech Quality UL", null)
         Spacer(Modifier.height(4.dp))
     }
-    if (channel == null) Hint(stringResource(R.string.modem_gsm_dedicated_none))
+    if (channel == null && sim.sim.diag?.gsm?.codec == null) Hint(stringResource(R.string.modem_gsm_dedicated_none))
 }
 
 /** A codec as the modem names it ("AMR-WB 12.65") for display ("AMR-WB/12.65 kbps"); one without a rate stays as is. */

@@ -218,6 +218,7 @@ int main(void) {
     write_stats(out, sizeof out, 2);
     check(1, "pcell", "true"); check(0, "pcell", "false");
     check(0, "cqi", "4"); check(0, "ri", "2");
+    check(0, "pmi", "[2,3,0,0,56]");                   /* rank 2, CSI-RS resource 3, report 0, i2 0, X1 0b111000 */
     check(0, "sinr", "8.95");                          /* RX[4] (8.95 dB) beats RX[0..3] */
     has(0, "\"sinr_rx\":[8.37,8.06,3.54,6.11,8.95,8.87]");
     check(0, "csinr", "12.58");

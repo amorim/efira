@@ -17,7 +17,7 @@ data class CellKey(val network: Int, val tech: CellTech, val id: Long)
 
 /**
  * Which eNB or gNB of which network, one place all the same; [gnbBits], of the 36 of an NCI, is 0 for an eNB. [part] tells
- * the masts of a node apart where a network gives several the same number ([NodeParts]).
+ * the masts of a node apart where a network gives several the same number ([NodeParts], [NodeSplit]).
  */
 data class NodeKey(val network: Int, val tech: CellTech, val node: Long, val gnbBits: Int, val part: Int = 0) {
     /** «1001-gnb24-1000»: also the name of its file in [com.efira.app.modem.SiteFinder]. */
@@ -70,6 +70,8 @@ class CollectedCell(
     val named: String? = null,
     /** [azimuth] is what the person says, not a file. */
     val turned: Boolean = false,
+    /** The part of its eNB or gNB it is, as the person has split it ([NodeSplit]); 0 for where the node stands. */
+    val split: Int = 0,
 ) {
     val key = CellKey((mcc.toIntOrNull() ?: 0) * 1000 + (mnc.toIntOrNull() ?: 0), tech, id)
 
@@ -78,7 +80,10 @@ class CollectedCell(
     /** eNB or gNB, and the cell within it. */
     val node: Long get() = id shr cellBits
     val cell: Long get() = id and ((1L shl cellBits) - 1)
-    val nodeKey: NodeKey get() = NodeKey(key.network, tech, node, if (tech == CellTech.NR) gnbBits else 0, NodeParts.of(key.network, tech, cell))
+    val nodeKey: NodeKey get() = if (split > 0) homeKey.copy(part = split) else homeKey
+
+    /** [nodeKey] as if the person had not split it. */
+    val homeKey: NodeKey get() = NodeKey(key.network, tech, node, if (tech == CellTech.NR) gnbBits else 0, NodeParts.of(key.network, tech, cell))
 
     val placed: Boolean get() = !lat.isNaN()
 
@@ -88,14 +93,17 @@ class CollectedCell(
     private fun with(
         area: Int = this.area, code: Int = this.code, channel: Int = this.channel, azimuth: Int = this.azimuth, site: String = this.site, lat: Double = this.lat, lon: Double = this.lon,
         first: LocalDate = this.first, last: LocalDate = this.last, accuracyM: Int = this.accuracyM, joined: String? = this.joined, named: String? = this.named,
-        turned: Boolean = this.turned,
-    ) = CollectedCell(tech, mcc, mnc, area, id, gnbBits, code, channel, azimuth, name, site, operator, address, lat, lon, first, last, accuracyM, description, joined, named, turned)
+        turned: Boolean = this.turned, split: Int = this.split,
+    ) = CollectedCell(tech, mcc, mnc, area, id, gnbBits, code, channel, azimuth, name, site, operator, address, lat, lon, first, last, accuracyM, description, joined, named, turned, split)
+
+    /** Of another part of its node, still called as before. */
+    fun inPart(split: Int) = with(split = split)
 
     fun at(first: LocalDate = this.first, last: LocalDate = this.last) = with(first = first, last = last)
 
     fun placedAt(lat: Double, lon: Double, accuracyM: Int, joined: String? = this.joined) = with(lat = lat, lon = lon, accuracyM = accuracyM, joined = joined)
 
-    /** The person says its antenna looks towards [azimuth], degrees; −1 takes that back. */
+    /** The person says its antenna looks towards [azimuth], degrees or [FileCell.ALL_ROUND]; −1 takes that back. */
     fun aimed(azimuth: Int) = with(azimuth = azimuth, turned = azimuth >= 0)
 
     /** With what the person has said of the azimuth of [was], this very cell, unless a file has it. */
@@ -111,7 +119,7 @@ class CollectedCell(
     fun heardAs(met: RadioCell) = with(area = met.tac ?: area, code = met.pci ?: code, channel = met.arfcn ?: channel)
 
     /** What the person has said of [was], this very cell from before the length of its gNB's number was learned, and its place. */
-    fun after(was: CollectedCell) = turnedAs(was).with(site = was.named ?: site, lat = was.lat, lon = was.lon, accuracyM = was.accuracyM, named = was.named)
+    fun after(was: CollectedCell) = turnedAs(was).with(site = was.named ?: site, lat = was.lat, lon = was.lon, accuracyM = was.accuracyM, named = was.named, split = was.split)
 
     /** This cell on the site of [other], of the same eNB or gNB; if [other] is this very cell, with its azimuth and name. */
     fun beside(other: CollectedCell): CollectedCell {
@@ -119,7 +127,7 @@ class CollectedCell(
         return CollectedCell(
             tech, mcc, mnc, area, id, gnbBits, code, channel, if (same) other.azimuth else azimuth, if (same) other.name else name,
             other.site, other.operator, other.address, other.lat, other.lon, first, last, other.accuracyM, other.description, other.joined, other.named,
-            if (same) other.turned else turned,
+            if (same) other.turned else turned, other.split,
         )
     }
 
@@ -127,12 +135,12 @@ class CollectedCell(
     fun on(site: FileSite, joined: String? = null) =
         CollectedCell(
             tech, mcc, mnc, area, id, gnbBits, code, channel, azimuth, name, site.name, site.network.operator, site.address, site.lat, site.lon, first, last, site.accuracyM,
-            site.description, joined, named, turned,
+            site.description, joined, named, turned, split,
         )
 
     /** This cell on a site of its own, by [named] or its number, at the same place and on its mast alone. */
     fun alone() =
-        CollectedCell(tech, mcc, mnc, area, id, gnbBits, code, channel, azimuth, name, named ?: nameOf(nodeKey), null, null, lat, lon, first, last, accuracyM, named = named, turned = turned)
+        CollectedCell(tech, mcc, mnc, area, id, gnbBits, code, channel, azimuth, name, named ?: nameOf(nodeKey), null, null, lat, lon, first, last, accuracyM, named = named, turned = turned, split = split)
 
     /**
      * This cell with its site's place by [found], if that tells something: a first place, good enough for the map, another
@@ -150,7 +158,7 @@ class CollectedCell(
     fun saysAs(other: CollectedCell): Boolean =
         key == other.key && area == other.area && code == other.code && channel == other.channel && gnbBits == other.gnbBits && azimuth == other.azimuth &&
             name == other.name && site == other.site && operator == other.operator && address == other.address && description == other.description &&
-            accuracyM == other.accuracyM && joined == other.joined && named == other.named && turned == other.turned &&
+            accuracyM == other.accuracyM && joined == other.joined && named == other.named && turned == other.turned && split == other.split &&
             (placed == other.placed && (!placed || abs(lat - other.lat) < WRITTEN && abs(lon - other.lon) < WRITTEN))
 
     internal companion object {
@@ -159,9 +167,9 @@ class CollectedCell(
         private const val NOTICED_M = 25.0
         fun degrees(value: Double): String = if (value.isNaN()) "" else String.format(Locale.ROOT, "%.6f", value)
 
-        /** What a site no file has is called without a name: «eNB 1000», «eNB 2000 (7–12)», «gNB 3000». */
-        fun nameOf(node: NodeKey): String =
-            if (node.tech == CellTech.NR) "gNB ${node.node}" else "eNB ${node.node}" + if (node.part > 0) " (${NodeParts.cells(node.part)})" else ""
+        /** What a site no file has is called without a name: «eNB 1000», «eNB 2000 (7–12)», «gNB 3000», «gNB 3000 #2» for what was split off first. */
+        fun nameOf(node: NodeKey): String = (if (node.tech == CellTech.NR) "gNB ${node.node}" else "eNB ${node.node}") +
+            if (node.part >= NodeSplit.FIRST) " #${node.part - NodeSplit.FIRST + 2}" else if (node.part > 0) " (${NodeParts.cells(node.part)})" else ""
 
         /** [met], an LTE or NR cell whose site no file has and that stands nobody knows where yet; null if it is not whole. */
         fun ofItsOwnSite(met: RadioCell, gnbBits: Int, day: LocalDate): CollectedCell? {
@@ -186,13 +194,14 @@ object CollectedCells {
     private const val JOINED = "joined"
     private const val NAMED = "named"
     private const val TURNED = "azimuth_by_hand"
+    private const val SPLIT = "split"
 
     /**
      * [status]: «new», «changed» or «known» against the files; it is for who reads the file, [read] leaves it, as it does
-     * what [details] has. [joins]: with [CollectedCell.joined], [CollectedCell.named] and [CollectedCell.turned], for the app's own copy.
+     * what [details] has. [joins]: with [CollectedCell.joined], [CollectedCell.named], [CollectedCell.turned] and [CollectedCell.split], for the app's own copy.
      */
     fun write(out: Appendable, cells: Collection<CollectedCell>, joins: Boolean = false, details: (CellKey) -> CellDetails? = { null }, status: (CollectedCell) -> String) {
-        out.append((if (joins) COLUMNS + JOINED + NAMED + TURNED else COLUMNS).joinToString(";")).append('\n')
+        out.append((if (joins) COLUMNS + JOINED + NAMED + TURNED + SPLIT else COLUMNS).joinToString(";")).append('\n')
         for (cell in cells) {
             val more = details(cell.key)
             val fields = listOf(
@@ -200,9 +209,9 @@ object CollectedCells {
                 CollectedCell.degrees(cell.lat), CollectedCell.degrees(cell.lon),
                 if (cell.accuracyM > 0) cell.accuracyM.toString() else "",
                 shown(cell.area), cell.node.toString(), cell.cell.toString(), if (cell.tech == CellTech.NR) cell.gnbBits.toString() else "", shown(cell.code),
-                shown(cell.channel), CellFileParser.bandOf(cell.tech, cell.channel).orEmpty(), shown(cell.azimuth), cell.name,
+                shown(cell.channel), CellFileParser.bandOf(cell.tech, cell.channel).orEmpty(), CellFileParser.azimuthText(cell.azimuth), cell.name,
                 more?.widthKhz?.takeIf { it >= 0 }?.let(CellDetails::megahertz).orEmpty(), shown(more?.portCount ?: -1), shown(if (cell.azimuth >= 0) -1 else more?.azimuth ?: -1), status(cell), cell.first.toString(), cell.last.toString(),
-            ) + if (joins) listOf(cell.joined.orEmpty(), cell.named.orEmpty(), if (cell.turned) "1" else "") else emptyList()
+            ) + if (joins) listOf(cell.joined.orEmpty(), cell.named.orEmpty(), if (cell.turned) "1" else "", if (cell.split > 0) cell.split.toString() else "") else emptyList()
             out.append(fields.joinToString(";", transform = ::quoted)).append('\n')
         }
     }
@@ -224,11 +233,11 @@ object CollectedCells {
             val lon = text("lon").toDoubleOrNull()
             CollectedCell(
                 tech, text("mcc"), text("mnc"), number("area"), (node shl if (tech == CellTech.NR) 36 - bits else 8) or cell, bits,
-                number("code"), number("channel"), number("azimuth"), text("name"), text("site"), text("operator").ifEmpty { null }, text("address").ifEmpty { null },
+                number("code"), number("channel"), CellFileParser.azimuthOf(text("azimuth")), text("name"), text("site"), text("operator").ifEmpty { null }, text("address").ifEmpty { null },
                 if (lon == null) Double.NaN else lat ?: Double.NaN, if (lat == null) Double.NaN else lon ?: Double.NaN,
                 day(text("first_seen")) ?: return@mapNotNull null, day(text("last_seen")) ?: return@mapNotNull null,
                 accuracyM = number("accuracy").coerceAtLeast(0), description = text("description").ifEmpty { null },
-                joined = text(JOINED).ifEmpty { null }, named = text(NAMED).ifEmpty { null }, turned = text(TURNED) == "1",
+                joined = text(JOINED).ifEmpty { null }, named = text(NAMED).ifEmpty { null }, turned = text(TURNED) == "1", split = number(SPLIT).let { if (it >= NodeSplit.FIRST) it else 0 },
             )
         }.toList()
     }
@@ -242,19 +251,25 @@ object CollectedCells {
      * [gnbBits] is for a cell of a site that no file has: how long its network's gNB ids are.
      */
     fun after(collected: Map<CellKey, CollectedCell>, cell: RadioCell, day: LocalDate, lacks: FileCellIndex.Lacking, gnbBits: Int): Map<CellKey, CollectedCell> = when (lacks) {
-        is FileCellIndex.Lacking.Cell -> with(collected, lacks.cell, day)
-        FileCellIndex.Lacking.Site -> CollectedCell.ofItsOwnSite(cell, gnbBits, day)?.let { here ->
-            // Its site may be known by now, by this cell or by another; or the cell's place alone, from before the length
-            // of its gNB was learned.
-            val was = collected[here.key]
-            val known = was?.takeIf { it.nodeKey == here.nodeKey } ?: collected.values.firstOrNull { it.nodeKey == here.nodeKey }
-            with(collected, if (known != null) here.beside(known).let { if (was != null) it.turnedAs(was) else it } else if (was != null) here.after(was) else here, day)
-        } ?: collected
+        // A file's site of its node is not where a cell of a split one stands.
+        is FileCellIndex.Lacking.Cell -> (if (lacks.known) null else onItsOwn(collected, cell, day, lacks.cell.gnbBits)?.takeIf { it.split > 0 }).let { with(collected, it ?: lacks.cell, day) }
+        FileCellIndex.Lacking.Site -> onItsOwn(collected, cell, day, gnbBits)?.let { with(collected, it, day) } ?: collected
         // The cell is as the file has it again. An azimuth goes only once the file has one, as the index says.
         FileCellIndex.Lacking.Nothing -> keyOf(cell)?.let(collected::get)?.takeIf { it.last <= day }?.let { was ->
             if (!was.turned) collected - was.key else with(collected, was.heardAs(cell), day)
         } ?: collected
         FileCellIndex.Lacking.Unclear -> collected
+    }
+
+    /** [cell] on a site that no file has, with what is known of that. */
+    private fun onItsOwn(collected: Map<CellKey, CollectedCell>, cell: RadioCell, day: LocalDate, gnbBits: Int): CollectedCell? {
+        val met = CollectedCell.ofItsOwnSite(cell, gnbBits, day) ?: return null
+        // Its site may be known by now, by this cell or by another; or the cell's place alone, from before the length of its
+        // gNB was learned.
+        val was = collected[met.key]
+        val here = met.inPart(was?.split ?: NodeSplit.partOf(met, collected.values)).called(null)
+        val known = was?.takeIf { it.nodeKey == here.nodeKey } ?: collected.values.firstOrNull { it.nodeKey == here.nodeKey }
+        return if (known != null) here.beside(known).let { if (was != null) it.turnedAs(was) else it } else if (was != null) here.after(was) else here
     }
 
     /** An older log does not undo what is known from a later day. */

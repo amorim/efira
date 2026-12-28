@@ -21,7 +21,7 @@ class HeardCell(
         /** The cell from [sib1Log] (0xB0C0), with bandwidth from [mibLog] (0xB0C1) if the MIB is the same cell's. */
         fun of(sib1Log: ByteArray?, mibLog: ByteArray?): HeardCell? {
             val (frame, cell) = sib1(sib1Log ?: return null) ?: return null
-            val mib = mibLog?.let(L3::mibLog)?.takeIf { it.pci == frame.pci && it.earfcn == frame.arfcn }
+            val mib = mibLog?.let(L3::mibLog)?.takeIf { it.pci == frame.pci && sameLteCarrier(it.earfcn, frame.arfcn) }
             return HeardCell(frame.pci, frame.arfcn, cell.cellId, cell.tac, mib?.prbs?.let(::mhz), cell.network)
         }
 

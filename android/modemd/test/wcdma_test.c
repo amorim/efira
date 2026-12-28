@@ -259,6 +259,7 @@ int main(void) {
     uint8_t pn8[14 + 11 + 52] = { 0 };
     pn8[0] = 8; pn8[1] = 1; pn8[2] = 1;
     put16(pn8 + 3, (uint16_t)(int16_t)-310);
+    put16(pn8 + 5, (uint16_t)(int16_t)-402);
     put16(pn8 + 8, 10687);
     pn8[12] = 1;
     pn8[14 + 0] = 31; pn8[14 + 1] = 0; pn8[14 + 2] = 0;
@@ -274,6 +275,106 @@ int main(void) {
     expect("new aset psc 99", out, "[10687,99,");
     expect("downgraded psc 34", out, ",2]]");
     forbid("stale aset psc 34", out, "[10687,34,-92.4,-6.6,0]");
+
+    /* 5. 0x4127 with the PSC as it is (SM8350): 110, not 110 >> 4, so the measured active set confirms the cell. */
+    test_ms += WCDMA_HOLD_MS + 1000;
+    put16(cid + 16, 110);
+    feed_bin(1, 0x4127, cid, sizeof cid);
+    put16(pn8 + 14 + 6, (uint16_t)(110 << 4)); pn8[14 + 10] = 0;
+    feed_bin(1, 0x4179, pn8, sizeof pn8);
+    write_stats(out, sizeof out, 1);
+    expect("plain psc", out, "\"cell\":{\"dl\":10687,\"psc\":110,\"ul\":9737,\"cid\":1048577");
+    forbid("shifted psc", out, "[10687,6,");
+
+    /* A multiple of 16 below 512 says nothing itself: the measured cell settles it, and nothing is claimed without one. */
+    static const struct { int raw, measured; const char *cell; } FORMS[] = {
+        { 48, 3, "\"cell\":{\"dl\":10687,\"psc\":3," }, { 48, 48, "\"cell\":{\"dl\":10687,\"psc\":48," }, { 48, 200, NULL },
+    };
+    for (size_t i = 0; i < sizeof FORMS / sizeof FORMS[0]; i++) {
+        test_ms += WCDMA_HOLD_MS + 1000;
+        write_stats(out, sizeof out, 1);
+        memset(wcdma_s[0].cells, 0, sizeof wcdma_s[0].cells);
+        wcdma_psc_shift = -1;
+        put16(cid + 16, (uint16_t)FORMS[i].raw);
+        feed_bin(1, 0x4127, cid, sizeof cid);
+        put16(pn8 + 14 + 6, (uint16_t)(FORMS[i].measured << 4));
+        feed_bin(1, 0x4179, pn8, sizeof pn8);
+        write_stats(out, sizeof out, 1);
+        if (FORMS[i].cell) expect("psc form", out, FORMS[i].cell);
+        else forbid("psc form unknown", out, "\"cell\":{");
+    }
+
+    /* 6. A cell's level is the window's mean: -92.4 dBm at -85.8, 6 dB less at -91.8. */
+    test_ms += WCDMA_HOLD_MS + 1000;
+    write_stats(out, sizeof out, 1);
+    put16(cid + 16, 110);
+    feed_bin(1, 0x4127, cid, sizeof cid);
+    put16(pn8 + 14 + 6, (uint16_t)(110 << 4));
+    feed_bin(1, 0x4179, pn8, sizeof pn8);
+    put16(pn8 + 3, (uint16_t)(int16_t)-370);
+    feed_bin(1, 0x4179, pn8, sizeof pn8);
+    put16(pn8 + 3, (uint16_t)(int16_t)-310);
+    write_stats(out, sizeof out, 1);
+    expect("mean level", out, "[10687,110,-95.4,-6.6,0]");
+    /* A window without a search keeps the last one's. */
+    test_ms += 1000;
+    write_stats(out, sizeof out, 1);
+    expect("held level", out, "[10687,110,-95.4,-6.6,0]");
+
+    /* 7. CQI is the reported one (0x421C v4: 29), not the estimate of 0x4222 v15 (549 / 16). */
+    uint8_t up4[5 + 20] = { 0 };
+    up4[0] = 4; up4[1] = 1;
+    up4[5 + 2] = (uint8_t)((1 << 1) | ((29 & 7) << 5)); up4[5 + 3] = (uint8_t)(29 >> 3);
+    up4[5 + 2 + 4] = 2;
+    feed_bin(1, 0x421C, up4, sizeof up4);
+    uint8_t one[6 + 41] = { 0 };
+    one[0] = 15; one[1] = 1; one[5] = (uint8_t)(14 << 3);
+    one[6 + 2] = (uint8_t)((1 << 5) | (1 << 6)); one[6 + 4] = (uint8_t)(14 << 4); one[6 + 6] = 1;
+    put16(one + 6 + 8, 8592);
+    put16(one + 6 + 37, (uint16_t)(549 << 1));
+    feed_bin(1, 0x4222, one, sizeof one);
+    /* Of four blocks of one HARQ process two are new, one of them failed; the repeats are not first transmissions. */
+    static const struct { int fresh, pass; } BLOCKS[] = { { 1, 1 }, { 1, 0 }, { 0, 0 }, { 0, 1 } };
+    for (int i = 1; i < 4; i++) {
+        one[6 + 2] = (uint8_t)((1 << 5) | (BLOCKS[i].pass << 6)); one[6 + 6] = (uint8_t)BLOCKS[i].fresh;
+        feed_bin(1, 0x4222, one, sizeof one);
+    }
+    /* E-HICH of three TTIs sent (ACK, ACK, NACK) and five not sent, which the log marks NACK. */
+    uint8_t hich[6 + 8 * 9] = { 0 };
+    hich[0] = 4; hich[2] = 8;
+    for (int i = 0; i < 8; i++) hich[6 + 9 * i] = i < 2 ? 0x0D : i == 2 ? 0x0E : 0x1E;
+    feed_bin(1, 0x4344, hich, sizeof hich);
+    feed_bin(1, 0x4125, rrc, 1);
+    feed_bin(1, 0x4023, pc, sizeof pc);
+    feed_bin(1, 0x4176, agc, sizeof agc);
+    write_stats(out, sizeof out, 1);
+    expect("first transmissions", out, "\"bler\":50.00,\"ibler\":50.00");
+    expect("reported cqi", out, "\"cqi\":29.0,\"codes\":14.0");
+    forbid("estimated cqi", out, "\"cqi\":2.3");
+    expect("hich of sent TTIs", out, "\"dtx\":62.5,");
+    expect("hich of sent TTIs", out, "\"ack\":66.7,\"nack\":33.3");
+    expect("connected", out, "\"tx\":24.0,\"sir\":11.89");
+
+    /* 8. Released: the last window's power, SIR and power control go with the connection, the carrier's RSSI stays. */
+    feed_bin(1, 0x4023, pc, sizeof pc);
+    feed_bin(1, 0x4176, agc, sizeof agc);
+    uint8_t idle[1] = { 0 };
+    feed_bin(1, 0x4125, idle, 1);
+    write_stats(out, sizeof out, 1);
+    expect("idle", out, "\"rrc\":\"IDLE\",\"rssi\":-85.8");
+    forbid("idle tx", out, "\"tx\":");
+    forbid("idle sir", out, "\"sir\":");
+    forbid("idle tpc", out, "\"tpc_ul\":");
+    forbid("idle hspa", out, "\"hsupa\":");
+
+    /* 9. The search moves to another channel before 0x4127 names the cell: the old one leaves the active set, and its
+     * identity is not given to the new one. */
+    test_ms += 200;
+    put16(pn8 + 8, 10712); put16(pn8 + 14 + 6, (uint16_t)(389 << 4));
+    feed_bin(1, 0x4179, pn8, sizeof pn8);
+    write_stats(out, sizeof out, 1);
+    expect("new serving cell", out, "\"cells\":[[10712,389,-92.4,-6.6,0],[10687,110,-95.4,-6.6,2]");
+    forbid("old identity", out, "\"cell\":{");
 
     if (failed) return 1;
     puts("wcdma_test: OK");

@@ -121,6 +121,11 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     /** Whether the map shows where the sites' antennas look. */
     val azimuths: StateFlow<Boolean> = petalsOn
 
+    private val petalsStrength = MutableStateFlow(PetalStrength.entries.firstOrNull { it.name == prefs.getString("azimuths_strength", null) } ?: PetalStrength.CLEAR)
+
+    /** How much they stand out there. */
+    val azimuthStrength: StateFlow<PetalStrength> = petalsStrength
+
     init {
         NetworkLooks.choose(NetworkLooks.read(prefs.getString(LOOKS, null)))
         scope.launch(Dispatchers.IO) {
@@ -257,15 +262,17 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     /** Calls the mast of the collected eNBs and gNBs [nodes], which no file has, [name]; blank for their numbers again. */
     fun setName(nodes: Set<NodeKey>, name: String) = found.update { MastJoin.named(it, nodes, name) }
 
-    /** The antennas of the collected cells [keys] look towards [azimuth], degrees, as the person says; −1 for what the phone works out itself. */
-    fun setAzimuth(keys: Set<CellKey>, azimuth: Int) = found.update { cells -> cells + keys.mapNotNull { key -> cells[key]?.let { key to it.aimed(azimuth) } } }
+    /** Where the antennas of collected cells look as the person says, degrees or [FileCell.ALL_ROUND]; −1 for what the phone works out itself. */
+    fun setAzimuths(azimuths: Map<CellKey, Int>) = found.update { cells -> cells + azimuths.mapNotNull { (key, azimuth) -> cells[key]?.let { key to it.aimed(azimuth) } } }
 
     /** Puts the collected eNBs and gNBs [nodes] on one mast with [near]'s, until they are taken [apart]. */
     fun join(nodes: Set<NodeKey>, near: MastJoin.Near) {
         seen.trySend {
             // Where the phone was on any of them tells of the one mast.
             val place = if (near.nodes.isEmpty()) null else runCatching { finder.place(nodes + near.nodes) }.getOrNull()
+            val before = found.value
             found.update { if (near.nodes.isEmpty()) MastJoin.onFile(it, nodes, near.site) else MastJoin.join(it, nodes, near.nodes, place) }
+            follow(before, found.value)
             aimAll(nodes + near.nodes)
         }
     }
@@ -280,15 +287,45 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
         }
     }
 
+    /** Puts the cells [keys] of a mast, some of its eNBs' and gNBs', on a mast of their own where the person says ([NodeSplit]). */
+    fun split(keys: Set<CellKey>, lat: Double, lon: Double) = rearrange { NodeSplit.split(it, keys, lat, lon) }
+
+    /** The parts [nodes] of eNBs and gNBs at their other cells again. */
+    fun unsplit(nodes: Set<NodeKey>) = rearrange { NodeSplit.whole(it, nodes) }
+
+    /** Gives cells to other parts of their nodes, with where the phone was on them, and places both anew. */
+    private fun rearrange(change: (Map<CellKey, CollectedCell>) -> Map<CellKey, CollectedCell>) {
+        // At once, for the map; the rest is the reader's.
+        var before = emptyMap<CellKey, CollectedCell>()
+        found.update {
+            before = it
+            change(it)
+        }
+        val after = found.value
+        seen.trySend { follow(before, after) }
+    }
+
+    private fun follow(before: Map<CellKey, CollectedCell>, after: Map<CellKey, CollectedCell>) {
+        val moved = after.values.filter { cell -> before[cell.key].let { it != null && it.nodeKey != cell.nodeKey } }
+        for ((way, cells) in moved.groupBy { before.getValue(it.key).nodeKey to it.nodeKey }) finder.move(way.first, way.second, cells.mapTo(HashSet()) { it.id })
+        val nodes = moved.flatMapTo(LinkedHashSet()) { listOf(before.getValue(it.key).nodeKey, it.nodeKey) }
+        for (mast in nodes.map { MastJoin.with(found.value.values, it) }.distinct()) {
+            val place = runCatching { finder.place(mast) }.getOrNull() ?: continue
+            found.update { cells -> cells + cells.values.filter { it.nodeKey in mast && !it.exact }.mapNotNull { was -> was.foundAt(place)?.let { was.key to it } } }
+        }
+        tidy()
+        aim(after.keys.filter { key -> before[key].let { it != null && (it.lat != after.getValue(key).lat || it.lon != after.getValue(key).lon) } })
+    }
+
     /** Takes the site with [nodes] off the map while it is being put in its place; none for none. */
     fun setAside(nodes: Set<NodeKey>) {
         aside.value = nodes
     }
 
-    /** Where the site may stand, however little is known; null for nothing at all. */
-    suspend fun guess(node: NodeKey): com.efira.app.modem.WorkedOutPlace? {
+    /** Where the site may stand, or [cells] of it alone, however little is known; null for nothing at all. */
+    suspend fun guess(node: NodeKey, cells: Set<Long>? = null): com.efira.app.modem.WorkedOutPlace? {
         val answer = CompletableDeferred<com.efira.app.modem.WorkedOutPlace?>()
-        seen.trySend { answer.complete(runCatching { finder.place(node) }.getOrNull()) }
+        seen.trySend { answer.complete(runCatching { finder.place(node, cells) }.getOrNull()) }
         return answer.await()
     }
 
@@ -313,8 +350,8 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
         }
     }
 
-    /** Leaves where the phone was only for the sites still to be found, and those that may be again ([apart]). */
-    private fun tidy() = finder.keep(found.value.values.filter { !it.exact || it.joined != null }.mapTo(HashSet()) { it.nodeKey })
+    /** Leaves where the phone was only for the sites still to be found, and those that may be again ([apart], [unsplit]). */
+    private fun tidy() = finder.keep(found.value.values.filter { !it.exact || it.joined != null || it.split > 0 }.mapTo(HashSet()) { it.nodeKey })
 
     /**
      * The collected cells as a file, the newest first; «changed» are those the files have with another PCI, channel or TAC,
@@ -545,6 +582,11 @@ class CellFiles(private val context: Context, private val scope: CoroutineScope)
     fun setAzimuths(on: Boolean) {
         petalsOn.value = on
         prefs.edit().putBoolean("azimuths", on).apply()
+    }
+
+    fun setAzimuthStrength(strength: PetalStrength) {
+        petalsStrength.value = strength
+        prefs.edit().putString("azimuths_strength", strength.name).apply()
     }
 
     fun setHidden(keys: Set<String>) {

@@ -298,6 +298,29 @@ class ModemLogTest {
         assertEquals(expected, back.map { it.at to it.snapshot.sims.single().primary!!.rsrp })
     }
 
+    /** While the modem names no SIM, the last reading that had one is told, live and from the file. */
+    @Test
+    fun aStopTellsTheLastReadingWithASim() {
+        val file = File(temp(), "stop.mlog")
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
+        fun read(at: Long) = live.addReading(Reading.Cells(snapshot(at, 51)))
+        fun stop(at: Long) = live.addReading(StoppedRecord(at, Blocked.NO_SIM), Reading.Stopped(Blocked.NO_SIM))
+        stop(1_000_000)
+        read(1_001_000)
+        read(1_002_000)
+        for (at in listOf(1_003_000L, 1_004_000L, 1_005_000L)) stop(at)
+        read(1_006_000)
+        stop(1_007_000)
+        live.close()
+        for (session in listOf(live, ModemSession.load(file, decoder))) {
+            assertNull(session.lastListedAt(1_000_500))
+            assertEquals(1_002_000L, session.lastListedAt(1_003_000))
+            assertEquals(1_002_000L, session.lastListedAt(1_005_500))
+            assertEquals(1_006_000L, session.lastListedAt(1_007_000))
+            assertEquals(1_002_000L, session.lastServedAt(0, 1_005_500))
+        }
+    }
+
     /** What the modem tells seconds late stands before what the app noted meanwhile. */
     @Test
     fun eventsToldLateStandInTheirTime() {
@@ -568,10 +591,10 @@ class ModemLogTest {
         val cell = com.efira.app.modem.VendorTracker.nrKey(311, 480, 0x4000)
         val processor = ModemProcessor(decoder)
         assertNull(processor.known().vendors)
-        val before = processor.onLogs(listOf(sib1(1_000_000)))
+        val before = processor.onLogs(listOf(sib1(1_000_000))).single()
         assertEquals(com.efira.app.modem.RanVendor.SAMSUNG, before.vendors!!.getValue(cell).vendor)
         // Read again, the cell changes nothing, so nothing is reported.
-        assertNull(processor.onLogs(listOf(sib1(1_001_000))).vendors)
+        assertNull(processor.onLogs(listOf(sib1(1_001_000))).single().vendors)
         val id = "NR/311-480/16384"
         val rules = before.rules!!.getValue(id)
         assertTrue(rules.selection && rules.minLevel!! in -140..-44)
@@ -596,12 +619,27 @@ class ModemLogTest {
             ),
         )
         val heard = com.efira.app.modem.qc.QcDecode.log(raw, com.efira.app.modem.qc.L3Stream()) as com.efira.app.modem.qc.L3Message
-        val (read, its) = ModemProcessor(decoder).onLogs(listOf(heard)).rules!!.entries.first()
+        val (read, its) = ModemProcessor(decoder).onLogs(listOf(heard)).single().rules!!.entries.first()
         other.addSignals(listOf(raw))
         assertNull(other.view(1_499_000).rules(read))
         assertEquals(its, other.view(1_500_000).rules(read))
         assertNull(other.latest().rules(id))
         other.close()
+    }
+
+    /** A modem's log read in batches hands over several seconds at once, with what Android told meanwhile among them. */
+    @Test
+    fun whatABatchTellsHoldsFromItsOwnTime() {
+        val file = File(temp(), "batch.mlog")
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), sdm)
+        val link = com.efira.app.modem.DataLink(id = 1, state = "CONNECTED", apn = "internet", name = null, iface = "ccmni0")
+        fun links(at: Long, apn: String) = com.efira.app.modem.qc.ShellLogs.links(at, at, 1, listOf(link.copy(apn = apn)))
+        live.addSignals(listOf(links(1_000_000, "first"), links(1_002_000, "second"), links(1_006_000, "third")))
+        live.close()
+        for (session in listOf(live, ModemSession.load(file, decoder))) {
+            fun apn(at: Long) = session.view(at).sessions[0]?.links?.single()?.apn
+            assertEquals(listOf(null, "first", "first", "second", "third"), listOf(999_999L, 1_000_000L, 1_001_999L, 1_005_999L, 1_006_000L).map(::apn))
+        }
     }
 
     /** Telephony tells each new log of its connections; the processor knew them from the log before. */

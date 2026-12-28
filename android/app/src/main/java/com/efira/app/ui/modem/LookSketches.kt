@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.util.lerp
+import com.efira.app.R
 import com.efira.app.core.CellsHead
 import com.efira.app.core.Highlight
 import com.efira.app.core.HighlightPlace
@@ -198,13 +199,15 @@ internal fun PagesSketch(look: ModemCustom, modifier: Modifier = Modifier) {
     val left = rememberGlide(look.namesSide == NamesSide.LEFT)
     val dense = rememberGlide(look.densePages)
     val voice = rememberGlide(look.titleVoice)
+    val gps = rememberGlide(look.titleGps)
+    val gpsOff = iconPaths(R.drawable.ic_gps_off)
     val steps = rememberGlide(look.chart.steps)
     val fill = rememberGlide(look.chart.fill)
     val scc = rememberSccGlide(look.sccInk)
     Sketch(modifier) {
         val wide = grown
         val half = (width - 2 * SKETCH_EDGE - lerp(6f, 7f, wide)) / 2
-        page(half, wide, left.value, dense.value, voice.value, scc[1])
+        page(half, wide, left.value, dense.value, voice.value, gps.value, gpsOff, scc[1])
         chart(width - SKETCH_EDGE - half, half, wide, steps.value, fill.value)
     }
 }
@@ -212,14 +215,17 @@ internal fun PagesSketch(look: ModemCustom, modifier: Modifier = Modifier) {
 /** The names' widths as shares of the matrix, the widest third. */
 private val NAMES = floatArrayOf(0.26f, 0.18f, 0.32f, 0.22f, 0.27f, 0.15f, 0.29f, 0.2f, 0.25f, 0.3f, 0.19f, 0.24f)
 
-private fun Pen.page(half: Float, wide: Float, left: Float, dense: Float, voice: Float, second: Color) {
+private fun Pen.page(half: Float, wide: Float, left: Float, dense: Float, voice: Float, gps: Float, gpsOff: IconPaths, second: Color) {
     val x = SKETCH_EDGE
     val small = lerp(7f, 8.5f, wide)
     val line = SKETCH_EDGE + lerp(14.5f, 20f, wide)
     text("LTE", x + 3f, SKETCH_EDGE + lerp(5f, 7f, wide), lerp(9.5f, 12.5f, wide), ink(0.95f), 700, Hang.START)
     val network = lerp(26f, 34f, wide)
     word(x + 3f, line, network, ink(0.3f))
-    faded(voice) { text("VoLTE", x + 3f + network + 4f, line, small, colors.mutedForeground, 600, Hang.START) }
+    val after = x + 3f + network + 4f
+    faded(voice) { text("VoLTE", after, line, small, colors.mutedForeground, 600, Hang.START) }
+    val mark = small + 1f
+    faded(gps) { icon(gpsOff, after + mark / 2 + (widthOf("VoLTE", small, 600) + 3f) * voice, line, mark, colors.amber) }
     val top = SKETCH_EDGE + lerp(21f, 28f, wide)
     card(top, height - SKETCH_EDGE - top, x, half)
     val inner = x + 6f

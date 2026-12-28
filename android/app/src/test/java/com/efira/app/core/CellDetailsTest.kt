@@ -42,11 +42,12 @@ class CellDetailsTest {
     fun theyAreWrittenAndReadBack() {
         val all = listOf(
             CellDetails(key, Prevailing(1_400, 7), null, -1, day),
-            CellDetails(CellKey(262_002, CellTech.NR, (46_499L shl 14) or 213), Prevailing(100_000, 120), Prevailing(32, 9), 243, day.minusDays(1)),
+            CellDetails(CellKey(262_002, CellTech.NR, (46_499L shl 14) or 213), Prevailing(100_000, 120), Prevailing(32, 9), 240, day.minusDays(1)),
         )
         val text = StringBuilder().also { CellDetails.write(it, all) }.toString()
         val back = CellDetails.read((text + "262002;LTE;12\n\n").lineSequence())
         assertEquals(all.map { it.key }, back.keys.toList())
+        assertEquals("an estimate kept to the degree", 130, CellDetails.read(sequenceOf("262002;LTE;12;;;;;127;2026-12-25")).values.single().azimuth)
         for (each in all) back.getValue(each.key).let { assertEquals(listOf(each.width, each.ports, each.azimuth, each.last), listOf(it.width, it.ports, it.azimuth, it.last)) }
     }
 

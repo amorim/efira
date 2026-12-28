@@ -38,30 +38,44 @@ class ShellPhone(val carriers: List<ShellCarrier>?, val links: List<DataLink>?, 
  * those define the aggregation and the radio's carriers only fill gaps: under load Shannon's carrier list sometimes
  * names a carrier that isn't aggregated (seen on an Exynos 5400 on Telekom). Beside an LTE anchor the list names at
  * most one NR cell (the NR leg's primary), never the leg's other carriers: those come from the radio only.
+ *
+ * Qualcomm's radio names no channel, and one site often has one PCI on all its bands: such carriers differ by width
+ * alone, and their order is not the cells'. A cell then takes a width only where nothing else fits: one it is known to
+ * have ([width], kHz), or the only one left. A Snapdragon that gives every SCell the serving cell's channel (SM8650) names
+ * none either: two aggregated carriers never share one.
  */
-internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?): SimRadio {
+internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?, width: (RadioCell) -> Int? = { null }): SimRadio {
     val serving = primary ?: return this
     if (carriers.isNullOrEmpty() || (serving.rat != Rat.LTE && serving.rat != Rat.NR)) return this
     val cells = cells.toMutableList()
     carriers.firstOrNull { it.primary && (it.rat ?: serving.rat) == serving.rat && (it.pci == null || serving.pci == null || it.pci == serving.pci) }?.let { own ->
         cells[cells.indexOf(serving)] = serving.copy(bandwidthKhz = serving.bandwidthKhz ?: own.bandwidthKhz, band = serving.band ?: own.band, arfcn = serving.arfcn ?: own.arfcn)
     }
+    val servedOn = setOfNotNull(serving.arfcn, carriers.firstOrNull { it.primary }?.arfcn)
     val listsLte = serving.rat == Rat.LTE && cells.any { it.role == CellRole.SECONDARY && it.rat == Rat.LTE }
     // Beside LTE Android can have the leg's levels alone, without its cell. Of several NR carriers nothing tells the leg's
     // primary: it is not always the first (Exynos 5400).
     val leg = if (serving.rat == Rat.LTE) carriers.singleOrNull { !it.primary && it.rat == Rat.NR }?.takeIf { it.pci != null } else null
+    // The one NR cell beside an LTE anchor is the leg even as a neighbour: Android's NR state can be a reading ahead of the radio's list.
+    val onlyNr = if (serving.rat == Rat.LTE) cells.indices.filter { cells[it].rat == Rat.NR }.singleOrNull() else null
     val taken = HashSet<Int>()
-    for (carrier in carriers) {
-        if (carrier.primary) continue
-        val rat = carrier.rat ?: serving.rat
+    val alike = LinkedHashMap<Triple<Rat, Int?, Int?>, AlikeCarriers>()
+    fun widthOf(index: Int): Int? = cells[index].bandwidthKhz ?: width(cells[index])
+    for (given in carriers) {
+        if (given.primary) continue
+        val rat = given.rat ?: serving.rat
+        val carrier = if (rat == Rat.LTE && serving.rat == Rat.LTE && given.arfcn in servedOn) given.copy(arfcn = null) else given
         val listed = rat == Rat.LTE && listsLte
-        val known = cells.indices.firstOrNull { index ->
+        val group = if (carrier.arfcn != null) null else alike.getOrPut(Triple(rat, carrier.pci, carrier.band), ::AlikeCarriers).also { it.widths += carrier.bandwidthKhz }
+        val fitting = cells.indices.filter { index ->
             val cell = cells[index]
             index !in taken && cell.role != CellRole.PRIMARY && (!listed || cell.role == CellRole.SECONDARY) && cell.rat == rat &&
                 carrier.pci != null && cell.pci == carrier.pci && sameCarrier(cell, carrier)
         }
-            // A carrier with only a width: match an unclaimed secondary cell from Android's list.
-            ?: if (carrier.pci == null) cells.indices.firstOrNull { it !in taken && cells[it].role == CellRole.SECONDARY && cells[it].rat == rat } else null
+        val known = (if (group == null || carrier.bandwidthKhz == null) fitting.firstOrNull()
+            else fitting.firstOrNull { widthOf(it) == carrier.bandwidthKhz } ?: fitting.firstOrNull { widthOf(it) == null })
+            // A carrier with only a width, or nothing: match an unclaimed secondary cell from Android's list, else its only NR cell.
+            ?: if (carrier.pci == null) cells.indices.firstOrNull { it !in taken && cells[it].role == CellRole.SECONDARY && cells[it].rat == rat } ?: onlyNr?.takeIf { rat == Rat.NR && it !in taken } else null
             ?: if (carrier === leg) cells.indices.firstOrNull { it !in taken && cells[it].role == CellRole.SECONDARY && cells[it].rat == Rat.NR && cells[it].pci == null && cells[it].arfcn == null } else null
         if (known != null) {
             val cell = cells[known]
@@ -69,13 +83,27 @@ internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?): SimRadio {
             val channel = carrier.arfcn?.takeIf { cell.rat != Rat.NR || cell.pci != null || carrier.pci == null || nrGscn(it) != null }
             cells[known] = cell.copy(
                 role = CellRole.SECONDARY, pci = cell.pci ?: carrier.pci, arfcn = cell.arfcn ?: channel, band = cell.band ?: carrier.band,
-                bandwidthKhz = cell.bandwidthKhz ?: carrier.bandwidthKhz,
+                bandwidthKhz = cell.bandwidthKhz ?: carrier.bandwidthKhz.takeIf { group == null },
             )
             taken += known
+            group?.cells?.add(known)
         } else if (!listed) {
             cells += RadioCell(rat = rat, role = CellRole.SECONDARY, pci = carrier.pci, arfcn = carrier.arfcn, band = carrier.band, bandwidthKhz = carrier.bandwidthKhz)
             taken += cells.lastIndex
+            group?.added?.add(cells.lastIndex)
         }
+    }
+    for (group in alike.values) {
+        val left = group.widths
+        val open = group.cells.filter { index ->
+            val own = widthOf(index)
+            if (own != null && left.remove(own)) cells[index] = cells[index].copy(bandwidthKhz = own)
+            own == null
+        }
+        val only = left.distinct().singleOrNull()
+        for (index in open) cells[index] = cells[index].copy(bandwidthKhz = only)
+        // Without a cell in doubt the rest are the added ones' own.
+        group.added.forEachIndexed { at, index -> cells[index] = cells[index].copy(bandwidthKhz = if (open.isEmpty()) left.getOrNull(at) else only) }
     }
     val secondary = cells.filter { it.role == CellRole.SECONDARY }
     val mode = when {
@@ -87,15 +115,68 @@ internal fun SimRadio.withCarriers(carriers: List<ShellCarrier>?): SimRadio {
     return copy(mode = mode, cells = cells.ordered(), carriers = null)
 }
 
+/** Carriers the radio gives no channel, of one PCI and band: the cells matched to them, those added, and all their widths. */
+private class AlikeCarriers {
+    val cells = ArrayList<Int>()
+    val added = ArrayList<Int>()
+    val widths = ArrayList<Int?>()
+}
+
 /**
- * True when the cell and the radio's carrier (same PCI) are one carrier: same channel, or channel unknown. Shannon
+ * Widths (kHz) of the LTE carriers a SIM was served on, by network and EARFCN: Android gives a cell's width only while it
+ * serves. An operator keeps one width on a channel. Just after a handover Android can still give the previous cell's, so
+ * a width counts once it has stood for [SETTLED_MS].
+ */
+class LteWidths {
+    private data class Channel(val mcc: String, val mnc: String, val earfcn: Int)
+    private class Served(val channel: Channel, val khz: Int, val since: Long)
+
+    private val known = HashMap<Channel, Int>()
+
+    /** By SIM slot. */
+    private val served = HashMap<Int, Served>()
+
+    /** Notes the serving cell's width in [sim] as Android read it at [now] (ms), before any carriers are merged in. */
+    @Synchronized
+    fun note(sim: SimRadio, now: Long) {
+        val channel = sim.primary?.let { channelOf(sim, it) }
+        val khz = sim.primary?.bandwidthKhz
+        if (channel == null || khz == null) {
+            served.remove(sim.slot)
+            return
+        }
+        val before = served[sim.slot]?.takeIf { it.channel == channel && it.khz == khz && now >= it.since }
+        if (before == null) served[sim.slot] = Served(channel, khz, now)
+        else if (now - before.since >= SETTLED_MS) known[channel] = khz
+    }
+
+    /** The width of [cell], of the network that serves [sim]; null if the SIM was not served on its channel yet. */
+    @Synchronized
+    fun of(sim: SimRadio, cell: RadioCell): Int? = channelOf(sim, cell)?.let { known[it] }
+
+    private fun channelOf(sim: SimRadio, cell: RadioCell): Channel? {
+        val serving = sim.primary ?: return null
+        if (cell.rat != Rat.LTE) return null
+        return Channel(serving.mcc ?: return null, serving.mnc ?: return null, cell.arfcn ?: return null)
+    }
+
+    private companion object {
+        /** Two readings of Android's cells, 1.5 s apart. */
+        const val SETTLED_MS = 3_000L
+    }
+}
+
+/**
+ * True when the cell and the radio's carrier (same PCI) are one carrier: same channel, or channel unknown and, in LTE,
+ * no other band (a Galaxy S26 Ultra names the band alone; NR names overlapping bands either way). Shannon
  * reports an NR carrier sometimes by its SSB channel, sometimes by the carrier centre (Exynos 5400: n78 641760 /
  * 643666), while Android's cell list has the SSB: an SSB inside the carrier's width and band belongs to it.
  */
 private fun sameCarrier(cell: RadioCell, carrier: ShellCarrier): Boolean {
     val ours = cell.arfcn
     val theirs = carrier.arfcn
-    if (ours == null || theirs == null || ours == theirs) return true
+    if (ours == null || theirs == null) return cell.rat != Rat.LTE || cell.band == null || carrier.band == null || cell.band == carrier.band
+    if (ours == theirs) return true
     if (cell.rat != Rat.NR || (cell.band != null && carrier.band != null && cell.band != carrier.band)) return false
     val halfMhz = (carrier.bandwidthKhz ?: cell.bandwidthKhz ?: return false) / 2000.0
     return kotlin.math.abs(nrArfcnMhz(ours) - nrArfcnMhz(theirs)) <= halfMhz
@@ -232,7 +313,7 @@ object RegistryDump {
      * secondary (1), so the two are summed back. A side the modem doesn't estimate (−1) is null.
      */
     fun capacity(list: String): Pair<Int?, Int?>? {
-        val estimates = ESTIMATE.findAll(list).associate { it.groupValues[1].toInt() to (it.groupValues[2].toInt() to it.groupValues[3].toInt()) }
+        val estimates = ESTIMATE.findAll(list).associate { it.groupValues[1].toInt() to (estimate(it.groupValues[2]) to estimate(it.groupValues[3])) }
         val whole = estimates[2]
         val primary = estimates[0]
         val secondary = estimates[1]
@@ -256,6 +337,9 @@ object RegistryDump {
 
     /** Android's LinkCapacityEstimate.INVALID: a side the modem does not estimate. */
     private const val INVALID = -1
+
+    /** kbps, or [INVALID]: some modems (SM8550) answer the largest Int for a side they do not estimate. */
+    private fun estimate(kbps: String): Int = kbps.toInt().takeIf { it != Int.MAX_VALUE } ?: INVALID
 
     private val BRACED = Regex("""\{[^{}]*\}""")
     private val FIELD_PAIR = Regex("""([A-Za-z][A-Za-z0-9]*)=([^,\[\]{}]*)""")
@@ -460,12 +544,22 @@ object ModemActivity {
  * and the dedicated bearers. The radio HAL reports them from 1.6; earlier the line has "null" and an empty list.
  */
 object DataCallQos {
-    /** [nrQos]: whether the default QoS is a 5G one (NrQos), [qci] then being a 5QI; null without a default QoS. */
-    class Call(val cid: Int, val qci: String?, val flows: List<com.efira.app.modem.QosFlow>, val nrQos: Boolean? = null)
+    /** The radio log's name of the list of all calls; the response to a setup has one call. */
+    const val LIST = "UNSOL_DATA_CALL_LIST_CHANGED"
+
+    /**
+     * [nrQos]: whether the default QoS is a 5G one (NrQos), [qci] then being a 5QI; null without a default QoS.
+     * [iface]: as written, null for a call without one (a setup that failed); Xiaomi's text runs on into the addresses.
+     */
+    class Call(
+        val cid: Int, val qci: String?, val flows: List<com.efira.app.modem.QosFlow>, val nrQos: Boolean? = null, val iface: String? = null,
+        val pduSession: Int? = null, val sst: Int? = null, val sd: String? = null,
+    )
 
     // Telephony's own text (DataCallResponse) and, from Android 13, the radio HAL's AIDL form
     // (SetupDataCallResult{cause: NONE, cid: 18, …, defaultQos: Qos.eps(EpsQos{qci: 5, …}), qosSessions: […]}).
     private val CID = Regex("""\bcid[=:]\s*(-?\d+)""")
+    private val IFACE = Regex("""\bifname(?:=|: ?)([^\s,}\]]+)""")
     private val DEFAULT = Regex("""defaultQos[=:]\s*(?:Qos\.(?:eps|nr)\()?(EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi|qci)[=:]\s*(\d+)""")
     private val FLOW = Regex(
         """QosBearerSession\{ ?qosBearerSessionId=(-?\d+) qos=(EpsQos|NrQos) ?\{ ?(?:qosClassId|fiveQi)=(\d+) """ +
@@ -476,16 +570,114 @@ object DataCallQos {
             """downlink: QosBandwidth\{maxBitrateKbps: (-?\d+), guaranteedBitrateKbps: (-?\d+)\}, uplink: QosBandwidth\{maxBitrateKbps: (-?\d+), guaranteedBitrateKbps: (-?\d+)\}""",
     )
 
+    private val PDU_SESSION = Regex("""\bpduSessionId[=:] ?(\d+)""")
+    private val SLICE = Regex("""SliceInfo ?\{ ?(?:mSliceServiceType=|sliceServiceType: )(\w+), (?:mSliceDifferentiator=|sliceDifferentiator: )(-?\d+)""")
+
+    /** Telephony's names of the slice types (TS 23.501 table 5.15.2.2-1). */
+    private val SLICES = mapOf("NONE" to 0, "EMBB" to 1, "URLLC" to 2, "MIOT" to 3)
+
+    /** The class of a call's voice (TS 23.203 table 6.1.7-A, TS 23.501 table 5.7.4-1), and those without a guaranteed rate. */
+    private const val VOICE = "1"
+    internal val NOT_GUARANTEED = setOf("5", "6", "7", "8", "9", "10", "69", "70", "79", "80")
+
+    /** A voice bearer's rate never comes near this: above it the radio service gave bit/s (SM8550: 53000 for EVS 24.4). */
+    private const val VOICE_MOST_KBPS = 1_000
+
     fun parse(rest: String): List<Call> = rest.split("DataCallResponse: {", "SetupDataCallResult{").drop(1).mapNotNull { call ->
         val cid = CID.find(call)?.groupValues?.get(1)?.toIntOrNull() ?: return@mapNotNull null
-        fun rate(text: String) = text.toIntOrNull()?.takeIf { it > 0 }
         val flows = (FLOW.findAll(call) + FLOW_AIDL.findAll(call)).map { match ->
             val (id, kind, qci, down, guaranteedDown, up, guaranteedUp) = match.destructured
-            com.efira.app.modem.QosFlow(id.toInt(), qci, rate(down), rate(guaranteedDown), rate(up), rate(guaranteedUp), nrQos = kind == "NrQos")
+            fun rate(text: String) = text.toIntOrNull()?.takeIf { it > 0 }?.let { if (qci == VOICE && it >= VOICE_MOST_KBPS) it / 1_000 else it }
+            // The same service has an 8 there for the signalling's class 5.
+            fun guaranteed(text: String) = rate(text)?.takeUnless { qci in NOT_GUARANTEED }
+            com.efira.app.modem.QosFlow(id.toInt(), qci, rate(down), guaranteed(guaranteedDown), rate(up), guaranteed(guaranteedUp), nrQos = kind == "NrQos")
         }.toList()
         val default = DEFAULT.find(call)?.groupValues
         // As in the registry: 0 is no class.
-        Call(cid, default?.get(2)?.takeIf { it != "0" }, flows, default?.takeIf { it[2] != "0" }?.let { it[1] == "NrQos" })
+        val slice = SLICE.find(call)?.groupValues
+        val sst = slice?.get(1)?.let { SLICES[it] ?: it.toIntOrNull() }?.takeIf { it > 0 }
+        Call(
+            cid, default?.get(2)?.takeIf { it != "0" }, flows, default?.takeIf { it[2] != "0" }?.let { it[1] == "NrQos" }, IFACE.find(call)?.groupValues?.get(1),
+            // 0 and −1: not given.
+            pduSession = PDU_SESSION.find(call)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 },
+            sst = sst, sd = slice?.get(2)?.toIntOrNull()?.takeIf { sst != null && it >= 0 }?.let { "%06X".format(it) },
+        )
+    }
+}
+
+/**
+ * The QoS of each phone's data calls as the radio log last told it: a list replaces all, a setup adds one. Both come only
+ * when a call is made or changes, so what the log held before it was followed is read once as well ([past]).
+ */
+internal class CallQos {
+    private val calls = HashMap<Int, List<DataCallQos.Call>>()
+
+    /** What came while the log's past is being read; null once it is. */
+    private var meanwhile: ArrayList<RiljLine>? = null
+
+    /** The log is followed anew: [past] is to come. */
+    @Synchronized
+    fun anew() {
+        meanwhile = ArrayList()
+    }
+
+    @Synchronized
+    fun on(line: RiljLine) {
+        calls[line.phone] = after(calls[line.phone].orEmpty(), line)
+        meanwhile?.add(line)
+    }
+
+    /** What the log held, oldest first; it may end with lines [on] had already. Empty when it could not be read. */
+    @Synchronized
+    fun past(lines: List<RiljLine>) {
+        for ((phone, told) in (lines + meanwhile.orEmpty()).groupBy { it.phone }) {
+            val before = if (lines.any { it.phone == phone }) emptyList() else calls[phone].orEmpty()
+            calls[phone] = told.fold(before, ::after)
+        }
+        meanwhile = null
+    }
+
+    private fun after(known: List<DataCallQos.Call>, line: RiljLine): List<DataCallQos.Call> {
+        if (line.request) return known
+        val told = DataCallQos.parse(line.rest).filter { it.cid >= 0 }
+        if (line.name == DataCallQos.LIST) return told
+        return known.filter { old -> told.none { it.cid == old.cid || it.iface != null && it.iface == old.iface } } + told
+    }
+
+    /**
+     * [link] with its class and dedicated bearers. HyperOS on Android 17 gives the shell a registry with every id as -1 and
+     * no QoS: the interface tells the call there. A connection over Wi-Fi has ids of its own.
+     */
+    @Synchronized
+    fun named(phone: Int, link: com.efira.app.modem.DataLink): com.efira.app.modem.DataLink {
+        val call = calls[phone].orEmpty().lastOrNull {
+            val same = sameIface(it.iface, link)
+            if (link.id >= 0) it.cid == link.id && same != false else same == true
+        } ?: return link
+        return link.copy(
+            qci = link.qci ?: call.qci, nrQos = if (link.qci != null) link.nrQos else call.nrQos, flows = call.flows,
+            pduSession = call.pduSession, sst = call.sst, sd = call.sd,
+        )
+    }
+
+    /**
+     * Whether [written], a call's interface in the radio log, is [link]'s; null when that cannot be told. Xiaomi's firmware
+     * writes the addresses right after it, the last character of each group as x: "ccmni319x.x.x.x/32" is ccmni3 with
+     * 192.0.2.7, so the name alone would leave ccmni3 and ccmni31 apart by a guess.
+     */
+    private fun sameIface(written: String?, link: com.efira.app.modem.DataLink): Boolean? {
+        val iface = link.iface ?: return null
+        return when {
+            written == null -> null
+            written == iface -> true
+            !written.startsWith(iface) -> false
+            listOfNotNull(link.ipv4, link.ipv6).any { written.startsWith(iface + GROUP_END.replace(it, "x")) } -> true
+            else -> null
+        }
+    }
+
+    private companion object {
+        val GROUP_END = Regex("""[0-9A-Fa-f](?=[.:]|$)""")
     }
 }
 
@@ -506,6 +698,9 @@ class RiljLine(
 object RadioLog {
     /** The log from now on, RILJ only, each line stamped in epoch seconds. */
     val COMMAND = arrayOf("logcat", "-b", "radio", "-v", "epoch", "-T", "1", "RILJ:D", "*:S")
+
+    /** The data calls the log still holds, for [CallQos.past]; ends with 0 when there are none. */
+    const val PAST_CALLS = "logcat -d -b radio -v epoch RILJ:D '*:S' | grep -E '< (SETUP_DATA_CALL|${DataCallQos.LIST})' | tail -n 120"
 
     /** The same plus MediaTek rild's AT-tagged lines: AT commands and the modem's answers. */
     val COMMAND_WITH_AT = arrayOf("logcat", "-b", "radio", "-v", "epoch", "-T", "1", "RILJ:D", "AT:I", "*:S")

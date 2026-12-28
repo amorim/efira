@@ -1,5 +1,6 @@
 package com.efira.app.modem.log
 
+import com.efira.app.modem.GnbLengths
 import com.efira.app.modem.NciSplit
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
@@ -136,7 +137,9 @@ internal class KnownIds {
     /** Each NR cell's network by NCI, from the first reading with it. */
     private val networks = HashMap<Long, String>()
     private val lengths by lazy {
-        networks.entries.groupBy({ it.value }, { it.key }).mapValues { (_, ncis) -> NciSplit.guess(ncis)?.takeIf { it.sure }?.bits ?: NciSplit.DEFAULT }
+        networks.entries.groupBy({ it.value }, { it.key }).mapValues { (network, ncis) ->
+            GnbLengths.bits(network.substringBefore('-'), network.substringAfter('-'), broadcast = null, guess = NciSplit.guess(ncis))
+        }
     }
 
     fun add(cell: RadioCell) {
@@ -150,7 +153,7 @@ internal class KnownIds {
         if (rat == Rat.NR) networks.putIfAbsent(id, network)
     }
 
-    /** gNB id length in bits for [nci], inferred from the log's own cells of that network. */
+    /** gNB id length in bits for [nci]: its network's known one, else inferred from the log's own cells of that network. */
     fun gnbBits(nci: Long): Int = networks[nci]?.let { lengths[it] } ?: NciSplit.DEFAULT
 
     /** SIM display names on the phone. */

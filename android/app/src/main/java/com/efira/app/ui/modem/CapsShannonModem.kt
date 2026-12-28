@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -26,6 +27,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.qc.ActiveLimit
@@ -79,8 +81,8 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
         read.ril?.let { CapsLine("RIL", it) }
         read.confpack?.let { CapsLine(stringResource(R.string.shannon_confpack), it) }
 
-        CapsHeading(stringResource(R.string.shannon_config_heading))
-        if (read.sims.isEmpty()) CapsLine("SIM", "–")
+        if (com.efira.app.modem.sec.ShannonNv.pixel) CapsHeading(stringResource(R.string.shannon_config_heading))
+        if (com.efira.app.modem.sec.ShannonNv.pixel && read.sims.isEmpty()) CapsLine("SIM", "–")
         for (sim in read.sims) {
             val runs = read.config(sim.modemId)
             val matched = read.config(sim.simId)
@@ -90,7 +92,7 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
             }
             CapsLine(stringResource(R.string.modem_sim, sim.slot + 1), text)
         }
-        Text(stringResource(R.string.shannon_config_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
+        if (com.efira.app.modem.sec.ShannonNv.pixel) Text(stringResource(R.string.shannon_config_note), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 4.dp))
 
         AnimatedContent(ims, transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(150)) using SizeTransform(clip = false) }, label = "shannon-ims") { shown ->
             Column(Modifier.fillMaxWidth()) {
@@ -104,6 +106,10 @@ internal fun ColumnScope.ShannonModemPart(modem: ModemMonitor, visible: Boolean,
                 }
             }
         }
+
+        val state by modem.state.collectAsStateWithLifecycle()
+        val slots = state.sims.map { it.sim.slot }.filter { it >= 0 }.sorted()
+        for (slot in slots) key(slot) { CarrierConfigPart(modem, slot, named = slots.size > 1) }
 
         if (read.temperatures.isNotEmpty()) {
             CapsHeading(stringResource(R.string.shannon_temperatures))

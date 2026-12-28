@@ -24,8 +24,6 @@ import kotlin.system.exitProcess
  *     at <slot> <command>                AT command through the vendor's telephony ([OemAt])
  *     mask <slot> <hex>                  raw network type mask (to restore a phone exactly)
  *     forget                             clear the rig's kept locks and radio facts
- *     moto [slot] [index]                Motorola's motoexttelephony read-only calls as the shell user; one echolocate
- *                                        index instead of the whole probe when given
  *     ask <slot> <LTE|NR|…> <3,7|all>    one raw request to the radio, and its reply
  *     calls <slot>                       VoLTE, Wi-Fi calling and VoNR switches, read by `service call` with this
  *                                        Android's transaction numbers; changes nothing
@@ -125,13 +123,6 @@ object ForcingRig {
             "types" -> said(runBlocking { types.set(sim, rats(args[2]).toSet()) })
             "mask" -> println("taken: " + radio.setTypes(sim.subId, args[2].removePrefix("0x").toLong(16)))
             "forget" -> println("forgotten: " + java.io.File(MEMORY).delete())
-            "moto" -> {
-                val service = MotorolaService(Direct)
-                val subId = sim.subId.takeIf { it >= 0 } ?: listOf(0, 1).map(::subscription).firstOrNull { it >= 0 } ?: -1
-                val index = args.getOrNull(2)?.toIntOrNull()
-                if (index != null) println(service.echolocateReport(subId, index, timeoutMs = 10_000))
-                else println(service.probe(subId, timeoutMs = 3_000, totalMs = 90_000))
-            }
             "bands" -> {
                 val rat = Rat.valueOf(args[2].uppercase())
                 said(runBlocking { if (args[3] == "all") searches.freeBands(sim, rat, known) else searches.lockBands(sim, rat, args[3].split(',').map { it.trim().toInt() }, known) })
@@ -171,7 +162,7 @@ object ForcingRig {
                 println("${kind.label}: $said (asked by call $asked, set by call $set)")
             }
             "at" -> println(OemAt(Direct, chip == "MediaTek", ::subscription, ::println).send(slot, args.drop(2).joinToString(" ")))
-            else -> println("usage: read | types | mask | bands | channel | free | network | endc | restart | at | forget | moto | ask | calls — see the file's head")
+            else -> println("usage: read | types | mask | bands | channel | free | network | endc | restart | at | forget | ask | calls — see the file's head")
         }
     }
 }

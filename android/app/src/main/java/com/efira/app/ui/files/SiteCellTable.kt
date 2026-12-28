@@ -49,7 +49,7 @@ internal class CardCell(val cell: FileCell, val collected: CollectedOnSite?, det
     /** What the modem said lately comes before what the file has; an azimuth is only estimated where the file has none. */
     val widthKhz: Int = details?.widthKhz?.takeIf { it >= 0 } ?: cell.widthKhz
     val ports: Int = details?.portCount?.takeIf { it >= 0 } ?: cell.ports
-    val azimuth: String? = if (cell.azimuth >= 0) "${cell.azimuth}°" else details?.azimuth?.takeIf { it >= 0 }?.let { "~$it°" }
+    val azimuth: String? = if (cell.azimuth >= 0) FileCell.directionText(cell.azimuth) else details?.azimuth?.takeIf { it >= 0 }?.let { "~$it°" }
     val bandKeys: List<String> = bandKeys(cell)
     val channelKey: String? = channelKey(cell)
 

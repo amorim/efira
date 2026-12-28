@@ -151,6 +151,9 @@ internal class PreferencesMemory(private val preferences: SharedPreferences) : M
         /** The first "every band" list it accepts ("….lte", "….nr", "….lte+nr"). */
         const val FIRST_LIST = "firstList"
 
+        /** The modem's LTE and NR bands: "<firmware>|1,3,7|1,78"; without bands where the radio does not tell them. */
+        const val MODEM_BANDS = "modemBands"
+
         /** After "anything" it reported GSM without 1800. */
         const val UNSEEN_1800 = "unseen1800"
 

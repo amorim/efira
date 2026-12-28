@@ -8,12 +8,18 @@ import com.efira.app.modem.NetworkTerms
 import com.efira.app.modem.Protection
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.Rat
+import com.efira.app.modem.Registration
 import com.efira.app.modem.RegistrationOutcome
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.SimRadio
+import com.efira.app.modem.leastQuality
+import com.efira.app.modem.ownPower
+import com.efira.app.modem.periodText
+import com.efira.app.modem.protectionText
 import com.efira.app.modem.qc.DiagCarrier
 import com.efira.app.modem.qc.DiagNasState
 import com.efira.app.modem.qc.DiagStats
+import com.efira.app.modem.registrationOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -56,6 +62,20 @@ class CellRulesCardsTest {
         assertFalse(registrationOf(sim(emm = 3), Rat.LTE, rejected)!!.refused)
         assertFalse(registrationOf(sim(emm = 1), Rat.LTE, null)!!.refused)
         assertFalse(registrationOf(sim(), Rat.NR, NetworkTerms(outcome = RegistrationOutcome.DEREGISTERED))!!.refused)
+    }
+
+    /** Android names roaming, and a registration from before the log; the signalling's refusals stand over it. */
+    @Test
+    fun androidFillsInTheRegistration() {
+        val home = Registration(Registration.HOME)
+        val away = Registration(Registration.ROAMING)
+        val agreed = NetworkTerms(outcome = RegistrationOutcome.REGISTERED)
+        assertEquals("Registered", registrationOf(sim(), Rat.LTE, agreed, home)?.text)
+        assertEquals("Registered · Roaming", registrationOf(sim(), Rat.LTE, agreed, away)?.text)
+        assertEquals("Registered · Roaming", registrationOf(sim(emm = 3), Rat.LTE, null, away)?.text)
+        assertEquals("Registered", registrationOf(sim(), Rat.NR, null, home)?.text)
+        assertNull(registrationOf(sim(), Rat.NR, null, Registration("Searching")))
+        assertEquals("Rejected", registrationOf(sim(), Rat.LTE, NetworkTerms(outcome = RegistrationOutcome.REJECTED), away)?.text)
     }
 
     /** 2G and 3G have a registration for calls and one for data; LTE's own state says nothing of either. */

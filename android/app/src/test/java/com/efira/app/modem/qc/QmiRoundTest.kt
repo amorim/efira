@@ -399,6 +399,9 @@ class QmiRoundTest {
         assertNull(HeardCell.of(log.copyOf(log.size - 1), null))
         // Another cell's MIB gives no bandwidth.
         assertNull(HeardCell.of(log, mib(181, 350, 50))!!.bandwidthMhz)
+        // The same carrier under B66's number is the same cell's; another carrier is not.
+        assertEquals(10.0, HeardCell.of(log, mib(180, 66436 + 350, 50))!!.bandwidthMhz!!, 0.0)
+        assertNull(HeardCell.of(log, mib(180, 66436 + 351, 50))!!.bandwidthMhz)
     }
 
     /** NR SA on cell 76480734 (gNB 4668, cell 222), PCI 598 on 372750; system info names 262-02 and [tac]. */

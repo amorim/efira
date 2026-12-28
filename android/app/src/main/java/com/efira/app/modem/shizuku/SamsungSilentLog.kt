@@ -2,6 +2,7 @@ package com.efira.app.modem.shizuku
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import com.efira.app.modem.ModemJournal
@@ -30,6 +31,10 @@ object SamsungSilentLog {
         /** Samsung wants its one-time code in its own service menu before the logger starts. */
         data object NeedsOtp : State
         data object Reading : State
+        /** Nothing but the person can start this phone's logger ([com.efira.app.modem.moto.MotoRecorder.byHand]). */
+        data object ByHand : State
+        /** Only a code from the dialer starts it ([LoggerDial]). */
+        data object NeedsDial : State
         /** The logger was stopped elsewhere. */
         data object Stopped : State
         data class Failed(val why: String) : State
@@ -41,6 +46,8 @@ object SamsungSilentLog {
             Starting -> "starting"
             NeedsOtp -> "the logger wants the one-time code"
             Reading -> "read"
+            ByHand -> "the logger waits for its switch in Developer options"
+            NeedsDial -> "the logger waits for the dialer's code"
             Stopped -> "stopped by someone else"
             is Failed -> why
         }
@@ -60,6 +67,18 @@ object SamsungSilentLog {
             familyNow().let { it == SourceKind.SHANNON || it == SourceKind.QUALCOMM }
     } catch (_: Throwable) {
         false
+    }
+
+    /**
+     * Asks the logger to stop, as this app: its receiver is open to any. Nothing happens while it does not record or is
+     * stopping already. The files of the run stay for the next helper to remove.
+     */
+    fun stop(context: Context) {
+        context.sendBroadcast(
+            Intent("$PACKAGE.cplogging.SilentLog.SILENT_LOG_STOP")
+                .setClassName(PACKAGE, "$PACKAGE.cplogging.SilentLogReceiver")
+                .addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_INCLUDE_STOPPED_PACKAGES),
+        )
     }
 
     fun unlocked(context: Context): Boolean = runCatching {

@@ -5,10 +5,12 @@ import com.efira.app.core.CellFileParser
 import com.efira.app.core.CellFiles
 import com.efira.app.core.CellKey
 import com.efira.app.core.CellTech
+import com.efira.app.core.SiteLink
 import com.efira.app.map.Sectors.Reach
 import com.efira.app.modem.Azimuth
 import com.efira.app.modem.CellRole
 import com.efira.app.modem.FileCellIndex
+import com.efira.app.modem.Geo
 import com.efira.app.modem.LatLon
 import com.efira.app.modem.ModemState
 import com.efira.app.modem.NetworkMode
@@ -36,6 +38,33 @@ class SectorsTest {
         assertEquals("opposite ways", listOf(0, 180), directions(0, 180))
         assertEquals("360 is north too; an unknown one is none", listOf(0), directions(360, 0, -1))
         assertTrue(directions(-1).isEmpty())
+    }
+
+    @Test
+    fun allRoundIsNoDirection() {
+        val round = com.efira.app.core.FileCell.ALL_ROUND
+        val sectors = Sectors.of(intArrayOf(round, 100, round, round), listOf(Reach.MHZ_3500, Reach.MHZ_700, Reach.MHZ_700, Reach.MHZ_3500))
+        assertEquals(listOf(true, false), sectors.map { it.azimuth.isNaN() })
+        assertEquals(listOf(Reach.MHZ_700, Reach.MHZ_3500), sectors[0].reaches)
+        assertEquals(listOf(true, false, false, true), listOf(sectors[0] to sectors[0], sectors[0] to sectors[1], sectors[1] to sectors[0], sectors[1] to sectors[1]).map { (a, b) -> a.near(b) })
+    }
+
+    @Test
+    fun aCircleIsLitWithoutAnAzimuth() {
+        val file = CellFileParser.parse("tech;mcc;mnc;site;lat;lon;node;cell;code;channel;azimuth\nLTE;001;01;Mill;52.5;13.4;1;1;10;1300;omni\nLTE;001;01;Mill;52.5;13.4;1;2;11;1300;120")
+        val index = FileCellIndex.build(listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = file)))
+        fun lit(number: Long): String {
+            val met = RadioCell(Rat.LTE, CellRole.PRIMARY, "001", "01", cellId = 256 + number)
+            val cell = index.resolve(met, null, null).let { ResolvedCell(met, Azimuth.of(it, null, emptyMap()), it) }
+            val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(met)), null, cell, emptyList(), emptyList())
+            return Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null).json
+        }
+        val circle = org.json.JSONObject(lit(1)).getJSONArray("features")
+        assertEquals("no text beside it", 1, circle.length())
+        val ring = circle.getJSONObject(0).getJSONObject("geometry").getJSONArray("coordinates").getJSONArray(0)
+        assertEquals("closed", ring.getJSONArray(0).toString(), ring.getJSONArray(ring.length() - 1).toString())
+        assertFalse(lit(1).contains("NaN"))
+        assertTrue("\"t\":\"120°\"" in lit(2))
     }
 
     @Test
@@ -71,7 +100,7 @@ class SectorsTest {
         fun cell(node: Long, number: Long) = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", cellId = node * 256 + number).let { cell -> index.resolve(cell, null, null).let { ResolvedCell(cell, Azimuth.of(it, null, details), it) } }
         fun lit(primary: ResolvedCell, vararg carriers: ResolvedCell): String {
             val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(primary.cell)), null, primary, carriers.toList(), emptyList())
-            return Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null)
+            return Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null).json
         }
         fun texts(json: String) = Regex("\"t\":\"([^\"]*)\",\"an\":\"([^\"]*)\"").findAll(json).map { it.groupValues[1] to it.groupValues[2] }.toList()
         assertEquals("the cell's own azimuth, beside the wedge", listOf("118°" to "top-left"), texts(lit(cell(1, 1))))
@@ -80,17 +109,81 @@ class SectorsTest {
         assertTrue("as long as the farther reaching one", both.length != lit(cell(1, 1)).length || both != lit(cell(1, 1)))
         val apart = lit(cell(1, 1), cell(1, 3))
         assertEquals("the serving cell's over the carrier's", listOf("300°" to "bottom-right", "118°" to "top-left"), texts(apart))
-        assertEquals(listOf("0.28", "0.5"), Regex("\"f\":\"rgba\\([0-9]+,[0-9]+,[0-9]+,([0-9.]+)").findAll(apart).map { it.groupValues[1] }.toList())
+        assertEquals(listOf("0.36", "0.6"), Regex("\"f\":\"rgba\\([0-9]+,[0-9]+,[0-9]+,([0-9.]+)").findAll(apart).map { it.groupValues[1] }.toList())
         assertEquals("no azimuth in the file", MapEngine.EMPTY, lit(cell(2, 1)))
-        assertEquals(MapEngine.EMPTY, Sectors.lit(null, null))
+        assertEquals(MapEngine.EMPTY, Sectors.lit(null, null).json)
         fun estimate(id: Long, azimuth: Int) = CellKey(262_002, CellTech.LTE, id).let { it to CellDetails(it, azimuth = azimuth, last = java.time.LocalDate.of(2026, 12, 25)) }
         details = mapOf(estimate(2 * 256 + 1, 90), estimate(1 * 256 + 1, 10))
         val guessed = lit(cell(2, 1))
         assertEquals("but one worked out", listOf("~90°" to "left"), texts(guessed))
-        assertTrue("paler", "0.3)" in guessed)
+        assertTrue("paler", "0.36)" in guessed)
         assertEquals("the file's is taken first", listOf("118°" to "top-left"), texts(lit(cell(1, 1))))
         org.json.JSONObject(apart)
         assertFalse(apart.contains("NaN"))
+    }
+
+    /** The Mill's cells look to 120° and all round; the phone is at [lat], [lon]. */
+    private fun atMill(lat: Double, lon: Double, number: Long = 1): ModemState {
+        val file = CellFileParser.parse("tech;mcc;mnc;site;lat;lon;node;cell;code;channel;azimuth\nLTE;001;01;Mill;52.5;13.4;1;1;10;1300;120\nLTE;001;01;Mill;52.5;13.4;1;2;11;1300;omni")
+        val index = FileCellIndex.build(listOf(CellFiles.Entry("a", "a.csv", 0, 0, enabled = true, network = null, data = file)))
+        val met = RadioCell(Rat.LTE, CellRole.PRIMARY, "001", "01", cellId = 256 + number)
+        val cell = index.resolve(met, null, null).let { ResolvedCell(met, Azimuth.of(it, null, emptyMap()), it) }
+        val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(met)), null, cell, emptyList(), emptyList())
+        return ModemState(waiting = false, sims = listOf(sim), location = LatLon(lat, lon))
+    }
+
+    private fun features(json: String) = org.json.JSONObject(json).getJSONArray("features").let { all -> (0 until all.length()).map(all::getJSONObject) }
+
+    /** How far from the mast a beam's fill reaches, metres. */
+    private fun length(json: String): Double = features(json).filter { it.getJSONObject("geometry").getString("type") == "Polygon" }.maxOf { ring ->
+        val corners = ring.getJSONObject("geometry").getJSONArray("coordinates").getJSONArray(0)
+        (0 until corners.length()).maxOf { Geo.distance(52.5, 13.4, corners.getJSONArray(it).getDouble(1), corners.getJSONArray(it).getDouble(0)) }
+    }
+
+    private fun phoneAt(bearing: Double, metres: Double) = Geo.towards(52.5, 13.4, bearing, metres)
+
+    @Test
+    fun aBeamReachesPastThePhone() {
+        fun beam(bearing: Double, metres: Double) = phoneAt(bearing, metres).let { Sectors.lit(atMill(it.lat, it.lon), null, SiteLink.BEAM) }
+        val far = beam(125.0, 1000.0)
+        assertEquals(1250.0, length(far.json), 5.0)
+        assertEquals("no shorter than the petal", Reach.MHZ_1800.metres, length(beam(120.0, 20.0).json), 1.0)
+        assertEquals("nor behind the antenna", Reach.MHZ_1800.metres, length(beam(300.0, 1000.0).json), 1.0)
+        assertTrue("shorter the farther outside", length(beam(170.0, 1000.0).json) in 1000.0..1240.0)
+        val inks = Regex("\"f\":\"rgba\\([0-9]+,[0-9]+,[0-9]+,([0-9.]+)").findAll(far.json).map { it.groupValues[1].toDouble() }.toList()
+        assertEquals("the petal is over the beam, as strong as without one", 0.6, inks.last(), 0.0)
+        val beyond = inks.dropLast(1)
+        assertTrue("paler to nothing", beyond == beyond.sortedDescending() && beyond.first() in 0.3..0.4 && beyond.last() < 0.02)
+        for (ring in features(far.json).filter { it.getJSONObject("geometry").getString("type") == "Polygon" }) {
+            val corners = ring.getJSONObject("geometry").getJSONArray("coordinates").getJSONArray(0)
+            assertEquals("closed", corners.getJSONArray(0).toString(), corners.getJSONArray(corners.length() - 1).toString())
+        }
+        assertEquals("the same sector, only longer", far.key, beam(125.0, 1100.0).key)
+        assertTrue(far.json != beam(125.0, 1100.0).json)
+        assertFalse("another look", far.key == phoneAt(125.0, 1000.0).let { Sectors.lit(atMill(it.lat, it.lon), null) }.key)
+    }
+
+    @Test
+    fun aBeamIsThereWithoutPetals() {
+        val state = phoneAt(120.0, 1000.0).let { atMill(it.lat, it.lon) }
+        assertEquals(MapEngine.EMPTY, Sectors.lit(state, null, SiteLink.LINE, petals = false).json)
+        val beam = Sectors.lit(state, null, SiteLink.BEAM, petals = false).json
+        assertEquals(1250.0, length(beam), 5.0)
+        assertFalse("without the azimuth", "\"t\"" in beam)
+        val nowhere = ModemState(waiting = false, sims = state.sims, location = null)
+        assertEquals("a petal until the place is known", Sectors.lit(state, null).json, Sectors.lit(nowhere, null, SiteLink.BEAM).json)
+    }
+
+    @Test
+    fun theLineIsThereOutsideTheBeam() {
+        fun line(bearing: Double, number: Long = 1, link: SiteLink = SiteLink.BEAM) = phoneAt(bearing, 1000.0).let { ModemLinks.build(atMill(it.lat, it.lon, number), null, link) }
+        assertEquals("within", MapEngine.EMPTY, line(120.0))
+        assertEquals("the petal's half is 28 degrees", MapEngine.EMPTY, line(144.0))
+        val some = line(149.4)
+        assertTrue("coming in with the angle", "\"e\":\"rgba(255,255,255,0.5" in some)
+        assertEquals(1, features(some).size)
+        assertEquals("whole", line(200.0, link = SiteLink.LINE), line(200.0))
+        assertEquals("a circle has no beam", line(120.0, number = 2, link = SiteLink.LINE), line(120.0, number = 2))
     }
 
     @Test
@@ -125,7 +218,7 @@ class SectorsTest {
         assertEquals("the file has that direction", emptyList<Boolean>(), marks(Sectors.estimated(index(110), estimate, CellTech.ALL, emptySet())))
         val cell = index(300).resolve(met, null, null).let { ResolvedCell(met, Azimuth.of(it, null, emptyMap()), it) }
         val sim = ResolvedSim(SimRadio(1, 0, "v", NetworkMode.LTE, listOf(met)), null, cell, emptyList(), emptyList())
-        val lit = Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null)
+        val lit = Sectors.lit(ModemState(waiting = false, sims = listOf(sim), location = LatLon(52.49, 13.4)), null).json
         assertTrue("its own way, not the file's sector's", "\"t\":\"300°\",\"an\":\"bottom-right\"" in lit)
     }
 }

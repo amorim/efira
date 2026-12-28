@@ -1,12 +1,20 @@
 package efira.mlog;
 
-import com.efira.app.modem.CsiPortsKt;
+import com.efira.app.modem.Blocked;
+import com.efira.app.modem.CellParameters;
+import com.efira.app.modem.CellRules;
+import com.efira.app.modem.CellRulesTracker;
+import com.efira.app.modem.CoreDomain;
+import com.efira.app.modem.FilledInKt;
+import com.efira.app.modem.GsmCellInfo;
+import com.efira.app.modem.GsmCellSelection;
 import com.efira.app.modem.LatLon;
-import com.efira.app.modem.LteBandsKt;
-import com.efira.app.modem.NrBandsKt;
+import com.efira.app.modem.NetworkServices;
+import com.efira.app.modem.NetworkTerms;
 import com.efira.app.modem.NrFrame;
 import com.efira.app.modem.ResolvedSim;
 import com.efira.app.modem.ModemEvent;
+import com.efira.app.modem.ModemMonitorKt;
 import com.efira.app.modem.RadioCell;
 import com.efira.app.modem.RadioKt;
 import com.efira.app.modem.RadioSnapshot;
@@ -15,12 +23,14 @@ import com.efira.app.modem.Reading;
 import com.efira.app.modem.Sample;
 import com.efira.app.modem.SimRadio;
 import com.efira.app.modem.SourceKind;
-import com.efira.app.modem.LinkHoldKt;
 import com.efira.app.modem.AndroidSide;
+import com.efira.app.modem.PlmnNames;
 import com.efira.app.modem.RachAccess;
-import com.efira.app.modem.RachKt;
 import com.efira.app.modem.ResolvedCell;
+import com.efira.app.modem.Satellite;
 import com.efira.app.modem.RachAttempt;
+import com.efira.app.modem.RegistrationFacts;
+import com.efira.app.modem.UmtsCellInfo;
 import com.efira.app.modem.VendorTracker;
 import com.efira.app.modem.VolteCall;
 import com.efira.app.modem.mtk.MediatekSource;
@@ -46,6 +56,9 @@ import com.efira.app.modem.qc.L3Layer;
 import com.efira.app.modem.qc.L3Message;
 import com.efira.app.modem.qc.MessageHeaders;
 import com.efira.app.ui.modem.LastFigures;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -57,6 +70,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import kotlin.collections.CollectionsKt;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -216,8 +230,27 @@ final class Export {
                     .put(Math.round(place.getValue().getLon() * 1e6) / 1e6));
         }
         JSONObject out = new JSONObject().put("sims", sims).put("places", places).put("cells", cells);
+        JSONArray unserved = unserved(session);
+        if (!unserved.isEmpty()) out.put("unserved", unserved);
         JSONObject indoor = indoor(session);
         if (indoor != null) out.put("indoor", indoor);
+        return out;
+    }
+
+    /**
+     * The readings without a serving cell on any SIM (no service, a restarting modem): in none of the columns, yet each has a
+     * moment of its own, so the player steps over them too. Empty where no reading had a cell.
+     */
+    private static JSONArray unserved(ModemSession session) {
+        Set<Long> served = new HashSet<>();
+        for (int slot = 0; slot < 2; slot++) {
+            for (Sample sample : session.samplesUpTo(slot, Long.MAX_VALUE)) served.add(sample.getAt());
+        }
+        JSONArray out = new JSONArray();
+        if (served.isEmpty()) return out;
+        for (Long at = session.getFirstReadingAt(); at != null; at = session.stepFrom(at, 1)) {
+            if (!served.contains(at)) out.put((long) at);
+        }
         return out;
     }
 
@@ -417,7 +450,8 @@ final class Export {
      * The "Modem" page at [at], as the app's player holds it there (ModemPlayer.frameAt): the reading of that moment,
      * each SIM's cells — serving, aggregated, neighbours — and the modem's own figures for them (DiagStats, whatever
      * fields it has: {@link Dump}); a SIM with no serving cell then shows its last reading that had one, with when
-     * ({@code staleAt}), as the app marks it stale; where the phone was.
+     * ({@code staleAt}), as the app marks it stale; where the phone was. A restarting modem names no SIM ({@code stopped}
+     * NO_SIM): those of the last reading that had any are given, without their cells, so the same holds for them.
      */
     static JSONObject moment(ModemSession session, long at) {
         return moment(session, at, -1);
@@ -444,59 +478,48 @@ final class Export {
         LatLon place = view.getPlace();
         if (place != null) out.put("place", new JSONArray().put(place.getLat()).put(place.getLon()));
         Reading reading = view.getReading();
+        Long listed = null;
         if (reading instanceof Reading.Stopped stopped) {
             out.put("stopped", stopped.getReason().name());
-        } else if (reading instanceof Reading.Cells cells) {
+            if (stopped.getReason() == Blocked.NO_SIM) listed = session.lastListedAt(at);
+            if (listed != null) reading = session.readingAt(listed).getFirst();
+        }
+        if (reading instanceof Reading.Cells cells) {
             RadioSnapshot snapshot = cells.getSnapshot();
-            out.put("source", snapshot.getSource().name());
+            SourceKind source = snapshot.getSource();
             JSONArray sims = new JSONArray();
-            for (SimRadio sim : snapshot.getSims()) {
-                SimRadio shownSim = framed(lastFigures(session, snapshot, sim), view);
+            for (SimRadio read : snapshot.getSims()) {
+                SimRadio sim = listed == null ? read : ModemMonitorKt.withoutCells(resolved(read)).getSim();
+                SimRadio shownSim = framed(listed == null ? lastFigures(session, snapshot, sim) : sim, view);
                 JSONObject shown = sim(shownSim, session);
                 if (sim.getPrimary() == null && sim.getSlot() >= 0) {
                     Long served = session.lastServedAt(sim.getSlot(), at);
                     if (served != null && session.readingAt(served).getFirst() instanceof Reading.Cells then) {
                         for (SimRadio before : then.getSnapshot().getSims()) {
                             if (before.getSlot() == sim.getSlot() && before.getPrimary() != null) {
-                                shownSim = framed(before, view);
+                                // With what was known at its own time, as the app's player keeps it: RRC may have released the carriers since.
+                                shownSim = session.filledIn(resolved(before), served).getSim();
                                 shown = sim(shownSim, session).put("staleAt", served);
+                                // Android's readings come first after a restart, before the modem's own: the pages stay the modem's.
+                                if (listed != null && then.getSnapshot().getSource().getRooted()) source = then.getSnapshot().getSource();
                             }
                         }
                     }
                 }
-                if (sim.getSlot() == pagesSlot && pagesSlot >= 0) shown.put("pages", pages(view, sim, shownSim, at));
+                if (sim.getSlot() == pagesSlot && pagesSlot >= 0) shown.put("pages", pages(view, listed == null ? sim : shownSim, shownSim, at, session.samplesUpTo(pagesSlot, at)));
                 sims.put(shown);
             }
-            out.put("sims", sims);
+            out.put("source", source.name()).put("sims", sims);
         }
         return out;
     }
 
     /**
-     * The SIM as the app's screen shows it beside the RRC of the moment (ModemScreen: withHeld, withPorts, withAccessTa,
-     * withNrBands, withPscell, withLteBands, withNrWidths, withNrUplinks, withNrMaxPower, withNrPowerLimit, in its order): where the moment's window has nothing, 0 for
-     * what went and each carrier's link as it last was (LinkHold.withHeld); the NR carriers' CSI-RS ports, a band and bandwidth parts the modem left out, a Shannon carrier's
-     * «Tx Mode» up from its PUSCH's ports (CsiPorts.withPorts); the LTE serving cell's timing advance from its last random access
-     * where the readings carry none (Rach.withAccessTa); a cell on a channel two bands hold gets only a band something said
-     * (NrBands.withNrBands: the modem's carrier, RRC, a serving cell on the same channel), never the country's or the
-     * most used; NR-DC's secondary group — the carriers
-     * the modem named, and those that are cells of the group RRC configured — and its PSCell, the group's carrier the RRC's
-     * sync named, are marked (DiagNrCarrier.scg, pscell); an LTE carrier the modem left without its band or width
-     * gets its channel's band and the width RRC gave the cell (LteBands.withLteBands); each NR serving carrier the width of the
-     * carrier as SIB1 or RRC gave it, not the part of it the modem named (NrBands.withNrWidths: O2.de's n78 70 MHz, not 60);
-     * each NR SCell the uplink RRC gave it (NrBands.withNrUplinks); each NR carrier the phone's maximum power on its band
-     * from its UE Capability and the network's limit on it from RRC, for the power headroom (NrBands.withNrMaxPower,
-     * withNrPowerLimit).
+     * The SIM as the app's screen shows it beside the RRC of the moment: ports, bandwidth parts, beams, bands, widths, uplinks
+     * and power limits filled in by the app's own function (FilledIn.kt).
      */
     static SimRadio framed(SimRadio sim, SessionView view) {
-        // Without RRC too: the band by a serving cell's and by the country, as the app does.
-        NrFrame frame = sim.getSlot() >= 0 ? view.getFrames().get(sim.getSlot()) : null;
-        ResolvedSim held = LinkHoldKt.withHeld(resolved(sim), view.getLinkHeld());
-        ResolvedSim told = RachKt.withAccessTa(CsiPortsKt.withPorts(held, view.getCsiPorts(), view.getReadingAt()), view.getRach());
-        ResolvedSim banded = LteBandsKt.withLteBands(NrBandsKt.withPscell(NrBandsKt.withNrBands(told, frame), frame), frame);
-        ResolvedSim uplinked = NrBandsKt.withNrUplinks(NrBandsKt.withNrWidths(banded, frame), frame);
-        ResolvedSim powered = NrBandsKt.withNrMaxPower(uplinked, sim.getSlot() >= 0 ? view.getBands().get(sim.getSlot()) : null);
-        return NrBandsKt.withNrPowerLimit(powered, frame).getSim();
+        return FilledInKt.filledIn(resolved(sim), view.getLinkHeld(), view.getCsiPorts(), view.getReadingAt(), view.getRach(), view.getFrames(), view.getBands()).getSim();
     }
 
     static ResolvedSim resolved(SimRadio sim) {
@@ -544,13 +567,10 @@ final class Export {
      * What the app's pages beside the cells read for the SIM [sim] at [at] (ModemScreen: sessions, accesses, calls,
      * capability bands, eNB makers, NR frames, Android's own view, 2G and 3G cells): the app's objects as they are
      * ({@link Dump}), each SIM's own; a few numbers worked out here by the app's code (the vendor of the serving eNB,
-     * whether the call is on at [at]).
+     * whether the call is on at [at], the 5G beams with [samples], the SIM's readings up to then: {@link Beams}). [shown]:
+     * the SIM as its pages show it ({@link #framed}).
      */
-    static JSONObject pages(SessionView view, SimRadio sim, long at) {
-        return pages(view, sim, framed(sim, view), at);
-    }
-
-    private static JSONObject pages(SessionView view, SimRadio sim, SimRadio shown, long at) {
+    private static JSONObject pages(SessionView view, SimRadio sim, SimRadio shown, long at, List<Sample> samples) {
         int slot = sim.getSlot();
         JSONObject out = new JSONObject();
         put(out, "sessions", Dump.of(view.getSessions().get(slot)));
@@ -576,6 +596,7 @@ final class Export {
         put(out, "bands", Dump.of(view.getBands().get(slot)));
         NrFrame frame = view.getFrames().get(slot);
         put(out, "frame", Dump.of(frame == null ? null : frame.forView(shown)));
+        put(out, "beams", Beams.of(shown, samples));
         AndroidSide side = view.getAndroid().get(slot);
         if (side != null) {
             put(out, "network", Dump.of(side.getNetwork()));
@@ -583,6 +604,14 @@ final class Export {
             // What IMS voice is registered over as Android says (ImsVoice name), for a call's technology.
             put(out, "ims", Dump.of(side.getIms()));
         }
+        put(out, "services", Dump.of(services(view, slot, shown.getPrimary(), frame, side)));
+        put(out, "registration", Dump.of(registration(view, shown, side)));
+        put(out, "parameters", parameters(view, shown));
+        // An LTE cell's TDD frame by its SIB1: null on FDD, and until it was read.
+        CellRules rules = shown.getPrimary() == null ? null : rulesOf(view, shown.getPrimary());
+        if (rules != null) put(out, "tdd", Dump.of(rules.getTdd()));
+        // The Starlink satellite an LTE cell is, and its beam: null for any other cell.
+        if (shown.getPrimary() != null) put(out, "starlink", Dump.of(Satellite.INSTANCE.starlink(shown.getPrimary())));
         put(out, "shell", Dump.of(view.getShell().get(slot)));
         put(out, "gsm", Dump.of(view.getGsm().get(slot)));
         put(out, "umts", Dump.of(view.getUmts().get(slot)));
@@ -596,6 +625,77 @@ final class Export {
             }
         }
         return out;
+    }
+
+    /**
+     * What the network offers the SIM on [cell] beside the connection, as the app's Cell Configurations puts it together
+     * (ConfigPage): NR beside LTE by the cell's own SIB2, else as Android keeps it, else by the last SIB2 read. Null on 2G
+     * and 3G.
+     */
+    private static NetworkServices services(SessionView view, int slot, RadioCell cell, NrFrame frame, AndroidSide side) {
+        if (cell == null || (cell.getRat() != Rat.LTE && cell.getRat() != Rat.NR)) return null;
+        boolean lte = cell.getRat() == Rat.LTE;
+        CellRules rules = rulesOf(view, cell);
+        Boolean endc = rules == null ? null : rules.getEndc();
+        if (endc == null && side != null && side.getNetwork() != null) endc = side.getNetwork().getEndc();
+        if (endc == null && frame != null) endc = frame.getUpperLayer();
+        Map<CoreDomain, NetworkTerms> terms = view.getTerms().get(slot);
+        return NetworkServices.Companion.of(lte, endc, terms == null ? null : terms.get(lte ? CoreDomain.EPS : CoreDomain.FIVE_GS), side);
+    }
+
+    private static CellRules rulesOf(SessionView view, RadioCell cell) {
+        String key = CellRulesTracker.Companion.keyOf(cell);
+        return key == null ? null : view.getRules().invoke(key);
+    }
+
+    /** The networks' names as the app has them (assets/plmn.tsv); none without the table. */
+    private static final PlmnNames NAMES = names();
+
+    private static PlmnNames names() {
+        List<String> lines = List.of();
+        try (InputStream in = Export.class.getResourceAsStream("/plmn.tsv")) {
+            if (in != null) lines = new String(in.readAllBytes(), StandardCharsets.UTF_8).lines().toList();
+        } catch (IOException ignored) {
+            // Networks go by their numbers then.
+        }
+        return PlmnNames.Companion.parse(CollectionsKt.asSequence(lines));
+    }
+
+    /** What the SIM's LTE or NR cell broadcasts about using it, as the app's card says it; the access classes held back in words. */
+    private static JSONObject parameters(SessionView view, SimRadio sim) {
+        RadioCell cell = sim.getPrimary();
+        if (cell == null || (cell.getRat() != Rat.LTE && cell.getRat() != Rat.NR)) return null;
+        CellParameters told = CellParameters.Companion.of(resolved(sim), cell, rulesOf(view, cell), NAMES);
+        JSONArray barring = new JSONArray();
+        for (MessageFact fact : told.getBarring()) barring.put(Facts.text(fact));
+        return ((JSONObject) Dump.of(told)).put("barring", barring);
+    }
+
+    /**
+     * The SIM's registration and what protects its traffic, as the app's card says it; on 2G and 3G for calls and for data
+     * apart, with the cell's own timer for calls (GsmConfigPage, ConfigPage).
+     */
+    private static RegistrationFacts registration(SessionView view, SimRadio sim, AndroidSide side) {
+        RadioCell cell = sim.getPrimary();
+        if (cell == null) return null;
+        int slot = sim.getSlot();
+        String timer = null;
+        switch (cell.getRat()) {
+            case LTE, NR -> { }
+            case WCDMA -> {
+                UmtsCellInfo umts = view.getUmts().get(slot);
+                if (umts != null) timer = umts.getT3212();
+            }
+            case GSM -> {
+                GsmCellInfo gsm = view.getGsm().get(slot);
+                GsmCellSelection told = gsm == null || cell.getCellId() == null ? null : gsm.getCells().get(cell.getCellId().intValue());
+                if (told != null) timer = told.getPeriodicUpdate();
+            }
+            default -> {
+                return null;
+            }
+        }
+        return RegistrationFacts.Companion.of(resolved(sim), cell.getRat(), view.getTerms().get(slot), side == null ? null : side.getNetwork(), timer);
     }
 
     private static JSONObject sim(SimRadio sim, ModemSession session) {

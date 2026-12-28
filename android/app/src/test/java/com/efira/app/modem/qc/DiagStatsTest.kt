@@ -207,6 +207,32 @@ class DiagStatsTest {
     }
 
     @Test
+    fun wcdmaInIdleAndFromOlderHelpers() {
+        val figures = """"tx":-7.2,"sir":7.72,"bler":0.5,"tpc_dl":1.0,"tpc_ul":25.3,"rssi":-82.9,"rach_preambles":3,""" +
+            """"hsdpa":{"mbps":0.8,"bler":5.8,"ibler":33.3,"cqi":24.6,"codes":8.0,"cc":[{"i":0,"tb":10,"mbps":0.8,"cqi":24.6,"codes":8.0}]},""" +
+            """"hsupa":{"mbps":0.7,"dtx":34.8,"ack":71.6,"nack":28.4},"rlc_dl":0.034,"rlc_ul":0.026"""
+        fun read(state: String, version: String?) =
+            DiagStats.parse(JSONObject("""{${version?.let { "\"version\":\"$it\"," }.orEmpty()}"ms":1000,"carriers":[],"wcdma":{"rrc":"$state",$figures}}""")).wcdma!!
+        // Idle: nothing of the connection that ended, its random access and the carrier's RSSI stay. An Exynos can say idle
+        // in the middle of a connection, so another modem's line is left as it is.
+        assertEquals(DiagWcdma(rrcState = "IDLE", rssi = -82.9, rachPreambles = 3), read("IDLE", "efira-147"))
+        for (version in listOf("76", null)) assertEquals(read("CELL_DCH", version).copy(rrcState = "IDLE"), read("IDLE", version))
+        for (version in listOf("efira-149", "76", null)) {
+            val now = read("CELL_DCH", version)
+            assertEquals(24.6, now.hsdpa!!.cqi!!, 1e-9)
+            assertEquals(33.3, now.hsdpa.initialBler!!, 1e-9)
+            assertEquals(24.6, now.hsdpa.carriers.single().cqi!!, 1e-9)
+            assertEquals(28.4, now.hsupa!!.nack!!, 1e-9)
+        }
+        // Before efira-149 the CQI beside a code count was an estimate, iBLER a share of other blocks, and NACK counted
+        // TTIs not sent.
+        val dated = read("CELL_DCH", "efira-147")
+        assertEquals(listOf(null, 5.8), listOf(dated.hsdpa!!.initialBler, dated.hsdpa.bler))
+        assertEquals(listOf(null, null, 8.0), listOf(dated.hsdpa.cqi, dated.hsdpa.carriers.single().cqi, dated.hsdpa.codes))
+        assertEquals(listOf(null, null, 34.8), listOf(dated.hsupa!!.ack, dated.hsupa.nack, dated.hsupa.dtx))
+    }
+
+    @Test
     fun wcdmaHspaDcAndAnonymization() {
         val line = """{"ms":1000,"carriers":[],"wcdma":{"tx":-12.5,"sir":10.4,"bler":1.5,"tpc_dl":48.0,"tpc_ul":51.2,""" +
             """"rrc":"CELL_DCH","rssi":-85.8,"rssi_rx":[-85.8,-95.0],"rssi_c1":-83.1,""" +
@@ -244,6 +270,9 @@ class DiagStatsTest {
         val back = DiagStats.parse(JSONObject(maskedJson.toString()))
         assertEquals(null, back.wcdma!!.cell)
         assertEquals(listOf(134, 134, 327), back.wcdma!!.cells.map { it.psc })
+        // A carrier known by its channel alone stays without a PSC.
+        val channel = DiagStats(1000, emptyList(), wcdma = DiagWcdma(cells = listOf(WcdmaCellMeas(10662, null, null, null, 1))))
+        assertEquals(channel, DiagStats.parse(JSONObject(channel.toJson { _, psc -> psc + 100 }.toString())))
         assertEquals(w.hsdpa, back.wcdma!!.hsdpa)
         assertEquals(w.hsupa, back.wcdma!!.hsupa)
     }

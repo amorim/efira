@@ -494,8 +494,10 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
         val segments = measurables.drop(1)
         val gap = 2.dp.roundToPx()
         val count = segments.size.coerceAtLeast(1)
-        val available = (constraints.maxWidth - gap * (count - 1)).coerceAtLeast(0)
         val natural = segments.map { it.maxIntrinsicWidth(constraints.maxHeight) }
+        // A menu as wide as its widest row asks without a limit: then it is as wide as the labels.
+        val whole = if (constraints.hasBoundedWidth) constraints.maxWidth else natural.sum() + gap * (count - 1)
+        val available = (whole - gap * (count - 1)).coerceAtLeast(0)
         val total = natural.sum().coerceAtLeast(1)
         val widths = IntArray(segments.size) { index ->
             if (total <= available) natural[index] + (available - total) / count else natural[index] * available / total
@@ -504,7 +506,7 @@ internal fun <T> Segmented(options: List<Segment<T>>, value: T, onChange: (T) ->
         if (widths.isNotEmpty()) widths[widths.lastIndex] += available - widths.sum()
         val placeables = segments.mapIndexed { index, measurable -> measurable.measure(Constraints.fixed(widths[index].coerceAtLeast(0), constraints.maxHeight)) }
         val pillPlaceable = pill.measure(Constraints.fixed(span.value.roundToInt().coerceAtLeast(0), constraints.maxHeight))
-        layout(constraints.maxWidth, constraints.maxHeight) {
+        layout(whole, constraints.maxHeight) {
             if (standing && chosen >= 0) pillPlaceable.place(left.value.roundToInt(), 0)
             var x = 0
             for (placeable in placeables) {

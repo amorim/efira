@@ -25,6 +25,16 @@ enum class CoreDomain(private val algorithms: List<String> = emptyList(), privat
 /** How the phone's last registration with one core went. */
 enum class RegistrationOutcome { REGISTERED, REJECTED, DEREGISTERED }
 
+/** Whether LTE hands a call over to 2G or 3G (CS fallback), by what the network answered to a registration for both. */
+enum class CsFallback {
+    YES,
+    /** Registered with the 2G / 3G core for SMS alone (24.301 9.9.3.0A). */
+    SMS_ONLY,
+    REFUSED,
+    /** The phone registered for data alone. */
+    NO,
+}
+
 /**
  * What a SIM and its network agreed on for one core. Each part is the last one signalled: the radio's protection is
  * chosen anew for every connection, the core's lasts until the next command.
@@ -42,6 +52,14 @@ data class NetworkTerms(
     val periodic: String? = null,
     /** Networks the phone may use like its own, "262-01". */
     val equivalent: List<String> = emptyList(),
+    /** LTE, 5G: the network carries IMS calls as data (VoPS), and emergency ones. Null: the accept does not say. */
+    val voice: Boolean? = null,
+    val emergency: Boolean? = null,
+    /** LTE: the SIM may not use NR beside it (restrictDCNR). */
+    val dcnrRestricted: Boolean? = null,
+    /** LTE: calls over 2G / 3G, and why the network refused them, "18 (CS domain not available)". */
+    val fallback: CsFallback? = null,
+    val fallbackCause: String? = null,
 )
 
 /**
@@ -102,12 +120,26 @@ class NetworkTermsTracker(private val decode: (L3Message) -> AsnNode?) {
         fun value(field: String) = body.child(field)?.value
         return when (value("messageType")) {
             "0x42", "0x49" -> {
-                calls(sim, value("epsAttachResult") ?: value("epsUpdateResult"), value("emmCause"), timer = null)
+                val result = value("epsAttachResult") ?: value("epsUpdateResult")
+                val cause = value("emmCause")
+                calls(sim, result, cause, timer = null)
+                val fallback = when {
+                    result != null && "combined" in result -> if (value("additionalUpdateResult") == SMS_ONLY) CsFallback.SMS_ONLY else CsFallback.YES
+                    cause != null -> CsFallback.REFUSED
+                    value("epsAttachResult") != null -> CsFallback.NO
+                    // A periodic update is for data alone and leaves the registration for calls as it was.
+                    else -> null
+                }
+                val features = body.child("epsNetworkFeatureSupport")
+                fun supported(field: String) = features?.child(field)?.value?.let { it == "supported" }
                 update(sim, CoreDomain.EPS) {
                     it.copy(
                         outcome = RegistrationOutcome.REGISTERED, cause = null,
                         // The extended value, where given, is the timer; an update that names none keeps it.
                         periodic = value("t3412ExtendedValue") ?: value("t3412Value") ?: it.periodic, equivalent = networks(body),
+                        voice = supported("imsVoiceOverPs"), emergency = supported("emergencyBearerServices"),
+                        dcnrRestricted = features?.child("restrictDcnr")?.value?.let { word -> word == "restricted" },
+                        fallback = fallback ?: it.fallback, fallbackCause = if (fallback == null) it.fallbackCause else cause.takeIf { fallback == CsFallback.REFUSED },
                     )
                 }
             }
@@ -125,8 +157,16 @@ class NetworkTermsTracker(private val decode: (L3Message) -> AsnNode?) {
         fun value(field: String) = body.child(field)?.value
         if (value("extendedProtocolDiscriminator") == "5GS session management") return false
         return when (value("messageType")) {
-            "0x42" -> update(sim, CoreDomain.FIVE_GS) {
-                it.copy(outcome = RegistrationOutcome.REGISTERED, cause = null, periodic = value("t3512Value") ?: it.periodic, equivalent = networks(body))
+            "0x42" -> {
+                // An accept without the field supports none of it (24.501 8.2.7.8). An emergency call may go through LTE.
+                val features = body.child("networkFeatureSupport")
+                fun supported(field: String) = features?.child(field)?.value.let { it != null && it != "not supported" }
+                update(sim, CoreDomain.FIVE_GS) {
+                    it.copy(
+                        outcome = RegistrationOutcome.REGISTERED, cause = null, periodic = value("t3512Value") ?: it.periodic, equivalent = networks(body),
+                        voice = supported("imsVoiceOverPs3gpp"), emergency = supported("emergencyServices") || supported("emergencyFallback"),
+                    )
+                }
             }
             "0x44" -> refused(sim, value("mmCause"), CoreDomain.FIVE_GS)
             "0x45", "0x47" -> update(sim, CoreDomain.FIVE_GS, change = ::left)
@@ -252,6 +292,7 @@ class NetworkTermsTracker(private val decode: (L3Message) -> AsnNode?) {
         val both = type != null && "combined" in type
         val calls = type != null && "IMSI" in type
         if (calls) update(sim, *CALLS, change = ::left)
+        if (calls && sims[sim - 1]?.get(CoreDomain.EPS)?.fallback != null) update(sim, CoreDomain.EPS) { it.copy(fallback = CsFallback.NO, fallbackCause = null) }
         if (both || !calls) update(sim, *data, change = ::left)
         return true
     }
@@ -305,6 +346,8 @@ class NetworkTermsTracker(private val decode: (L3Message) -> AsnNode?) {
         )
         val CALLS = arrayOf(CoreDomain.GSM_CS, CoreDomain.UMTS_CS)
         val DATA = arrayOf(CoreDomain.GSM_PS, CoreDomain.UMTS_PS)
+        /** The additional update result that leaves a registration for calls with SMS alone (24.301 9.9.3.0A). */
+        const val SMS_ONLY = "2"
         /** 24.008 10.5.5.14: the subscriber is unknown for calls alone. */
         const val IMSI_UNKNOWN = 2
         /** Illegal phone or SIM, no service at all, and refusals of the network, the area or the cell. */

@@ -40,6 +40,8 @@ data class NrDuplexing(
      * that had it): when true and [pMax] is null, p-Max was lifted and must not fall back to an older SIB1.
      */
     val ulInfo: Boolean = true,
+    /** The SSB beams the cell sends; null where RRC left them out (a sync on the same frequency). */
+    val ssb: SsbBeams? = null,
 )
 
 /** What RRC gave for an NR frequency (keyed by SSB channel): SSB subcarrier spacing (kHz) and band, where given. */
@@ -687,7 +689,8 @@ class NrFrameTracker(private val decode: (L3Message) -> AsnNode?) {
         val first = common.child("downlinkConfigCommon")?.child("frequencyInfoDL")?.child("frequencyBandList")?.children?.firstOrNull()
         val band = (if (sib) first?.child("freqBandIndicatorNR")?.value else first?.value ?: first?.child("freqBandIndicatorNR")?.value)?.toIntOrNull()
         val pMax = common.child("uplinkConfigCommon")?.child("frequencyInfoUL")?.child("p-Max")?.value?.toIntOrNull()
-        return NrDuplexing(band, patterns(common.child("tdd-UL-DL-ConfigurationCommon")), widthMhz(common, band), pMax = pMax)
+        val patterns = patterns(common.child("tdd-UL-DL-ConfigurationCommon"))
+        return NrDuplexing(band, patterns, widthMhz(common, band), pMax = pMax, ssb = SsbBeams.of(common.child("ssb-PositionsInBurst"), tdd = patterns.isNotEmpty()))
     }
 
     /**

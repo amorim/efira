@@ -81,10 +81,10 @@ class SiteCarrierTrackerTest {
         assertEquals(listOf(1300, 3050, 3749, 6400, 1444), lte.map { it.channel })
         // In the processor, messages wait for the SIM's next reading and take its serving cell.
         val processor = ModemProcessor(decoder)
-        assertNull(processor.onLogs(listOf(shannon(SIB3), shannon(SIB5))).carriers)
+        assertNull(processor.onLogs(listOf(shannon(SIB3), shannon(SIB5))).single().carriers)
         val cell = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 429, arfcn = 1300)
         processor.onReading(RadioSnapshot(SourceKind.SHANNON, 6_000, listOf(SimRadio(1, 0, "Telekom", NetworkMode.LTE, listOf(cell)))))
-        assertEquals(listOf(1300, 3050, 3749, 6400, 1444), processor.onLogs(emptyList()).carriers!!.getValue(key).map { it.channel })
+        assertEquals(listOf(1300, 3050, 3749, 6400, 1444), processor.onLogs(listOf(shannon(SIB3))).single().carriers!!.getValue(key).map { it.channel })
     }
 
     private companion object {

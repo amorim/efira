@@ -46,7 +46,7 @@ class ShellSamsungTest {
         assertEquals(15.0, report.nr!!.sinr!!, 0.0)
         val lines = ModemJournal.recent().filter { it.text.startsWith("Samsung ServiceMode") }.drop(journalBefore)
         assertEquals(listOf("Samsung ServiceMode: NR SA"), lines.map { it.text })
-        assertTrue(reader.status!!, reader.status!!.contains("n41+n41 · RSRP RSRQ SINR width SCS Tx CA"))
+        assertTrue(reader.status!!, reader.status!!.contains("n41+n41 · RSRP RSRQ SINR width SCS Tx BLER CA"))
 
         // The next screen's first rows do not replace the complete report.
         val next = ServiceModeScreens.log(ServiceModeScreens.S26_NR_SA_EARLIER, sec + 1)
@@ -347,7 +347,7 @@ class ShellSamsungTest {
         assertFalse(text.contains("1234abc"))
         assertTrue(text.contains("  NR ARFCN=528996"))
         assertTrue(text.contains("  PUCCH Tx=23.0 dBm"))
-        assertTrue(text.contains("  NR_BLER: 0.00"))
+        assertTrue(text.contains("  NR_ANT MAX RSRP: -59"))
         assertTrue(text.lines().filter { it.startsWith("| ") }.all { it.length <= 2 + 64 })
         assertEquals(1, text.split("== last screen ==").size - 1)
 

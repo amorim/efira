@@ -19,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -35,6 +36,20 @@ internal interface ShellRunner {
 
     /** Starts a long-running command whose output is read as it arrives; [Running.stop] ends it. */
     fun start(command: Array<String>): Running
+
+    /** The output of a command that may take longer than [run] waits: read to its end, ended when cancelled. */
+    suspend fun whole(command: String): String {
+        val process = runInterruptible(Dispatchers.IO) { start(arrayOf("/system/bin/sh", "-c", command)) }
+        return suspendCancellableCoroutine { waiting ->
+            waiting.invokeOnCancellation { process.stop() }
+            // Reading can't be interrupted, so it has a thread of its own; the end of the command releases it.
+            thread(name = "efira-shell-whole", isDaemon = true) {
+                val said = runCatching { process.output.bufferedReader().readText() }
+                process.stop()
+                waiting.resumeWith(said)
+            }
+        }
+    }
 }
 
 private object ShizukuRunner : ShellRunner {
@@ -219,11 +234,13 @@ class ShellReading(
     private val nudges = Channel<Unit>(Channel.CONFLATED)
     private val numbers = AtomicLong()
 
-    /** QoS per data call for each phone, as the log last reported it. */
-    private val qos = ConcurrentHashMap<Int, Map<Int, DataCallQos.Call>>()
+    private val qos = CallQos()
 
     /** Per-phone link estimates and the modem's latest activity counters. */
     private val capacities = LinkEstimates()
+
+    /** Kept across watches: a channel's width does not depend on them. */
+    private val lteWidths = LteWidths()
 
     @Volatile
     private var span: ModemActivity.Counters? = null
@@ -247,8 +264,7 @@ class ShellReading(
     private fun publishLinks(phones: Map<Int, ShellPhone>, at: Long) {
         val changed = synchronized(published) {
             phones.mapNotNull { (phone, state) ->
-                val named = qos[phone].orEmpty()
-                val links = (state.links ?: return@mapNotNull null).map { link -> named[link.id]?.let { link.copy(qci = link.qci ?: it.qci, nrQos = if (link.qci != null) link.nrQos else it.nrQos, flows = it.flows) } ?: link }
+                val links = (state.links ?: return@mapNotNull null).map { qos.named(phone, it) }
                 if (linksShown.put(phone, links) == links) null else ShellLogs.links(numbers.incrementAndGet(), at, phone + 1, links)
             }
         }
@@ -304,6 +320,7 @@ class ShellReading(
         // The modem's own log is read (MediatekSource.overShell): it says all of this itself.
         if (reading !is Reading.Cells || reading.snapshot.source == SourceKind.MEDIATEK) return reading
         val now = reading.snapshot.takenAt
+        for (sim in reading.snapshot.sims) lteWidths.note(sim, now)
         val freshRegistry = now - answeredAt < FRESH_MS
         val sec = samsung
         val freshSamsung = sec?.fresh(now) != null
@@ -318,7 +335,7 @@ class ShellReading(
         mo?.observe(reading)
         val freshMoto = mo?.hasFresh(now) == true
         if (!freshRegistry && !freshSamsung && !freshOplus && !freshUnisoc && !freshUnisocLog && !freshMoto && !samsungRrc.known && !samsungCalls.known) return reading
-        val sims = if (freshRegistry) reading.snapshot.sims.map { sim -> sim.withCarriers(carriers[sim.slot]) } else reading.snapshot.sims
+        val sims = if (freshRegistry) reading.snapshot.sims.map { sim -> sim.withCarriers(carriers[sim.slot]) { lteWidths.of(sim, it) } } else reading.snapshot.sims
         var shown = reading.copy(snapshot = reading.snapshot.copy(source = SourceKind.SHIZUKU, sims = sims))
         // MediaTek figures, when its L1 is read through the RIL.
         val reader = mtk
@@ -383,6 +400,8 @@ class ShellReading(
         spanWallMs = null
         var phonesKnown = emptySet<Int>()
         var registryHadCarriers = false
+        var pastJob: kotlinx.coroutines.Job? = null
+        var pastAt = 0L
         var mtkJob: kotlinx.coroutines.Job? = null
         var unisocJob: kotlinx.coroutines.Job? = null
         var unisocLogJob: kotlinx.coroutines.Job? = null
@@ -453,7 +472,15 @@ class ShellReading(
                 if (tail?.alive != true) {
                     heard = 0
                     followedAt = started
+                    // A follower that keeps breaking off does not have the past read each time.
+                    val past = started - pastAt > PAST_AGAIN_MS
+                    if (past) qos.anew()
                     tail = runCatching { follow(runner) }.getOrNull()
+                    if (past && tail != null) {
+                        pastAt = started
+                        pastJob?.cancel()
+                        pastJob = launch { readPast(runner) }
+                    }
                 }
                 if (ShellSamsung.likely()) {
                     (samsung ?: ShellSamsung(opened = { samsungSlot() }, calling = { this@ShellReading.calling() }, onRow = { rows.trySend(Unit) }, onScreen = { onSamsungScreen() }).also { samsung = it }).ensure(runner)
@@ -524,8 +551,7 @@ class ShellReading(
                     // Motorola: its telephony service, once per watch (a binder call as the shell user: Shizuku only).
                     if (motoJob == null && runner === ShizukuRunner && ShellMoto.likely()) {
                         val reader = ShellMoto(
-                            MotorolaService(ShizukuGate), calling = { this@ShellReading.calling() },
-                            onEvent = { slot, at, title, detail -> onLogs(listOf(ShellLogs.event(numbers.incrementAndGet(), at, slot + 1, title, detail))) },
+                            MotorolaService(ShizukuGate), calling = { this@ShellReading.calling() }, logRead = { modemLogRead() },
                         ).also { moto = it }
                         motoJob = launch { reader.run() }
                     }
@@ -566,6 +592,9 @@ class ShellReading(
 
     /** Whether a Samsung modem's own log is read beside this: what the phone's says of a call then waits for it. */
     var besideModemLog: () -> Boolean = { false }
+
+    /** Whether the modem's log is read without root, whichever maker's: Motorola's telephony service is left alone then. */
+    var modemLogRead: () -> Boolean = { false }
     private val pace = ModemPace({ besideModemLog() })
 
     /** The log of Samsung's IMS service, and the process it is of. */
@@ -612,6 +641,21 @@ class ShellReading(
     /** The modem's messages with the SIP of the phone's own log in its place among them. */
     fun withSip(logs: List<QcLogRaw>): List<QcLogRaw> = pace.among(logs)
 
+    /** The data calls made before the radio log is followed: their QoS is told only then. */
+    private suspend fun readPast(runner: ShellRunner) {
+        val held = try {
+            withTimeoutOrNull(PAST_TIMEOUT_MS) { runner.whole(RadioLog.PAST_CALLS) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            null
+        }
+        val lines = held.orEmpty().lineSequence().mapNotNull(RadioLog::parse).toList()
+        ModemJournal.add(if (held == null) "Radio log: its past could not be read" else "Radio log: ${lines.size} lines of data calls from before")
+        qos.past(lines)
+        nudges.trySend(Unit)
+    }
+
     /** Follows the radio log from now on, on its own thread until the process ends. */
     private fun follow(runner: ShellRunner): Running {
         // On MediaTek also rild's AT-tagged lines, which carry the modem's engineering messages.
@@ -656,12 +700,7 @@ class ShellReading(
                     }
                     if (DATA_CALL in line) {
                         heard++
-                        // Responses and unsolicited lists (not requests) carry each call's QoS.
-                        RadioLog.parse(line)?.takeIf { !it.request }?.let { calls ->
-                            val named = DataCallQos.parse(calls.rest).associateBy { it.cid }
-                            // A call-list update replaces all; a setup response adds one call.
-                            if (calls.name == CALL_LIST) qos[calls.phone] = named else if (named.isNotEmpty()) qos[calls.phone] = qos[calls.phone].orEmpty() + named
-                        }
+                        RadioLog.parse(line)?.takeIf { it.name in CALLS_TOLD }?.let(qos::on)
                         nudges.trySend(Unit)
                     }
                     if (RadioLogEvents.NAMES.none { it in line }) return@forEachLine
@@ -702,7 +741,14 @@ class ShellReading(
 
         const val CARRIERS = "UNSOL_PHYSICAL_CHANNEL_CONFIG"
         const val DATA_CALL = "DATA_CALL"
-        const val CALL_LIST = "UNSOL_DATA_CALL_LIST_CHANGED"
+
+        /** The lines with the calls' QoS: a setup's response and the list. */
+        val CALLS_TOLD = setOf("SETUP_DATA_CALL", DataCallQos.LIST)
+
+        /** The radio log's past is asked for this long: a slow phone takes 15 s over it. */
+        const val PAST_TIMEOUT_MS = 40_000L
+        const val PAST_AGAIN_MS = 60_000L
+
         const val ENWINFO = "+ENWINFO:"
 
         /** A line with the modem's estimate of the link (UNSOL_LCE_INFO_RECV). */

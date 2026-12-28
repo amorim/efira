@@ -16,6 +16,7 @@ import com.efira.app.modem.qc.DiagStats
 import com.efira.app.modem.qc.SourceTotals
 import com.efira.app.modem.qc.downMbps
 import com.efira.app.modem.qc.downMbpsOf
+import com.efira.app.modem.qc.lteTxPower
 import com.efira.app.modem.qc.toJson
 import com.efira.app.modem.qc.upMbps
 import com.efira.app.modem.qc.upMbpsOf
@@ -253,6 +254,9 @@ class SamsungServiceModeTest {
         assertEquals(ServiceModeCall(both("AMR-WB 23.85"), ImsVoice.LTE), call(exynos, "VC : 23.850(VOLTE WB)"))
         assertEquals(ServiceModeCall(both(null), ImsVoice.LTE), call(exynos, "VC : 5.900(VOLTE NB)"))
 
+        // Two spaces before the rate, as an SM8550 prints it in VoNR and VoLTE.
+        assertEquals("AMR 12.2", call(ServiceModeScreens.S_NR_SA_LOADED, "AMR:NB  12.2 kbit/s")!!.codecs.down)
+        assertEquals("EVS-WB 24.4", call(ServiceModeScreens.S_LTE_CA_LOADED, "EVS:WB  24.4 kbit/s")!!.codecs.up)
         // A 2G page's own `RAT: GSM(2G), Band:…` and codec rows are no IMS call.
         assertNull(call(ServiceModeScreens.S_GSM_900, "AMR-NB 7.40 kbit /s"))
         assertNull(read(ServiceModeScreens.E_GSM).report!!.call)
@@ -341,12 +345,82 @@ class SamsungServiceModeTest {
     }
 
     @Test
-    fun blerOfUnknownUnitIsNeverRead() {
-        val r = read(ServiceModeScreens.S26_NR_SA_EARLIER)
-        assertEquals(26.0, r.report!!.nr!!.sinr!!, 0.0)
-        assertTrue("NR_BLER: 0.00" in r.unmatched)
-        assertTrue(r.fields.none { it.contains("BLER", ignoreCase = true) })
-        assertTrue("NR_BLER: 12.56" in read(ServiceModeScreens.S_NR_SA_N41).unmatched)
+    fun theLastSecondsBlerAndSlotsWithAGrant() {
+        val r = read(ServiceModeScreens.S_NR_SA_LOADED)
+        val diag = r.report!!.mergeInto(readingOf(nrSaSim(1, pci = 101))).reading.snapshot.sims.single().diag!!
+        val pcell = diag.nr.single { it.pcell == true }
+        assertEquals(listOf(10.95, 84.05, null), listOf(pcell.bler, pcell.dlSlots, pcell.dlGrants))
+        // They are the PCell's alone.
+        assertTrue(diag.nr.filter { it.pcell == false }.all { it.bler == null && it.dlSlots == null })
+        // In the log and out of it again.
+        val again = DiagStats.parse(diag.toJson())
+        assertEquals(listOf(10.95, 84.05), again.nr.single { it.pcell == true }.let { listOf(it.bler, it.dlSlots) })
+        // Rows that stand still, or mean something else than the modem's own figure of that name.
+        for (row in listOf("NR_ANT MAX RSRP: -97", "NR_ANT MIN RSRP: -105", "NR_CDRX: Active")) assertTrue(row, row in r.unmatched)
+        assertNull(diag.drx)
+    }
+
+    @Test
+    fun aSecondWithoutAGrantHasNoBler() {
+        fun nr(vararg rows: Pair<String, String>) = read(
+            ServiceModeScreens.S_NR_SA_LOADED.map { row -> rows.firstOrNull { row.startsWith(it.first) }?.second ?: row },
+        ).report!!.nr!!
+        val quiet = nr("NR_DL Scheduling" to "NR_DL Scheduling: 0.00", "NR_BLER" to "NR_BLER: 0.00")
+        assertEquals(listOf(null, 0.0), listOf(quiet.bler, quiet.dlSlots))
+        // Without the slots there is no telling whether a 0.00 is one.
+        val unknown = nr("NR_DL Scheduling" to "NR_DL Scheduling: --")
+        assertEquals(listOf(null, null), listOf(unknown.bler, unknown.dlSlots))
+        // A window's edges take a full second a little over 100 %; more is no share.
+        assertEquals(100.0, read(ServiceModeScreens.S_LTE_NSA_LOADED).report!!.nr!!.dlSlots!!, 0.0)
+        assertNull(nr("NR_DL Scheduling" to "NR_DL Scheduling: 655.35").dlSlots)
+        assertNull(nr("NR_BLER" to "NR_BLER: 655.35").bler)
+        assertEquals(listOf(12.56, 67.44), read(ServiceModeScreens.S_NR_SA_N41).report!!.nr!!.let { listOf(it.bler, it.dlSlots) })
+        assertEquals(listOf(null, null), read(ServiceModeScreens.S26_NR_SA).report!!.nr!!.let { listOf(it.bler, it.dlSlots) })
+    }
+
+    @Test
+    fun theCodecOfACallOn2g() {
+        val r = read(ServiceModeScreens.S_GSM_CALL)
+        assertEquals("AMR-WB 12.65", r.report!!.gsm!!.codec)
+        assertNull(r.report.call)
+        assertNull(r.report.gsm.txDbm)
+        val serving = RadioCell(Rat.GSM, CellRole.PRIMARY, mcc = "262", mnc = "02", arfcn = 4)
+        val diag = r.report.mergeInto(readingOf(SimRadio(2, 1, "Test", NetworkMode.GSM, listOf(serving)))).reading.snapshot.sims.single().diag!!
+        assertEquals("AMR-WB 12.65", diag.gsm!!.codec)
+        // It is no IMS call's, so that call's page does not come.
+        assertNull(diag.speech)
+        assertEquals("AMR-WB 12.65", DiagStats.parse(diag.toJson()).gsm!!.codec)
+        // The narrow band's row; a page that is idle itself has none, whatever call the row is of.
+        fun codec(state: String, row: String) = read(
+            ServiceModeScreens.S_GSM_CALL.map { if (it.startsWith("GSM900")) "GSM900 : $state" else if (it.startsWith("AMR-WB")) row else it },
+        ).report!!.gsm!!.codec
+        assertEquals("AMR 7.4", codec("CONN", "AMR-NB 7.40 kbit /s"))
+        assertNull(codec("IDLE", "AMR-WB 12.65 kbit /s"))
+        assertNull(codec("CONN", "VOC : AdaptiveRate"))
+    }
+
+    @Test
+    fun theLtePowerIsThePuschs() {
+        val sim = diagOf(ServiceModeScreens.S_LTE_CA_LOADED, lteSim(201, 2850, "262", "02").copy(subscriptionId = 2, slot = 1))
+        val diag = sim.diag!!
+        assertEquals(listOf(23.0, null, null), diag.carriers.sortedBy { it.slot }.map { it.ulPower })
+        assertNull(diag.totals)
+        assertEquals(23.0, diag.lteTxPower!!, 0.0)
+        // Beside an NR leg each has its own.
+        val nsa = read(ServiceModeScreens.S_LTE_NSA_LOADED).report!!
+        assertEquals(listOf(21.0, 10.0, null), listOf(nsa.primary!!.puschDbm, nsa.nr!!.pucchDbm, nsa.nr.puschDbm))
+        // The modem's own records have a power per channel: not the phone's one.
+        assertNull(diag.copy(ratesMeasured = true).lteTxPower)
+    }
+
+    @Test
+    fun theSnrOfAnScellIsNoSinr() {
+        val sim = diagOf(ServiceModeScreens.S_LTE_CA_LOADED, lteSim(201, 2850, "262", "02").copy(subscriptionId = 2, slot = 1))
+        val carriers = sim.diag!!.carriers.sortedBy { it.slot }
+        assertEquals(listOf(2, 2, 2), carriers.map { it.state })
+        assertEquals(listOf(5.0, null, null), carriers.map { it.sinr })
+        assertEquals(listOf(-103.0, -105.0, -108.0), carriers.map { it.rsrp })
+        assertEquals(listOf(-15.0, -17.0, -20.0), carriers.map { it.rsrq })
     }
 
     @Test
@@ -419,10 +493,10 @@ class SamsungServiceModeTest {
         assertEquals(825, s1.earfcn)
         assertEquals(496, s1.pci)
         assertEquals(-64.0, s1.rsrp!!, 0.0)
-        assertEquals(24.6, s1.sinr!!, 0.0)
-        // Empty NR rows give no leg; the LTE power names no channel; MIMO rows have no defined meaning.
+        assertNull(s1.sinr)
+        // Empty NR rows give no leg; MIMO rows have no defined meaning.
         assertNull(report.nr)
-        assertTrue("LTE Tx=-13 dBm" in r.fields)
+        assertTrue("LTE PUSCH Tx=-13 dBm" in r.fields)
         assertTrue("PCC MIMO Configured=2" in r.fields)
         assertTrue("NR-RSRP: -- SINR: -- RSRQ: --" in r.unmatched)
     }
@@ -453,7 +527,8 @@ class SamsungServiceModeTest {
         val p = report.primary!!
         assertEquals(901, p.earfcn)
         assertEquals(476, p.pci)
-        assertTrue(r.fields.none { it.startsWith("LTE Tx") })
+        assertTrue(r.fields.none { it.startsWith("LTE PUSCH Tx") })
+        assertNull(p.puschDbm)
         assertTrue("TX pwr : -128 dBm" in r.unmatched)
         // The SCell is only added.
         assertTrue(report.secondaries.values.none { it.active })
@@ -1454,9 +1529,7 @@ class SamsungServiceModeTest {
         assertTrue(scells.all { it.sinr == null })
         assertEquals(listOf(false, false, false, false, false), scells.map { it.ulConfigured })
         assertEquals(scells.map { it.earfcn!!.toInt() }, sim.secondary.filter { it.rat == Rat.LTE }.map { it.arfcn })
-        // Neither BLER nor scheduling is read; both stay in the capture.
-        assertNull(sim.diag!!.nr.single().bler)
-        assertTrue("NR_BLER: 9.05" in r.unmatched && "NR_DL Scheduling: 70.95" in r.unmatched)
+        assertEquals(listOf(9.05, 70.95), sim.diag!!.nr.single().let { listOf(it.bler, it.dlSlots) })
     }
 
     @Test
@@ -1531,11 +1604,11 @@ class SamsungServiceModeTest {
         assertEquals(SourceTotals(nrDown = 0.0, nrUp = 114.0, nrTxPower = 16.0), totals(ServiceModeScreens.E_NR_SA_SPLIT))
         assertEquals(SourceTotals(lteDown = 0.0, lteUp = 0.0, nrDown = 0.0, nrUp = 1.1, lteTxPower = 19.0, nrTxPower = 2.0), totals(ServiceModeScreens.M_LTE_NSA_FULL))
         assertEquals(SourceTotals(nrDown = 0.0, nrTxPower = 20.0), totals(ServiceModeScreens.M_NR_SA))
-        // Snapdragon pages have powers only; one of a named channel is that channel's.
-        assertEquals(SourceTotals(lteTxPower = -13.0), totals(ServiceModeScreens.S_LTE_CA))
+        // Snapdragon pages have powers only; one of a known channel is that channel's.
+        assertNull(totals(ServiceModeScreens.S_LTE_CA))
         assertEquals(SourceTotals(nrTxPower = 15.0), totals(ServiceModeScreens.S26_NR_SA))
         assertNull(totals(ServiceModeScreens.S26_NR_SA_CA))
-        assertEquals(SourceTotals(lteTxPower = 5.0), totals(ServiceModeScreens.S_LTE_NSA))
+        assertNull(totals(ServiceModeScreens.S_LTE_NSA))
         assertNull(totals(ServiceModeScreens.S_LTE_UNDER_1X))
     }
 
@@ -1547,7 +1620,7 @@ class SamsungServiceModeTest {
         assertNull(lte.lteTxPower)
         assertEquals(0.0, lte.lteDown!!, 0.0)
         assertNull(idle(ServiceModeScreens.E_NR_SA_REST, "RRC: CONNECTED", "RRC: IDLE")!!.nrTxPower)
-        assertNull(idle(ServiceModeScreens.S_LTE_CA, "LTE RRC:CONN", "LTE RRC:IDLE"))
+        assertNull(read(ServiceModeScreens.S_LTE_CA.map { it.replace("LTE RRC:CONN", "LTE RRC:IDLE") }).report!!.primary!!.puschDbm)
         assertNull(idle(ServiceModeScreens.S26_NR_SA, "NR_RRC: CONNECTED", "NR_RRC: IDLE"))
         assertNull(idle(ServiceModeScreens.M_LTE_NSA_FULL, "LTE RRC: CONN", "LTE RRC: IDLE")!!.lteTxPower)
         assertNull(idle(ServiceModeScreens.M_LTE_NSA_FULL, "ENDC Status: Active", "ENDC Status: Inactive")!!.nrTxPower)

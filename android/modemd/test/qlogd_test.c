@@ -4,27 +4,41 @@
  * left out; a burst of signalling is kept whole; after lost frames the units are found again; a modem clock that is not set is put on the phone's; "stats" with
  * nothing new are "same"; the masks written; a logger that traces nothing with them gets Samsung's; the property of a
  * recorder that is gone is cleared; a recording joined is read from near its end and left alone; nothing is left when the
- * helper goes. On the computer:
+ * helper goes; a run whose helper and guard were killed together is ended by the next helper, nobody else's; a recorder the
+ * app starts and stops is only read; Xiaomi's logger is told, kept in order and left as Samsung's. On the computer:
  *   cc -w -I android/modemd/test/host -o /tmp/qlogd_test android/modemd/test/qlogd_test.c && /tmp/qlogd_test /tmp
  */
 #include <stdio.h>
 #include <string.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
-static char dir[200], folder[220], am[220], flag[220], logged[220];
+static char dir[200], folder[220], am[220], flag[220], logged[220], mark_file[220];
 static const char *network = "NR,Unknown";
 static int test_property(const char *name, char *value) {
-    strcpy(value, !strcmp(name, "gsm.network.type") ? network : !strcmp(name, "dev.silentlog.on") && access(flag, F_OK) == 0 ? "On" : "");
+    const int on = access(flag, F_OK) == 0;
+    strcpy(value, !strcmp(name, "gsm.network.type") ? network : !strcmp(name, "dev.silentlog.on") && on ? "On" : !strcmp(name, "debug.offline_log.enable") ? (on ? "true" : "false") : "");
     return (int)strlen(value);
 }
 #define __system_property_get(name, value) test_property(name, value)
 #define LOGGER_AM am
 #define LOGGER_LOGCAT "/usr/bin/true"
 #define LOGGER_PROC "/tmp/efira_qlogd_test_proc"
+#define LOGGER_MARK mark_file
+#define MI "/tmp/efira_qlogd_test_mi"
+#define XIAOMI_DIRS MI "/Xiaomi/diag_logs", MI "/diag_logs"
+#define XIAOMI_ABOVE MI "/Xiaomi"
+#define XIAOMI_MARK mark_file
+#define XIAOMI_ASK_MS 300
+#define XIAOMI_ENDS_MS 1500
+#define XIAOMI_RC MI ".rc"
+#define GUARD_LOOK_MS 100
+#define DIAL_WAIT_MS 300
+#define FOLLOW_ENDING_MS 6000
 #define FOLLOW_START_MS 2500
 #define FOLLOW_AGAIN_MS 1500
 #define FOLLOW_AM_MS 1500
 #define FOLLOW_OFF_MS 3000
+#define WATCH_START_MS 1500
 #define EFIRA_TEST
 #include "../efira-qlogd.c"
 
@@ -530,13 +544,14 @@ static void legacy(void) {
 }
 
 /* The frames of a mask file, told apart and checked. */
+static int mask_event_frames, mask_event_bits, mask_event_ours;   /* of the last mask read: its 0x82s, and the last one's bits */
 static int mask_frames(const char *name, int *logs, int *b8d8, int *b8c0, int *texts, int *trace, int *spoilt) {
     char path[300];
     snprintf(path, sizeof path, "%s/Diag_%s.cfg", folder, name);
     static uint8_t raw[1 << 16], f[1 << 14];
     int fd = open(path, O_RDONLY), n = (int)read(fd, raw, sizeof raw), k = 0, count = 0;
     close(fd);
-    *logs = *b8d8 = *b8c0 = *texts = *trace = *spoilt = 0;
+    *logs = *b8d8 = *b8c0 = *texts = *trace = *spoilt = mask_event_frames = 0;
     for (int i = 0; i < n; i++) {
         if (raw[i] == 0x7D) { f[k++] = raw[++i] ^ 0x20; continue; }
         if (raw[i] != 0x7E) { f[k++] = raw[i]; continue; }
@@ -545,6 +560,14 @@ static int mask_frames(const char *name, int *logs, int *b8d8, int *b8c0, int *t
             const int items = (int)le32(f + 12);
             for (int b = 0; b < items; b++) *logs += f[16 + b / 8] >> b % 8 & 1;
             if (f[8] == 0xB) { *b8d8 = f[16 + 0x8D8 / 8] >> 0x8D8 % 8 & 1; *b8c0 = items > 0x8C0 && f[16 + 0x8C0 / 8] >> 0x8C0 % 8 & 1; }
+        }
+        if (f[0] == 0x82) {              /* as in the phones' own masks: the count is at 4, the bits from 6 on */
+            const int bits = le16(f + 4), was = mask_event_frames ? mask_event_bits : 0;
+            mask_event_bits = bits;
+            *spoilt += f[1] || f[2] || f[3] || bits <= was || k - 2 != 6 + (bits + 7) / 8;
+            mask_event_ours = 0;
+            for (int e = 0; e < NEVENTS; e++) mask_event_ours += EVENT_IDS[e] < bits && f[6 + EVENT_IDS[e] / 8] >> EVENT_IDS[e] % 8 & 1;
+            mask_event_frames++;
         }
         *texts += f[0] == 0x7D && f[1] == 4;
         *trace += f[0] == 0x4B && f[1] == 0x44 && k - 2 == 160 && f[16] == 35;
@@ -560,6 +583,7 @@ static void masks(void) {
     CHECK("the masks are written", mask_write(MASK_OWN, 0) && mask_write(MASK_ALL, 1));
     int n = mask_frames(MASK_OWN, &logs, &b8d8, &b8c0, &texts, &trace, &spoilt);
     CHECK("the app's: its logs, no text traces, the trace on", n > 8 && !spoilt && logs >= NCODES && logs < 1000 && b8d8 && !b8c0 && !texts && trace == 1);
+    CHECK("... and its events, shorter masks first", mask_event_frames == 3 && mask_event_bits > EVENT_IDS[NEVENTS - 1] && mask_event_ours == NEVENTS);
     n = mask_frames(MASK_ALL, &logs, &b8d8, &b8c0, &texts, &trace, &spoilt);
     CHECK("everything's: every radio log", n > 8 && !spoilt && logs >= 6 * 4096 && b8d8 && b8c0 && !texts && trace == 1);
 }
@@ -668,7 +692,559 @@ static void joined(void) {
     CHECK("... and left as it is", !said("am") && !said("LOG_ST") && there("log/cp/run/a.qdss"));
 }
 
+/* ── A run left behind ────────────────────────────────────────────────── */
+
+static void sh(const char *what, const char *a, const char *b) {
+    char cmd[1200];
+    snprintf(cmd, sizeof cmd, what, a, b, a, b);
+    system(cmd);
+}
+
+/* What is there after a run was left: the logger on, its captures in log/cp/run, those of [other] in log/cp/theirs, a second newer;
+ * the mark of a helper [helper] with a guard [guard]. */
+static void left(int helper, int guard, int other) {
+    fresh_run(0);
+    am_writes("");
+    follow_since = 0;
+    follow_fd = -1;
+    log_phase = LOG_OFF;
+    log_asked = 0;
+    sh("mkdir -p '%s/run' '%s/theirs'", folder, folder);
+    sh("mkdir -p '%s/log/ap_silentlog/run'; echo x > '%s/log/ap_silentlog/run/main.log'", dir, dir);
+    file_put("Diag_efira.cfg", "x", 1);
+    file_put("silentlog_size", "2\n1", 3);
+    file_put("run/a.qdss", file, file_n);
+    if (other) {
+        sh("sleep 1; touch '%s/theirs/b.qdss'", folder, "");
+    }
+    FILE *f = fopen(mark_file, "w");
+    fprintf(f, "%d %d\nown %s/Diag_efira.cfg\nown %s/silentlog_size\nrun %s/run\nown /etc/hosts\nrun %s/../run\n", helper, guard, folder, folder, folder, folder);
+    fclose(f);
+}
+static int gone_pid(void) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(0);
+    waitpid(pid, NULL, 0);
+    return (int)pid;
+}
+static pid_t living(void) {
+    pid_t pid = fork();
+    if (pid == 0) { pause(); _exit(0); }
+    return pid;
+}
+static void end_of(pid_t pid) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); }
+/* The guard this test's own runs started: they are to leave nothing running. */
+static void ours_over(void) {
+    if (guard_fd >= 0) close(guard_fd);
+    guard_fd = -1;
+    if (guard_pid > 0) waitpid(guard_pid, NULL, 0);
+    guard_pid = 0;
+    log_marked = 0;
+    follow_close();
+}
+
+/* ... its guard not waited for: it stays until the logger is off. */
+static void ours_left(void) {
+    guard_pid = 0;
+    ours_over();
+}
+
+static void left_runs(void) {
+    const int dead = gone_pid();
+    left(dead, dead, 0);
+    log_open();
+    CHECK("a run left behind is ended first, as starting", log_phase == LOG_ENDING && !strcmp(log_word(), "starting") && !said("LOG_START"));
+    sh("mkdir -p '%s/log/ap_silentlog/old'; echo x > '%s/log/ap_silentlog/old/main.log'", dir, dir);
+    phone_log_clear();
+    CHECK("... nothing of others removed meanwhile", there("log/ap_silentlog/old/main.log"));
+    asked("{\"cmd\":\"log_start\"}");
+    CHECK("... nor started before", log_phase == LOG_ENDING && !said("LOG_START"));
+    log_turn();
+    CHECK("... the logger is stopped, once", said("LOG_STOP") == 1 && log_phase == LOG_ENDING);
+    log_turn();
+    CHECK("... then this helper's own begins", said("LOG_STOP") == 1 && said("--es profile efira") == 1 && !log_joined);
+    CHECK("... what the run left is removed", !there("log/cp/run") && !there("log/ap_silentlog/run"));
+    CHECK("... and nothing else", there("log/cp/theirs") && there("log/ap_silentlog/old/main.log") && access("/etc/hosts", F_OK) == 0);
+    turns(1);
+    CHECK("... and is read", log_phase == LOG_READING);
+    ours_over();
+    CHECK("... its mark goes with it", access(mark_file, F_OK) != 0 && access(flag, F_OK) != 0);
+
+    left(dead, dead, 1);
+    log_open();
+    CHECK("someone else's recording since: joined, left as it is", log_joined && log_phase == LOG_READING && !said("LOG_ST") && there("log/cp/run/a.qdss"));
+    ours_over();
+
+    pid_t other = living();
+    left((int)other, dead, 0);
+    log_open();
+    CHECK("another app's helper at work: joined", log_joined && !said("LOG_ST") && access(mark_file, F_OK) == 0);
+    ours_over();
+    end_of(other);
+
+    other = living();
+    left(dead, (int)other, 0);
+    log_open();
+    log_turn();
+    log_turn();
+    CHECK("its guard still at it: waited for", log_phase == LOG_ENDING && !said("LOG_ST"));
+    unlink(flag);
+    unlink(mark_file);
+    end_of(other);
+    log_turn();
+    CHECK("... then begun", log_phase == LOG_STARTING && said("LOG_START") == 1 && !said("LOG_STOP") && !log_joined);
+    turns(1);
+    ours_over();
+
+    left(dead, dead, 0);
+    unlink(flag);
+    log_open();
+    CHECK("a run stopped by someone: what it left is removed", !there("log/cp/run") && there("log/cp/theirs") && said("LOG_START") == 1 && !said("LOG_STOP"));
+    turns(1);
+    ours_over();
+
+    left(dead, dead, 0);
+    sh("printf '#!/bin/sh\\necho \"$@\" >> \"%s\"\\n' > '%s'", logged, am);      /* a logger that stops for nobody */
+    log_open();
+    log_turn();
+    ending_since -= FOLLOW_ENDING_MS;
+    log_turn();
+    CHECK("one that does not end is joined", log_joined && log_phase == LOG_READING && said("LOG_STOP") == 1 && access(mark_file, F_OK) == 0);
+    ours_over();
+    unlink(mark_file);
+    unlink(flag);
+}
+
+static void run_noted(void) {
+    fresh_run(0);
+    am_writes("");
+    unlink(flag);
+    log_phase = LOG_OFF;
+    log_open();
+    turns(1);
+    file_put("run2/a.qdss", file, file_n);
+    turns(2);
+    struct mark m;
+    char capture[400];
+    snprintf(capture, sizeof capture, "%s/run2/b.qdss", folder);
+    CHECK("a run notes whose it is and where it writes", mark_read(&m, capture) && m.helper == getpid() && m.guard == guard_pid && m.runs == 1 && m.known);
+    snprintf(capture, sizeof capture, "%s/run20/b.qdss", folder);
+    CHECK("... not a folder that only begins alike", mark_read(&m, capture) && !m.known);
+    ours_over();
+    CHECK("... and leaves nothing", access(mark_file, F_OK) != 0 && !there("log/cp/run2"));
+}
+
+/* The helper and its guard killed at once, as Android does: the logger records on, and the next helper ends that. */
+static pid_t helper_of(int *to, int *from) {
+    int a[2], b[2];
+    pipe(a);
+    pipe(b);
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(a[0], 0);
+        dup2(b[1], 1);
+        close(a[1]);
+        close(b[0]);
+        log_phase = LOG_OFF;
+        _exit(log_main());
+    }
+    close(a[0]);
+    close(b[1]);
+    *to = a[1];
+    *from = b[0];
+    return pid;
+}
+static int answers_word(int to, int from, const char *word, int ms) {
+    static const char ask[] = "{\"cmd\":\"stats\",\"sim\":1,\"wait\":0}\n";
+    for (int64_t until = real_mono() + ms; real_mono() < until; usleep(100 * 1000)) {
+        char got[8192];
+        write(to, ask, sizeof ask - 1);
+        ssize_t n = read(from, got, sizeof got - 1);
+        got[n > 0 ? n : 0] = 0;
+        if (strstr(got, word)) return 1;
+    }
+    return 0;
+}
+static void killed_together(void) {
+    follow_close();
+    sh("rm -rf '%s/log'; rm -f '%s'", dir, flag);
+    am_writes("");
+    int to, from;
+    pid_t pid = helper_of(&to, &from);
+    CHECK("a helper reads", answers_word(to, from, "\"log\":\"reading\"", 5000));
+    file_put("run2/a.qdss", file, file_n);
+    usleep(1200 * 1000);
+    struct mark m;
+    CHECK("... and has its mark", mark_read(&m, "") && m.helper == pid && m.guard > 0 && m.runs == 1);
+    kill(m.guard, SIGKILL);
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(to);
+    close(from);
+    usleep(500 * 1000);
+    CHECK("killed with its guard: the logger records on", access(flag, F_OK) == 0 && !said("LOG_STOP"));
+    pid = helper_of(&to, &from);
+    CHECK("the next one answers at once, as starting", answers_word(to, from, "\"log\":\"starting\"", 1));
+    CHECK("... and reads a run of its own", answers_word(to, from, "\"log\":\"reading\",\"why\":\"\",\"joined\":false", 6000) && said("LOG_STOP") == 1 && said("LOG_START") == 2);
+    close(to);
+    waitpid(pid, NULL, 0);
+    for (int i = 0; i < 50 && (access(mark_file, F_OK) == 0 || there("log")); i++) usleep(100 * 1000);
+    CHECK("... which ends as any other: the logger off, nothing left", access(flag, F_OK) != 0 && !there("log") && access(mark_file, F_OK) != 0);
+    close(from);
+}
+
+/* A recorder that the app starts and stops (-watch): its files are read and left alone, the phone is asked for nothing. */
+static void a_file(const char *name, int value, int64_t ms) {
+    made_n = 0;
+    head();
+    text_of(20000);
+    log_of(1, 0xB821, ms, value, 100);
+    text_of(20000);
+    frames(0, made_n);
+    file_put(name, file, file_n);
+}
+static void look_again(void) { usleep(1100 * 1000); turns(3); }
+/* How often the log of [value] was read. */
+static int times_read(int value) {
+    int n = 0;
+    for (uint32_t i = 0; i < l3_seq && i < L3_RING; i++) n += l3_ring[i].code == 0xB821 && l3_ring[i].data[0] == (uint8_t)value;
+    return n;
+}
+static void watched(void) {
+    char cmd[700];
+    fresh_run(0);
+    am_writes("");
+    snprintf(cmd, sizeof cmd, "rm -f '%s'; rm -rf " LOGGER_PROC "; mkdir -p " LOGGER_PROC "/1; printf init > " LOGGER_PROC "/1/cmdline", flag);
+    system(cmd);
+    log_watch = 1;
+    log_start();
+    a_file("run/before.qdss", 1, wall() - 9000);
+    snprintf(cmd, sizeof cmd, "touch -t 202601010000 '%s/run/before.qdss'", folder);
+    system(cmd);
+    look_again();
+    CHECK("watched: the recorder is waited for", log_phase == LOG_STARTING && follow_fd < 0);
+    look_again();
+    CHECK("... not for ever", log_phase == LOG_FAILED && strstr(log_why, "did not start"));
+    system("mkdir -p " LOGGER_PROC "/77; printf 'diag_mdlog -f' > " LOGGER_PROC "/77/cmdline");
+    a_file("run/one.qdss", 2, wall() - 200);
+    look_again();
+    CHECK("... it runs: its file is read, one of before is not", log_phase == LOG_READING && !log_why[0] && kept(0xB821, 2, 100) && !kept(0xB821, 1, 100));
+    usleep(20 * 1000);
+    a_file("run/two.qdss", 3, wall() - 100);
+    turns(3);
+    CHECK("... then its next", kept(0xB821, 3, 100) > 0);
+    usleep(20 * 1000);
+    file_put("run/two_b.qdss", file, 0);
+    turns(6);
+    CHECK("... the next still empty: none is read again", times_read(2) == 1 && times_read(3) == 1 && strstr(follow_file, "two_b"));
+    a_file("run/two_b.qdss", 5, wall() - 50);
+    turns(3);
+    CHECK("... and once it is written, it is read", times_read(5) == 1 && times_read(2) == 1 && times_read(3) == 1);
+    stream_level = 2;
+    mask_turn();
+    stream_level = 0;
+    phone_log_clear();
+    CHECK("... nothing asked of the phone, the files left whole", !said("am") && !said("LOG_ST") && follow_free_fd < 0 && there("log/cp/run/one.qdss") && there("log/cp/run/two.qdss"));
+    system("rm -rf " LOGGER_PROC "/77");
+    look_again();
+    CHECK("... it has ended", log_phase == LOG_STOPPED);
+    system("mkdir -p " LOGGER_PROC "/78; printf 'diag_mdlog -f' > " LOGGER_PROC "/78/cmdline");
+    a_file("run/three.qdss", 4, wall() - 100);
+    look_again();
+    CHECK("... and begun again", log_phase == LOG_READING && kept(0xB821, 4, 100) > 0);
+    snprintf(cmd, sizeof cmd, "chmod 000 '%s'", folder);
+    system(cmd);
+    look_again();
+    CHECK("... a folder closed to the shell user: said", getuid() == 0 || (log_phase == LOG_FAILED && strstr(log_why, "closed")));
+    snprintf(cmd, sizeof cmd, "chmod 770 '%s'; rm -rf " LOGGER_PROC, folder);
+    system(cmd);
+    log_watch = 0;
+}
+
 /* The helper as the app runs it: it goes, and nothing is left. */
+/* ── Xiaomi's ─────────────────────────────────────────────────────────── */
+
+/* Its app: started and stopped by the request, [deaf] times not heard; the captures come into [folder]. */
+static void xiaomi_app(int deaf, const char *into) {
+    FILE *f = fopen(am, "w");
+    fprintf(f, "#!/bin/sh\necho \"$@\" >> '%s'\ncase \"$*\" in\n*STATUS_SET_STATE\\ true*) n=$(grep -c 'STATE true' '%s'); if [ $n -gt %d ]; then mkdir -p " MI "/%s/run; touch '%s'; fi;;\n"
+               "*STATUS_SET_STATE\\ false*) rm -f '%s';;\nesac\n", logged, logged, deaf, into, flag, flag);
+    fclose(f);
+    chmod(am, 0755);
+    unlink(logged);
+}
+static void xiaomi_put(const char *name) {
+    char path[300];
+    snprintf(path, sizeof path, MI "/%s", name);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0660);
+    if (write(fd, file, file_n) < 0) perror(path);
+    close(fd);
+}
+static int xiaomi_there(const char *name) {
+    char path[300];
+    snprintf(path, sizeof path, MI "/%s", name);
+    return access(path, F_OK) == 0;
+}
+static void xiaomi_fresh(const char *before) {
+    fresh_run(0);
+    follow_close();
+    unlink(flag);
+    unlink(mark_file);
+    system("rm -rf " MI "; mkdir -p " MI);
+    if (before) system(before);
+    log_xiaomi = 1;
+    mask_theirs = mask_failed = mask_change = 0;
+    mask_since = 0;
+    log_phase = LOG_OFF;
+    log_asked = 0;
+    follow_dir = xiaomi_dirs[0];
+    snprintf(follow_root, sizeof follow_root, "%s", follow_dir);
+    made_n = 0;
+    head();
+    text_of(50000);
+    log_of(1, 0xB821, wall() - 500, 1, 100);
+    text_of(50000);
+    frames(0, made_n);
+}
+
+static void recorder(int there) {
+    system("mkdir -p " LOGGER_PROC "/1; printf init > " LOGGER_PROC "/1/cmdline");
+    system(there ? "mkdir -p " LOGGER_PROC "/81; printf 'diag_mdlog -u -c -n 20' > " LOGGER_PROC "/81/cmdline" : "rm -rf " LOGGER_PROC "/81");
+}
+
+/* The user has dialed the code: the logger is on, or off. */
+static void dialed(int on) {
+    if (on) {
+        system("mkdir -p " MI "/diag_logs/run");
+        close(open(flag, O_CREAT | O_WRONLY, 0660));
+    } else {
+        unlink(flag);
+    }
+    recorder(on);
+}
+
+static int texts_in(const char *name) {
+    char cmd[300];
+    snprintf(cmd, sizeof cmd, "od -An -tx1 -v " MI "/%s | tr -d ' \n' | grep -q 7d5d0500001f000000", name);   /* 0x7D is written 7d 5d */
+    return !system(cmd);
+}
+
+/* The firmware before the test app's request: the "catch log" app asked, and the dialer's code waited for. */
+static void xiaomi_older(void) {
+    system("echo 'service diag_mdlog_start /vendor/bin/diag_mdlog -q 0x2006 -j 1 -u -c -i -n 50' > " MI ".rc");
+    xiaomi_fresh(NULL);
+    xiaomi_app(0, "diag_logs");
+    xiaomi_way = XIAOMI_CATCHLOG;
+    log_open();
+    CHECK("Xiaomi before 16: its catch log app is asked", said("CatchLogReceiver") == 1 && said("995995 --es extra_action start") == 1 && !said("STATUS_SET"));
+    CHECK("... a recorder with a flush timer gets no texts", !texts_in("diag_logs/Diag.cfg"));
+    ours_over();
+    usleep(500 * 1000);
+
+    system("echo 'service diag_mdlog_start /vendor/bin/diag_mdlog -u -c -n 20' > " MI ".rc");
+    xiaomi_fresh(NULL);
+    xiaomi_app(0, "diag_logs");
+    xiaomi_way = XIAOMI_DIAL;
+    recorder(0);
+    log_open();
+    turns(2);
+    CHECK("Xiaomi by the dialer's code: waited for, nobody asked", log_phase == LOG_DIAL && !strcmp(log_word(), "dial") && !said("broadcast"));
+    CHECK("... one without the timer gets the texts", texts_in("diag_logs/Diag.cfg"));
+    mask_turn();
+    dialed(1);
+    network = "LTE,Unknown";
+    log_turn();
+    mask_turn();
+    usleep(350 * 1000);
+    mask_turn();
+    CHECK("... on, and nothing of the modem: said, with what helps", dial_silent && strstr(asked("{\"cmd\":\"stats\",\"sim\":1,\"wait\":0}"), "\"log\":\"failed\",\"why\":\"the modem gives its logger nothing, restart the phone\""));
+    xiaomi_put("diag_logs/run/a.qdss");
+    follow_woken = 1;
+    turns(2);
+    mask_turn();
+    CHECK("... dialed: read", log_phase == LOG_READING && follow_fd >= 0 && follow_logs > 0 && !dial_silent);
+    stream_level = 2;
+    mask_turn();
+    CHECK("... another level is wanted, and read on till then", mask_change && log_phase == LOG_READING && !legacy_all);
+    stream_level = 0;
+    mask_turn();
+    CHECK("... or no more", !mask_change);
+    stream_level = 2;
+    mask_turn();
+    dialed(0);
+    log_turn();
+    mask_turn();
+    CHECK("... dialed again: off, the other mask in place", log_phase == LOG_DIAL && legacy_all == 1 && !mask_change);
+    dialed(1);
+    log_turn();
+    CHECK("... and once more: read", log_phase == LOG_READING);
+    unlink(flag);                        /* off, and its process stays */
+    dial_watch();
+    usleep(1000 * 1000);
+    dial_watch();
+    CHECK("... it takes its time to end", !dial_hung);
+    usleep(1000 * 1000);
+    dial_watch();
+    CHECK("... one that never does is told of", dial_hung && strstr(asked("{\"cmd\":\"stats\",\"sim\":1,\"wait\":0}"), "\"log\":\"failed\""));
+    dialed(1);
+    usleep(600 * 1000);
+    dial_watch();
+    CHECK("... until it is on again", !dial_hung);
+    dial_since = 0;                      /* a helper that finds it on */
+    mask_turn();
+    usleep(350 * 1000);
+    mask_turn();
+    CHECK("... nor does one that is on already bring anything", dial_silent);
+    dial_silent = 0;
+    ours_left();
+    usleep(400 * 1000);
+    CHECK("... the helper goes: the logger is left, and the mark", !access(flag, F_OK) && !access(mark_file, F_OK) && xiaomi_there("diag_logs/run/a.qdss") && !said("broadcast"));
+
+    follow_close();
+    log_phase = LOG_OFF;
+    log_marked = 0;
+    follow_dir = xiaomi_dirs[0];
+    snprintf(follow_root, sizeof follow_root, "%s", follow_dir);
+    char line[200];
+    snprintf(line, sizeof line, "sed -i.b '1s/^[0-9]*/%d/' '%s'", gone_pid(), mark_file);
+    system(line);
+    log_open();
+    turns(2);
+    mask_turn();
+    CHECK("... the next one goes on with it", log_phase == LOG_READING && !log_joined && log_taken && follow_fd >= 0 && legacy_all == 1 && !mask_theirs && !mask_change);
+    stream_level = 0;
+    ours_left();
+    usleep(300 * 1000);
+    xiaomi_put("diag_logs/tcpdump.pcap0");
+    dialed(0);
+    usleep(500 * 1000);
+    CHECK("... dialed off later: the guard clears up", !xiaomi_there("diag_logs") && !xiaomi_there("Xiaomi") && access(mark_file, F_OK));
+    system("rm -rf " MI ".rc " LOGGER_PROC " '" MI ".b'");
+    log_taken = 0;
+}
+
+static void xiaomi(void) {
+    const char *old_dir = follow_dir;
+    char old_root[200];
+    snprintf(old_root, sizeof old_root, "%s", follow_root);
+    xiaomi_fresh(NULL);
+    xiaomi_app(1, "diag_logs");
+    log_open();
+    CHECK("Xiaomi: its app is woken and asked for the modem's log", said("WAKEUP_MTB") == 1 && said("STATUS_SET_MODULE modem --ez BC_DIAG_LOG_STATUS_SET_STATE true") == 1 && !said("LOG_START"));
+    CHECK("... the mask is in both folders", xiaomi_there("Xiaomi/diag_logs/Diag.cfg") && xiaomi_there("diag_logs/Diag.cfg"));
+    log_turn();
+    mask_turn();
+    CHECK("... it is waited for", log_phase == LOG_STARTING && mask_since);
+    usleep(350 * 1000);
+    log_turn();
+    log_turn();
+    CHECK("... and asked again where it did not hear", said("STATE true") == 2 && log_phase == LOG_READING);
+    xiaomi_put("diag_logs/run/a.qdss");
+    follow_woken = 1;
+    turns(2);
+    CHECK("... the folder with the capture is read", follow_fd >= 0 && strstr(follow_file, MI "/diag_logs/run/a.qdss") && follow_logs > 0);
+    mask_turn();
+    CHECK("... its trace shows that the mask works", !mask_since && !said("STATE false"));
+
+    stream_level = 2;
+    mask_turn();
+    CHECK("... another level stops it", said("STATE false") == 1);
+    system("mkdir -p " LOGGER_PROC "/1 " LOGGER_PROC "/78; printf init > " LOGGER_PROC "/1/cmdline; printf 'diag_mdlog -n 50' > " LOGGER_PROC "/78/cmdline");
+    log_turn();
+    mask_turn();
+    log_turn();
+    usleep(400 * 1000);
+    log_turn();
+    CHECK("... its recorder still ends: not started yet", said("STATE true") == 2 && log_phase == LOG_STARTING && !strcmp(log_word(), "starting"));
+    system("rm -rf " LOGGER_PROC "/78");
+    log_turn();
+    log_turn();
+    CHECK("... then started with that mask", said("STATE true") == 3 && legacy_all == 1 && log_phase == LOG_READING);
+    system("printf 'diag_mdlog' > " LOGGER_PROC "/1/other; mkdir -p " LOGGER_PROC "/79; printf 'diag_mdlog' > " LOGGER_PROC "/79/cmdline");
+    unlink(flag);
+    log_turn();
+    log_phase = LOG_STARTING;
+    log_start();
+    usleep(1700 * 1000);
+    log_turn();
+    CHECK("... one that never ends is not waited for", said("STATE true") == 4);
+    system("rm -rf " LOGGER_PROC);
+    stream_level = 0;
+    ours_over();
+    usleep(500 * 1000);
+    CHECK("... it goes with the helper: stopped, nothing left", access(flag, F_OK) && !xiaomi_there("Xiaomi") && !xiaomi_there("diag_logs") && access(mark_file, F_OK));
+
+    xiaomi_fresh("mkdir -p " MI "/Xiaomi/diag_logs/old; echo x > " MI "/Xiaomi/diag_logs/old/b.qdss; touch -t 202601010000 " MI "/Xiaomi/diag_logs/old/b.qdss");
+    xiaomi_app(0, "Xiaomi/diag_logs");
+    log_open();
+    turns(1);
+    mask_turn();
+    mask_since = real_mono() - MASK_WAIT_MS - 1;
+    mask_turn();
+    CHECK("Xiaomi: no trace with the mask: stopped", said("STATE false") == 1 && mask_failed == 1);
+    log_turn();
+    mask_turn();
+    CHECK("... and started with the phone's own", said("STATE true") == 2 && !xiaomi_there("Xiaomi/diag_logs/Diag.cfg") && !xiaomi_there("diag_logs/Diag.cfg"));
+    ours_over();
+    usleep(500 * 1000);
+    CHECK("... what was there before stays", xiaomi_there("Xiaomi/diag_logs/old/b.qdss") && !xiaomi_there("Xiaomi/diag_logs/run") && !xiaomi_there("diag_logs"));
+
+    xiaomi_fresh("mkdir -p " MI "/diag_logs; echo mine > " MI "/diag_logs/Diag.cfg; touch -t 202601010000 " MI "/diag_logs/Diag.cfg");
+    xiaomi_app(0, "diag_logs");
+    log_open();
+    turns(1);
+    stream_level = 2;
+    mask_turn();
+    stream_level = 0;
+    CHECK("Xiaomi: a mask someone put there is left and used", mask_theirs && !said("STATE false") && !system("grep -q mine " MI "/diag_logs/Diag.cfg") && !xiaomi_there("Xiaomi/diag_logs/Diag.cfg"));
+    ours_over();
+    usleep(500 * 1000);
+    CHECK("... after it too", !system("grep -q mine " MI "/diag_logs/Diag.cfg"));
+
+    xiaomi_fresh("mkdir -p " MI "/diag_logs/theirs");
+    xiaomi_put("diag_logs/theirs/a.qdss");
+    system("mkdir -p " LOGGER_PROC "/1 " LOGGER_PROC "/77; printf init > " LOGGER_PROC "/1/cmdline; printf /vendor/bin/diag_mdlog > " LOGGER_PROC "/77/cmdline");
+    close(open(flag, O_CREAT | O_WRONLY, 0660));
+    xiaomi_app(0, "diag_logs");
+    log_open();
+    turns(1);
+    CHECK("Xiaomi: someone else's recording is joined", log_joined && log_phase == LOG_READING && follow_fd >= 0 && !said("STATE") && !xiaomi_there("diag_logs/Diag.cfg"));
+    ours_over();
+    CHECK("... and left as it is", access(flag, F_OK) == 0 && xiaomi_there("diag_logs/theirs/a.qdss") && !said("STATE"));
+
+    const int dead = gone_pid();
+    FILE *f = fopen(mark_file, "w");
+    fprintf(f, "%d %d\nown " MI "/diag_logs/Diag.cfg\nrun " MI "/diag_logs/theirs\nrun /etc/hosts\n", dead, dead);
+    fclose(f);
+    xiaomi_put("diag_logs/Diag.cfg");
+    system("mkdir -p " MI "/Xiaomi/diag_logs");
+    follow_close();
+    follow_dir = xiaomi_dirs[0];
+    follow_since = 0;
+    log_joined = 0;
+    log_phase = LOG_OFF;
+    log_open();
+    CHECK("Xiaomi: a run left behind is known in the other folder", log_phase == LOG_ENDING && !log_joined);
+    log_turn();
+    system("rm -rf " LOGGER_PROC "/77");
+    log_turn();
+    CHECK("... ended, removed, and begun anew", said("STATE false") == 1 && said("STATE true") == 1 && !xiaomi_there("diag_logs/theirs") && !log_joined && !mask_theirs && !access("/etc/hosts", F_OK));
+    ours_over();
+    usleep(500 * 1000);
+    CHECK("... and nothing of either is left", !xiaomi_there("Xiaomi") && !xiaomi_there("diag_logs") && access(mark_file, F_OK));
+    system("rm -rf " MI " " LOGGER_PROC);
+
+    xiaomi_older();
+
+    log_xiaomi = legacy_logger = legacy_all = 0;
+    xiaomi_way = XIAOMI_MTB;
+    follow_dir = old_dir;
+    snprintf(follow_root, sizeof follow_root, "%s", old_root);
+    unlink(flag);
+    unlink(mark_file);
+    log_phase = LOG_OFF;
+}
+
 static void goes(void) {
     follow_close();
     char cmd[900];
@@ -709,6 +1285,7 @@ int main(int argc, char **argv) {
     snprintf(am, sizeof am, "%s/am", dir);
     snprintf(flag, sizeof flag, "%s/on", dir);
     snprintf(logged, sizeof logged, "%s/said", dir);
+    snprintf(mark_file, sizeof mark_file, "%s/mark", dir);
     mkdir(dir, 0770);
     snprintf(follow_root, sizeof follow_root, "%s/log", dir);
     follow_dir = folder;
@@ -731,6 +1308,11 @@ int main(int argc, char **argv) {
     raw_level();
     left_behind();
     joined();
+    left_runs();
+    run_noted();
+    killed_together();
+    watched();
+    xiaomi();
     goes();
     char cmd[300];
     snprintf(cmd, sizeof cmd, "rm -rf '%s'", dir);

@@ -56,6 +56,35 @@ class RrcMaskTest {
                 .raw("1000 1 0 0").octets(scg).bytes() // mrdc-SecondaryCellGroupConfig: setup, nr-SCG
         }
 
+        /** A handover from LTE to NR (MobilityFromEUTRACommand) carrying an NR reconfiguration: a new master cell. */
+        fun handoverToNr(pci: Int, power: Int, rnti: Int): ByteArray {
+            val group = Bits()
+                .raw("0 0000100").number(0, 2) // CellGroupConfig: spCellConfig; cellGroupId 0
+                .raw("0 01000") // SpCellConfig: reconfigurationWithSync
+                .raw("0 10") // with spCellConfigCommon
+                .raw("0 100000000010").number(pci.toLong(), 10) // physCellId, ssbSubcarrierSpacing
+                .raw("0 011").number(power + 60L, 7) // pos2, kHz120, ss-PBCH-BlockPower
+                .number(rnti.toLong(), 16).raw("101").bytes() // newUE-Identity, ms1000
+            val nr = Bits().raw("00 0 00001 11000000").octets(group).bytes() // RRCReconfiguration: masterCellGroup, fullConfig
+            return Bits()
+                .raw("0 0011 01 0 00 0 0") // c1, mobilityFromEUTRACommand, transaction 1, r8, no CS fallback
+                .raw("0 00 0 100").octets(nr).bytes() // handover to nr
+        }
+
+        /**
+         * A handover from LTE to 3G: a Release 8 HANDOVER TO UTRAN COMMAND to UARFCN 2988 with two radio links, PSC 440 of
+         * cell 0x1234567 and PSC 117. Encoded with asn1tools; the identities are made up.
+         */
+        fun handoverTo3g(): ByteArray = Bits()
+            .raw("0 0011 01 0 00 0 0") // c1, mobilityFromEUTRACommand, transaction 1, r8, no CS fallback
+            .raw("0 00 0 000") // handover to utra
+            .octets(
+                (
+                    "f9c123abd089119a20840c483a000008423e19420002400159d81081d9100154000410cf84090088ecdd6ad487f58051e2e978154225ad0f198a1630" +
+                        "69b31642866750cc3db8c066063900661329102468acf875c0660639006613291095965d64a0"
+                    ).chunked(2).map { it.toInt(16).toByte() }.toByteArray(),
+            ).bytes()
+
         /** A paging with two records: an S-TMSI and an IMSI. */
         fun paging(mmec: Int, tmsi: Long, imsi: String = "262011234567890"): ByteArray = Bits()
             .raw("0 1000 0001") // c1; pagingRecordList of two
@@ -175,6 +204,43 @@ class RrcMaskTest {
     }
 
     @Test
+    fun aHandoverFromLteToNrKeepsItsNrMessage() {
+        val message = lte("DL-DCCH", handoverToNr(298, 15, 0x1234))
+        assertEquals("Mobility From EUTRA Command", message.name)
+        val target = tree(message).find("targetRAT-MessageContainer")!!
+        assertNull(target.value)
+        assertEquals("298", target.find("masterCellGroup")!!.find("physCellId")!!.value)
+        assertEquals("true", target.find("fullConfig")!!.value)
+        // The masked and the original differ only in the PCI.
+        assertEquals(mask.code(Rat.NR, 298).toString(), tree(masked(message)).find("physCellId")!!.value)
+        fun rest(node: AsnNode): String = if (node.name == "physCellId") "" else node.name + node.value + node.children.map(::rest)
+        assertEquals(rest(tree(message)), rest(tree(masked(message))))
+        // A container cut short stays octets.
+        val cut = Bits().raw("0 0011 01 0 00 0 0 0 00 0 100").octets(byteArrayOf(0x01, 0xC0.toByte())).bytes()
+        assertEquals("01c0", tree(lte("DL-DCCH", cut)).find("targetRAT-MessageContainer")!!.value)
+    }
+
+    @Test
+    fun aHandoverFromLteTo3gKeepsItsCommand() {
+        val message = lte("DL-DCCH", handoverTo3g())
+        val target = tree(message).find("targetRAT-MessageContainer")!!
+        assertNull(target.value)
+        assertEquals("2988", target.find("uarfcn-DL")!!.value)
+        fun links(node: AsnNode) = node.find("dl-InformationPerRL-List")!!.children
+        assertEquals(listOf("440", "117"), links(target).map { it.find("primaryScramblingCode")!!.value })
+        assertEquals(0x1234567L, links(target)[0].find("cell-id")!!.number())
+        // The cells get stand-ins, the phone's numbers in the 3G network go; the carrier and the rest stay.
+        val copy = tree(masked(message))
+        assertEquals(listOf(440, 117).map { mask.code(Rat.WCDMA, it).toString() }, links(copy).map { it.find("primaryScramblingCode")!!.value })
+        assertNotEquals(0x1234567L, links(copy)[0].find("cell-id")!!.number())
+        for (name in listOf("s-RNTI-2", "new-H-RNTI", "newPrimary-E-RNTI")) assertEquals(name, 0L, copy.find(name)!!.number())
+        assertEquals("0", copy.find("scramblingCode")!!.value)
+        val identities = setOf("primaryScramblingCode", "cell-id", "srnc-Identity", "s-RNTI-2", "new-H-RNTI", "newPrimary-E-RNTI", "scramblingCode")
+        fun rest(node: AsnNode): String = if (node.name in identities) "" else node.name + node.value + node.children.map(::rest)
+        assertEquals(rest(tree(message)), rest(copy))
+    }
+
+    @Test
     fun whatIsCarriedInsideIsMaskedItself() {
         // A ciphered NAS message keeps its header.
         val ciphered = tree(masked(lte("DL-DCCH", transfer(byteArrayOf(0x27, 1, 2, 3, 4, 5, 6, 7))))).find("dedicatedInfoNAS")!!
@@ -205,6 +271,8 @@ class RrcMaskTest {
         assertEquals("originatingConversationalCall", request.find("establishmentCause")!!.value)
         val rules = listOf("lac" to Rule.LOCATION_AREA, "srnc-Identity" to Rule.RNC, "cellIdentity" to Rule.CELL_3G, "tmsi-GSM-MAP" to Rule.TMSI, "rac" to Rule.ZERO, "ura-Identity" to Rule.ZERO, "somethingNew" to Rule.ZERO)
         for ((name, rule) in rules) assertEquals(name, rule, RrcRules.bits(RrcRules.Side.UMTS, name, 16))
+        // The times of a position and of a measurement (UTCTime, 7 bits a character).
+        for (name in listOf("locationTimeStamp", "timestamp")) assertEquals(name, Rule.ZERO, RrcRules.bits(RrcRules.Side.UMTS, name, 91))
         fun integer(name: String, maximum: Long) = RrcRules.integer(RrcRules.Side.UMTS, name, 0, maximum, 5)
         assertEquals(listOf(Rule.UMTS_CODE, Rule.ZERO, Rule.ZERO, Rule.ZERO, Rule.KEEP), listOf(integer("primaryScramblingCode", 511), integer("scramblingCode", 16777215), integer("ncc", 7), integer("latitude", 8388607), integer("channelisationCode", 511)))
         assertEquals(Rule.LOCATION_AREA, RrcRules.octets(RrcRules.Side.UMTS, "cn-CommonGSM-MAP-NAS-SysInfo", 16))

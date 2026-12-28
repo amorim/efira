@@ -77,7 +77,7 @@ class MessageDecoder(private val open: (String) -> InputStream) {
     private fun alone(message: L3Message): AsnNode? = try {
         when (message.layer) {
             // "MIB" on Qualcomm: the modem's own MIB log, as fields.
-            L3Layer.LTE_RRC -> if (message.asnType == L3.MIB_LOG_TYPE) L3.mibLogFields(message.pdu)
+            L3Layer.LTE_RRC -> if (message.asnType == L3.MIB_LOG_TYPE) L3.mibLogFields(message.pdu, message.arfcn)
             else message.asnType?.let { expand(lte.decode(it, message.pdu), nrSide = false) }
             L3Layer.NR_RRC -> if (message.asnType == MtkSignal.PAGING_EVENT) MtkSignal.pagingFields(message.pdu)
             else (message.asnType?.let { nr.decode(it, message.pdu) } ?: nrPiece(message.pdu))?.let { expand(it, nrSide = true) }
@@ -382,11 +382,11 @@ class MessageDecoder(private val open: (String) -> InputStream) {
         }
         // A capability container's type is given by the sibling field.
         val rat = node.children.firstOrNull { it.name == "rat-Type" }?.value
-        // So is the target-RAT message in a handover out of NR.
-        val target = if (nrSide && node.name == "mobilityFromNRCommand") node.children.firstOrNull { it.name == "targetRAT-Type" }?.value else null
+        // So is the target-RAT message in a handover out of NR or LTE.
+        val target = if (node.name == if (nrSide) "mobilityFromNRCommand" else "handover") node.children.firstOrNull { it.name == "targetRAT-Type" }?.value else null
         return AsnNode(node.name, node.value, node.children.map { child ->
-            if (target == "eutra" && child.name == "targetRAT-MessageContainer" && child.value != null) {
-                handoverToLte(child.value)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
+            if (target != null && child.name == "targetRAT-MessageContainer" && child.value != null) {
+                handover(target, nrSide, child.value)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
             } else if (rat != null && (child.name == "ueCapabilityRAT-Container" || child.name == "ue-CapabilityRAT-Container") && child.value != null) {
                 capability(rat, child.value)?.let { AsnNode(child.name, null, it.children.map { part -> expand(part, it.nrSide) }) } ?: child
             } else if (rat != null && child.name == "capabilityRequestFilter" && child.value != null) {
@@ -455,11 +455,20 @@ class MessageDecoder(private val open: (String) -> InputStream) {
         }
     }
 
-    /** LTE reconfiguration in an NR-to-LTE handover (TS 38.331 MobilityFromNRCommand): a whole DL-DCCH message. */
-    private fun handoverToLte(hex: String): Inner? {
+    /**
+     * The target's message in a handover to another RAT: LTE's is a whole DL-DCCH message (TS 38.331
+     * MobilityFromNRCommand), NR's an RRCReconfiguration by itself, 3G's a HANDOVER TO UTRAN COMMAND (TS 36.331
+     * MobilityFromEUTRACommand).
+     */
+    private fun handover(target: String, nrSide: Boolean, hex: String): Inner? {
         val bytes = bytes(hex) ?: return null
         return try {
-            Inner(lte.decode("DL-DCCH-Message", bytes).children, false)
+            when {
+                nrSide && target == "eutra" -> Inner(lte.decode("DL-DCCH-Message", bytes).children, false)
+                !nrSide && target == "nr" -> Inner(nr.decode("RRCReconfiguration", bytes).children, true)
+                !nrSide && target == "utra" -> Inner(expandUmts(umts.decode("HandoverToUTRANCommand", bytes), uplink = false).children, false)
+                else -> null
+            }
         } catch (_: AsnFailure) {
             null
         }

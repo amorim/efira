@@ -90,12 +90,14 @@ internal fun GnssPage(sim: ResolvedSim?, active: Boolean) {
     }
     now.fix?.let { fix ->
         Text(
-            stringResource(R.string.gnss_fix, fix.accuracy.roundToInt(), abs(now.clock?.let { it.ms / 1000 } ?: now.clockGapS ?: 0)),
+            stringResource(R.string.gnss_fix, distanceText(fix.accuracy.toDouble()), abs(now.clock?.let { it.ms / 1000 } ?: now.clockGapS ?: 0)),
             style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         )
     }
     Text(stringResource(R.string.gnss_note), style = AppType.xs, color = colors.mutedForeground, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp))
 }
+
+private fun wholeKilometres(metres: Double): Double = (metres / 1000).roundToInt() * 1000.0
 
 /** Jamming (gain far below usual, weak signals) and spoofing (the cells disagree with the fix) verdicts. */
 @Composable
@@ -113,8 +115,8 @@ internal fun signs(state: GnssState, sim: ResolvedSim?): List<String> = buildLis
         val metres = GnssWatch.distance(fix.latitude, fix.longitude, station.lat, station.lon)
         val ta = serving.cell.takeIf { it.rat == Rat.LTE }?.timingAdvanceMetres(LocalTaStepM.current)
         when {
-            metres > FAR_M -> add(stringResource(R.string.gnss_spoof_far, (metres / 1000).roundToInt()))
-            ta != null && metres > ta + TA_MARGIN_M && metres > 3 * ta -> add(stringResource(R.string.gnss_spoof_ta, (metres / 1000).roundToInt(), String.format(java.util.Locale.US, "%.1f", ta / 1000)))
+            metres > FAR_M -> add(stringResource(R.string.gnss_spoof_far, distanceText(wholeKilometres(metres))))
+            ta != null && metres > ta + TA_MARGIN_M && metres > 3 * ta -> add(stringResource(R.string.gnss_spoof_ta, distanceText(wholeKilometres(metres)), distanceText(ta)))
         }
     }
     state.clock?.takeIf { SkyClock.off(it.ms) }?.let { add(stringResource(R.string.gnss_spoof_clock, abs(it.ms / 1000))) }

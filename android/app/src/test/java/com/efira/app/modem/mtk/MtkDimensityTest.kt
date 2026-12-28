@@ -104,6 +104,27 @@ class MtkDimensityTest {
     }
 
     @Test
+    fun headroomOfAPuschGoesBeforeOneWithoutIt() {
+        fun hex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        val heard = MtkNr.Heard()
+        fun report(at: Long, vararg bodies: String) = bodies.forEach { heard.on(MtkIcdLayouts.NR_HEADROOM, hex(it), at) }
+        // Reports on n78 + n3 under a full uplink: one carrier has its PUSCH's time, the other zeros.
+        report(1_000, "031b000000000000", "0302900c01000000")
+        assertEquals(27, heard.headroom(0, 1_000))
+        assertEquals(2, heard.headroom(1, 1_000))
+        report(1_100, "03019a5000000000", "031c000001000000")
+        assertEquals(1, heard.headroom(0, 1_100))
+        assertEquals(2, heard.headroom(1, 1_100))
+        report(1_200, "0319000000000000", "0301a41401000000")
+        assertEquals(1, heard.headroom(0, 1_200))
+        assertEquals(1, heard.headroom(1, 1_200))
+        // The SCell sends nothing any more: the reference format's stands in once its own is old.
+        report(6_500, "0318dd6500000000", "0319000001000000")
+        assertEquals(24, heard.headroom(0, 6_500))
+        assertEquals(25, heard.headroom(1, 6_500))
+    }
+
+    @Test
     fun theStacksAreCountedFromOne() {
         val cell = RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, pci = 598, arfcn = 372750)
         val other = cell.copy(pci = 12)

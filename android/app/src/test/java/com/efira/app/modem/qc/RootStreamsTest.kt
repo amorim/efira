@@ -90,6 +90,21 @@ class RootStreamsTest {
         until("its shell is free") { runCatching { String(start("echo", "next").output.readBytes()) == "next\n" }.getOrDefault(false) && opened.size <= 2 }
     }
 
+    /** A loop of pipelines, told to end in the middle of one: nothing of it may come into the shell's next command. */
+    @Test
+    fun aLoopEndsAfterItsPipeline() {
+        repeat(4) {
+            val run = start("sh", "-c", "trap exit TERM; while true; do echo begun; (sleep 0.2; echo late) | grep late; done")
+            val lines = run.output.bufferedReader()
+            assertEquals("begun", lines.readLine())
+            run.stop()
+            until("the loop ends") { !run.alive }
+            Thread.sleep(300)
+            assertEquals("next\n", String(start("echo", "next").output.readBytes()))
+        }
+        assertEquals(1, opened.size)
+    }
+
     @Test
     fun twoAtATimeHaveAShellEach() {
         val one = start("cat", "/dev/zero")

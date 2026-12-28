@@ -11,8 +11,11 @@ import com.efira.app.modem.ShellStats
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** A telephony event Android reported to the shell user for a SIM (no root, via Shizuku), by name. */
-class ShellEvent(override val number: Long, override val at: Long, override val sim: Int, val title: String, val detail: String?) : ModemLog
+/**
+ * A telephony event Android reported to the shell user for a SIM (no root, via Shizuku), by name. [modem]: the modem itself told
+ * of it, ahead of the message that shows it.
+ */
+class ShellEvent(override val number: Long, override val at: Long, override val sim: Int, val title: String, val detail: String?, val modem: Boolean = false) : ModemLog
 
 /** A SIM's data connections as Android telephony holds them at [at] (no root, via Shizuku): the whole list. */
 class ShellLinks(override val number: Long, override val at: Long, override val sim: Int, val links: List<DataLink>) : ModemLog
@@ -33,7 +36,7 @@ class AndroidRatesLog(override val number: Long, override val at: Long, override
 class DataSimLog(override val number: Long, override val at: Long, override val sim: Int, val on: Boolean) : ModemLog
 
 /** What the SIM's IMS voice is registered over ([voice]; null: not registered), at a log's start and on change, whatever reads the modem. */
-class ImsVoiceLog(override val number: Long, override val at: Long, override val sim: Int, val voice: ImsVoice?) : ModemLog
+class ImsVoiceLog(override val number: Long, override val at: Long, override val sim: Int, val voice: ImsVoice?, val told: Boolean = true) : ModemLog
 
 /**
  * Data read as the shell user (modem/shizuku/ShellReading) and what Android gives any app besides cells
@@ -54,9 +57,9 @@ object ShellLogs {
     fun dataSim(number: Long, at: Long, sim: Int, on: Boolean): QcLogRaw =
         QcLogRaw(number, at, sim, CODE_DATA_SIM, JSONObject().put("on", on).toString().toByteArray())
 
-    /** "t": ImsRegistrationImplBase's technology, -1 when not registered. */
-    fun imsVoice(number: Long, at: Long, sim: Int, voice: ImsVoice?): QcLogRaw =
-        QcLogRaw(number, at, sim, CODE_IMS_VOICE, JSONObject().put("t", voice?.key ?: -1).toString().toByteArray())
+    /** "t": ImsRegistrationImplBase's technology, -1 when not registered, -2 when Android cannot be asked (not [told]). */
+    fun imsVoice(number: Long, at: Long, sim: Int, voice: ImsVoice?, told: Boolean = true): QcLogRaw =
+        QcLogRaw(number, at, sim, CODE_IMS_VOICE, JSONObject().put("t", voice?.key ?: if (told) -1 else -2).toString().toByteArray())
 
     fun network(number: Long, at: Long, sim: Int, network: AndroidNetwork): QcLogRaw {
         fun registration(r: Registration) = JSONObject().put("s", r.state).also { o ->
@@ -117,9 +120,10 @@ object ShellLogs {
         return QcLogRaw(number, at, sim, CODE_STATS, o.toString().toByteArray())
     }
 
-    fun event(number: Long, at: Long, sim: Int, title: String, detail: String?): QcLogRaw {
+    fun event(number: Long, at: Long, sim: Int, title: String, detail: String?, modem: Boolean = false): QcLogRaw {
         val json = JSONObject().put("t", title)
         if (detail != null) json.put("d", detail)
+        if (modem) json.put("m", true)
         return QcLogRaw(number, at, sim, CODE_EVENT, json.toString().toByteArray())
     }
 
@@ -141,6 +145,9 @@ object ShellLogs {
             link.mtu?.let { o.put("mtu", it) }
             text("qci", link.qci)
             link.nrQos?.let { o.put("nr", it) }
+            link.pduSession?.let { o.put("pdu", it) }
+            link.sst?.let { o.put("sst", it) }
+            text("sd", link.sd)
             text("cause", link.failCause)
             if (link.flows.isNotEmpty()) o.put("flows", JSONArray().also { flows ->
                 for (flow in link.flows) {
@@ -162,7 +169,7 @@ object ShellLogs {
     fun log(raw: QcLogRaw): ModemLog? = runCatching {
         val text = String(raw.payload)
         when (raw.code) {
-            CODE_EVENT -> JSONObject(text).let { ShellEvent(raw.number, raw.at, raw.sim, it.getString("t"), it.optString("d").ifEmpty { null }) }
+            CODE_EVENT -> JSONObject(text).let { ShellEvent(raw.number, raw.at, raw.sim, it.getString("t"), it.optString("d").ifEmpty { null }, it.optBoolean("m")) }
             CODE_LINKS -> {
                 val list = JSONArray(text)
                 ShellLinks(raw.number, raw.at, raw.sim, (0 until list.length()).map { index ->
@@ -175,6 +182,7 @@ object ShellLogs {
                         id = o.optInt("id"), state = o.optString("state"), apn = text("apn"), name = text("name"), types = list("types"),
                         network = text("network"), iface = text("iface"), ipv4 = text("v4"), ipv6 = text("v6"), dns = list("dns"), pcscf = list("pcscf"),
                         mtu = if (o.has("mtu")) o.optInt("mtu") else null, qci = text("qci"), nrQos = nr(o), failCause = text("cause"),
+                        pduSession = if (o.has("pdu")) o.optInt("pdu") else null, sst = if (o.has("sst")) o.optInt("sst") else null, sd = text("sd"),
                         flows = o.optJSONArray("flows")?.let { flows ->
                             (0 until flows.length()).map { number ->
                                 val f = flows.getJSONObject(number)
@@ -207,7 +215,7 @@ object ShellLogs {
                 ))
             }
             CODE_DATA_SIM -> DataSimLog(raw.number, raw.at, raw.sim, JSONObject(text).optBoolean("on", true))
-            CODE_IMS_VOICE -> ImsVoiceLog(raw.number, raw.at, raw.sim, ImsVoice.of(JSONObject(text).optInt("t", -1)))
+            CODE_IMS_VOICE -> JSONObject(text).optInt("t", -2).let { ImsVoiceLog(raw.number, raw.at, raw.sim, ImsVoice.of(it), told = it != -2) }
             CODE_RATES -> JSONObject(text).let { o ->
                 fun rate(key: String) = if (o.has(key)) o.optInt(key) else null
                 AndroidRatesLog(raw.number, raw.at, raw.sim, AndroidRates(rate("d"), rate("u"), rate("ed"), rate("eu")))

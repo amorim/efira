@@ -126,7 +126,7 @@ internal class ServingView(
                 level = cell?.let(::levelOf),
                 sinr = cell?.let(::sinrOf),
                 rsrq = cell?.rsrq,
-                site = primary?.file?.site?.name?.ifBlank { null },
+                site = primary?.file?.title?.ifBlank { null },
                 siteM = primary?.file?.distanceM,
                 siteAbout = primary?.file?.site?.approximate == true,
                 carriers = sim?.secondary.orEmpty().map { resolved ->

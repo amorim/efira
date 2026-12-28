@@ -1,7 +1,11 @@
 package com.efira.app.modem.log
 
+import com.efira.app.modem.Blocked
 import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.ModemState
+import com.efira.app.modem.ResolvedSim
+import com.efira.app.modem.SourceKind
+import com.efira.app.modem.withoutCells
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -37,9 +41,24 @@ data class Cursor(
 
 /**
  * The replay state at the cursor: the reading resolved against the map as live ones are, and the tracks as they stood.
- * [served]: for each SIM without a serving cell at that moment, its last reading that had one, and when.
+ * [served]: for each SIM without a serving cell at that moment, its last reading that had one, filled in as of its own
+ * time. [gone]: where the modem named no SIM (it was restarting), those of the last reading that had any, without cells.
  */
-class HeldFrame(val cursor: Cursor, val state: ModemState, val view: SessionView, val served: Map<Int, Pair<com.efira.app.modem.ResolvedSim, Long>> = emptyMap())
+class HeldFrame(
+    val cursor: Cursor,
+    val state: ModemState,
+    val view: SessionView,
+    val served: Map<Int, ServedSim> = emptyMap(),
+    val gone: GoneSims? = null,
+)
+
+/** [sim] as read at [at] from [source], when it last had a serving cell. */
+class ServedSim(val sim: ResolvedSim, val at: Long, val source: SourceKind?)
+
+/** The SIMs [read] last, from [source], before the modem named none: without what was read of them. */
+class GoneSims(read: List<ResolvedSim>, val source: SourceKind?) {
+    val sims: List<ResolvedSim> = read.map { it.withoutCells() }
+}
 
 /**
  * Holds the page at a moment of the live session while recording continues, or replays a saved log on its own
@@ -67,7 +86,7 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     val frame: StateFlow<HeldFrame?> = held
         .mapLatest { cursor ->
             // Runs after the last frame's block has finished (mapLatest joins it), so nothing refills the cache.
-            if (cursor == null) lastServed = null
+            if (cursor == null) pastStates = emptyList()
             cursor?.let { frameAt(it) }
         }
         .flowOn(Dispatchers.Default)
@@ -76,28 +95,26 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     private fun frameAt(cursor: Cursor): HeldFrame {
         val view = cursor.session.view(cursor.at)
         val state = monitor.named(view.reading, view.place, files = !cursor.session.meta.anonymous)
-        val served = HashMap<Int, Pair<com.efira.app.modem.ResolvedSim, Long>>()
-        for (sim in state.sims) {
+        val gone = if (state.blocked == Blocked.NO_SIM) cursor.session.lastListedAt(cursor.at)?.let { at -> pastState(cursor.session, at).let { GoneSims(it.sims, it.source) } } else null
+        val served = HashMap<Int, ServedSim>()
+        for (sim in gone?.sims ?: state.sims) {
             if (sim.primary != null) continue
             val slot = sim.sim.slot
             val at = cursor.session.lastServedAt(slot, cursor.at) ?: continue
-            servedSim(cursor.session, slot, at)?.let { served[slot] = it to at }
+            val past = pastState(cursor.session, at)
+            past.sims.firstOrNull { it.sim.slot == slot && it.primary != null }?.let { served[slot] = ServedSim(it, at, past.source) }
         }
-        return HeldFrame(cursor, state, view, served)
+        return HeldFrame(cursor, state, view, served, gone)
     }
 
-    /** Cache for [servedSim]: during playback the same reading is wanted frame after frame. Holds its session. */
+    /** Cache for [pastState]: during playback the same readings are wanted frame after frame. Holds their session. */
     @Volatile
-    private var lastServed: Triple<ModemSession, Long, ModemState>? = null
+    private var pastStates: List<Triple<ModemSession, Long, ModemState>> = emptyList()
 
-    /** [slot]'s SIM in the reading at [at] (which had a serving cell), resolved against the map. */
-    private fun servedSim(session: ModemSession, slot: Int, at: Long): com.efira.app.modem.ResolvedSim? {
-        val state = lastServed?.takeIf { it.first === session && it.second == at }?.third ?: run {
-            val (reading, place) = session.readingAt(at)
-            monitor.named(reading, place, files = !session.meta.anonymous).also { lastServed = Triple(session, at, it) }
-        }
-        return state.sims.firstOrNull { it.sim.slot == slot && it.primary != null }
-    }
+    /** The reading at [at], resolved against the map. */
+    private fun pastState(session: ModemSession, at: Long): ModemState =
+        pastStates.firstOrNull { it.first === session && it.second == at }?.third
+            ?: stateAt(session, at).also { pastStates = pastStates.takeLast(PAST_STATES - 1) + Triple(session, at, it) }
 
     /**
      * Holds the live session at [at] (its last reading if null), not before its first reading; no-op until there is
@@ -129,10 +146,14 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
         trimmed.value = null
     }
 
-    /** [session]'s reading at [at] named against the map, as the pages would show it. Blocking: it unpacks the reading. */
+    /**
+     * [session]'s reading at [at] named against the map and filled in, as the pages would show it. Blocking: it unpacks the
+     * reading.
+     */
     fun stateAt(session: ModemSession, at: Long): ModemState {
         val (reading, place) = session.readingAt(at)
-        return monitor.named(reading, place, files = !session.meta.anonymous)
+        val named = monitor.named(reading, place, files = !session.meta.anonymous)
+        return named.copy(sims = named.sims.map { session.filledIn(it, at) })
     }
 
     /** Returns to live, closing any opened log. */
@@ -289,5 +310,8 @@ class ModemPlayer(private val monitor: ModemMonitor, private val scope: Coroutin
     private companion object {
         const val MIN_STEP_MS = 40L
         const val MAX_STEP_MS = 1_500L
+
+        /** The last with a SIM, and each of two SIMs' last with a serving cell. */
+        const val PAST_STATES = 3
     }
 }

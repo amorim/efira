@@ -126,7 +126,18 @@ internal class SearchForcing(
     private fun leftBehind(sim: Sim, own: KeptSearches?): KeptSearches {
         val said = reported(sim) ?: return own ?: KeptSearches.NONE
         val pins = if (own == null) KeptSearches.reported(said).all else emptyList()
-        return KeptSearches(listOfNotNull(narrowGsm(said)) + pins)
+        return KeptSearches((listOfNotNull(narrowGsm(said)) + pins + nrAlone(said)).distinctBy { it.rat })
+    }
+
+    /**
+     * A Qualcomm radio with bands of 5G and none of LTE, 3G or 2G: no phone comes so. A lock of 5G alone switched the others
+     * off, which stays through a restart; as a lock it can be seen, and released.
+     */
+    private fun nrAlone(said: List<Search>): List<Kept> {
+        if (!phone.qualcomm) return emptyList()
+        val has = said.filter { it.bands.isNotEmpty() }
+        val nr = has.filter { it.rat == Rat.NR }.flatMap { it.bands }.distinct().sorted()
+        return if (nr.isEmpty() || has.any { it.rat != Rat.NR }) emptyList() else listOf(Kept(Rat.NR, nr, emptyList(), pinned = false))
     }
 
     /**
@@ -229,7 +240,7 @@ internal class SearchForcing(
     /** What was learnt about this phone's radio, for the debug archive. */
     fun learnt(): String = "wants channels: $wantsChannels, holds bands alone: $bandsAloneHold, names every network: $namesEveryNetwork, " +
         "no GSM 1800 after release: $unseen1800, GSM 1800 back after release: $restores1800, ignores locks: $ignoresLocks, doesn't hold channels of: ${listOf(Rat.GSM, Rat.WCDMA).filter { memory[ignoresOlderKey(it)] != null }.map { it.label }}, first list: " +
-        listOf("lte", "nr", "lte+nr").joinToString(", ") { "$it=${memory["${PreferencesMemory.FIRST_LIST}.${phone.model}.$it"] ?: 0}" }
+        listOf("lte", "nr", "lte+nr").joinToString(", ") { "$it=${memory["${PreferencesMemory.FIRST_LIST}.${phone.model}.$it"] ?: 0}" } + ", the modem's bands: ${modemBands() ?: "not told"}"
 
     /** An old Qualcomm radio: can't report what it holds, and "anything" only restores its last list. */
     private fun silentQualcomm(sim: Sim): Boolean = phone.qualcomm && reported(sim) == null
@@ -262,7 +273,7 @@ internal class SearchForcing(
             if (pieces.size != request.size) taken = ask(pieces)
         }
         when (taken) {
-            Taken.YES -> Unit
+            Taken.YES -> if (request.isNotEmpty()) letGo = false
             Taken.SILENT -> throw Unanswered()
             Taken.NO -> throw Rejected(if (request.any { it.bands.size > FEW }) Remark(R.string.shizuku_search_refused_long, FEW) else Remark(R.string.shizuku_search_refused))
         }
@@ -277,7 +288,12 @@ internal class SearchForcing(
             // "Anything": a newer Qualcomm radio interface then sets every band of the modem, GSM 1800 too, which no
             // list can name; an older one leaves the lists as they are.
             request.isEmpty() -> deliver(sim, request)
-            namesEveryNetwork -> withEveryBand(sim, request, unnamed, known)
+            namesEveryNetwork -> try {
+                withEveryBand(sim, request, unnamed, known)
+            } catch (refusal: Refusal) {
+                if (letGo) sendAgain(sim, known)
+                throw refusal
+            }
             else -> {
                 // GSM and UMTS share one band mask in a Qualcomm modem: a list naming one leaves the other with none.
                 // Some radio interfaces keep only the last of the two entries, so the lock goes last.
@@ -289,12 +305,89 @@ internal class SearchForcing(
                 if (before != null && after != null && (unnamed - paired.map { it.rat }.toSet()).any { before.has(it) && !after.has(it) }) {
                     log("the radio switched off the networks the lock did not name: from now on every request names them all")
                     namesEveryNetwork = true
-                    withEveryBand(sim, request, unnamed, known)
+                    try {
+                        withEveryBand(sim, request, unnamed, known)
+                    } catch (refusal: Refusal) {
+                        putBack(sim)
+                        throw refusal
+                    }
                 }
             }
         }
         keep(sim, kept.text())
     }
+
+    /** The locks of before once more, after a refused one that needed them off. */
+    private fun sendAgain(sim: Sim, known: Map<Rat, List<Int>>) {
+        val request = memory[key(sim)]?.let(KeptSearches::of)?.request().orEmpty()
+        if (request.isEmpty()) return
+        val unnamed = ALL_RATS.filter { rat -> (rat != Rat.NR || Rat.NR in known) && request.none { it.rat == rat } }.toSet()
+        if (!trySend { withEveryBand(sim, request, unnamed, known) }) keep(sim, KeptSearches.NONE.text())
+    }
+
+    /**
+     * The lock went through and the networks beside it did not: the phone would be left with the lock's network alone, in a
+     * setting of the modem that outlives a restart. "Anything" gives it all its bands back.
+     */
+    private fun putBack(sim: Sim) {
+        val done = trySend { deliver(sim, emptyList(), cut = false) }
+        keep(sim, KeptSearches.NONE.text())
+        log(if (done) "SIM ${sim.number}: every band given back, the radio reports ${reported(sim)}" else "SIM ${sim.number}: the bands could not be given back")
+    }
+
+    /**
+     * The modem's LTE and NR bands, once learnt ([askModemBands]); null before, and where the radio does not tell them. Newer
+     * Qualcomm modems (X85, X105) refuse a whole request for one band they lack; their radio interface passes any on.
+     */
+    fun modemBands(): Map<Rat, List<Int>>? {
+        val parts = memory[modemBandsKey]?.split('|')?.takeIf { it.size == 3 && it[0] == phone.firmware } ?: return null
+        val bands = listOf(Rat.LTE, Rat.NR).zip(parts.drop(1).map { list -> list.split(',').mapNotNull(String::toIntOrNull) }).toMap().filterValues { it.isNotEmpty() }
+        return bands.takeIf { Rat.LTE in it }
+    }
+
+    private val modemBandsKey get() = "${PreferencesMemory.MODEM_BANDS}.${phone.model}"
+
+    /**
+     * [modemBands], asked of the radio the first time on this firmware: after "anything" it reports all the modem has, so any
+     * lock is off for a moment. Not believed of a radio that keeps its lists on "anything" ([resets]).
+     */
+    private fun askModemBands(sim: Sim, open: Set<Rat> = emptySet()): Map<Rat, List<Int>>? {
+        if (memory[modemBandsKey]?.substringBefore('|') == phone.firmware) return modemBands()
+        val before = reported(sim) ?: return null
+        if (!trySend { deliver(sim, emptyList(), cut = false) }) return null
+        val said = reported(sim).orEmpty()
+        val lte = said.bandsOf(Rat.LTE)
+        val nr = said.bandsOf(Rat.NR)
+        val changed = before.bandsOf(Rat.LTE) != lte || before.bandsOf(Rat.NR) != nr
+        val told = lte.isNotEmpty() && (Rat.NR !in open || nr.isNotEmpty()) && (changed || resets(sim, said))
+        letGo = true
+        memory[modemBandsKey] = listOf(phone.firmware, if (told) lte.joinToString(",") else "", if (told) nr.joinToString(",") else "").joinToString("|")
+        log(if (told) "the modem's own bands: LTE $lte, NR $nr" else "the radio does not tell the modem's own bands: $said")
+        return modemBands()
+    }
+
+    private fun List<Search>.bandsOf(rat: Rat): List<Int> = filter { it.rat == rat }.flatMap { it.bands }.distinct().sorted()
+
+    /** Whether "anything" gives all bands back: one LTE band of [said] is left out, and has to return. */
+    private fun resets(sim: Sim, said: List<Search>): Boolean {
+        val lte = said.bandsOf(Rat.LTE)
+        if (lte.size < 2) return false
+        val less = listOf(Search(Rat.LTE, lte.dropLast(1))) + ALL_RATS.reversed().filter { it != Rat.LTE }.mapNotNull { rat -> said.bandsOf(rat).ifEmpty { null }?.let { Search(rat, it) } }
+        return trySend { deliver(sim, less, cut = false) } && reported(sim)?.bandsOf(Rat.LTE) == lte.dropLast(1) &&
+            trySend { deliver(sim, emptyList(), cut = false) } && reported(sim)?.bandsOf(Rat.LTE) == lte
+    }
+
+    /** "Anything" was sent to learn the modem's bands, and nothing since: the locks of before are off. */
+    private var letGo = false
+
+    /** [searches] without the bands the modem lacks; an entry it has none of stays, to be refused. */
+    private fun within(searches: List<Search>, own: Map<Rat, List<Int>>): List<Search> = searches.map { entry ->
+        val has = own[entry.rat]?.let { entry.bands.filter(it::contains) }.orEmpty()
+        if (entry.channels.isNotEmpty() || has.isEmpty()) entry else entry.copy(bands = has)
+    }
+
+    /** Networks the last lock could only be had without ([withEveryBand]). */
+    private var leftOff = emptySet<Rat>()
 
     /** Every band of GSM or UMTS where [request] names only the other of the two and it is not locked. */
     private fun partner(request: List<Search>, known: Map<Rat, List<Int>>): Search? {
@@ -322,6 +415,40 @@ internal class SearchForcing(
      * sent.
      */
     private fun withEveryBand(sim: Sim, named: List<Search>, open: Set<Rat>, known: Map<Rat, List<Int>>): List<Int> {
+        leftOff = emptySet()
+        var first: Refusal? = null
+        // Beside a lock 2G, then 3G too, may be left off rather than the lock refused: Android can have them forbidden anyway.
+        val sets = if (named.isEmpty()) listOf(open) else listOf(open, open - Rat.GSM, open - Rat.GSM - Rat.WCDMA).distinct()
+        for (rest in sets) {
+            try {
+                return everyBand(sim, named, rest, known).also {
+                    leftOff = open - rest
+                    if (rest != open) log("taken without ${(open - rest).joinToString(" and ") { it.label }}")
+                }
+            } catch (refusal: Refusal) {
+                if (refusal !is Rejected) throw refusal
+                first = first ?: refusal
+            }
+        }
+        throw first!!
+    }
+
+    private fun everyBand(sim: Sim, named: List<Search>, open: Set<Rat>, known: Map<Rat, List<Int>>): List<Int> {
+        // Without a lock to name, "anything" was sent just before, and was not enough.
+        (if (named.isEmpty()) modemBands() else askModemBands(sim, open))?.let { own ->
+            val request = buildList {
+                addAll(within(named, own))
+                for (rat in listOf(Rat.LTE, Rat.NR)) if (rat in open) own[rat]?.let { add(Search(rat, it)) }
+                if (Rat.GSM in open) add(Search(Rat.GSM, GsmBands.numbers(GsmBands.all)))
+                if (Rat.WCDMA in open) add(Search(Rat.WCDMA, fewWcdma()))
+            }
+            try {
+                deliver(sim, request, cut = false)
+                return if (Rat.NR in open) own[Rat.NR].orEmpty() else emptyList()
+            } catch (failure: Rejected) {
+                log("every band, the modem's own: refused")
+            }
+        }
         val lte = known[Rat.LTE].orEmpty()
         val nr = known[Rat.NR].orEmpty()
         val lteLists = listOf(lte, lte.filter { it <= ANDROID_11_LAST_LTE }, lte.filter { it in OLD_LTE }, lte.filter { it in OLD_LTE })
@@ -583,9 +710,23 @@ internal class SearchForcing(
         if (blind) log("no cell is in sight on the chosen ${rat.label} bands: the lock goes out with the bands alone")
 
         val notes = ArrayList<Remark>()
+        leftOff = emptySet()
         var kept = withBands(was, mapOf(rat to bands), known, cells, wantsChannels)
         val failures = ArrayList<Refusal>()
         var done = trySend(failures) { send(sim, kept, known) }
+        if (!done && failures.last() !is Unanswered && phone.qualcomm) {
+            // Refused for a band the modem lacks? Then without those.
+            val own = askModemBands(sim)?.get(rat)
+            val there = bands.filter { own != null && it in own }
+            if (there.isNotEmpty() && there.size < bands.size) {
+                val fewer = withBands(was, mapOf(rat to there), known, cells, wantsChannels)
+                if (trySend { send(sim, fewer, known) }) {
+                    notes += Remark(R.string.shizuku_bands_not_there, (bands - there.toSet()).map { label(rat, it) })
+                    kept = fewer
+                    done = true
+                }
+            }
+        }
         if (!done && failures.last() !is Unanswered && phone.qualcomm) {
             // One band the modem doesn't know makes it refuse the whole list: retry without the newer ones.
             shorter(kept).firstOrNull { shorter -> trySend { send(sim, shorter, known) } }?.let { shorter ->
@@ -597,11 +738,14 @@ internal class SearchForcing(
         }
         if (!done) {
             val failure = failures.first()
+            if (letGo) sendAgain(sim, known)
+            modemBands()?.get(rat)?.let { own -> if (bands.none(own::contains)) throw Refusal(Remark(R.string.shizuku_bands_none_there)) }
             when {
                 failure is Unanswered -> throw failure
                 blind -> throw if (wantsChannels) needsCell else failure
                 modern && !wantsChannels -> {
-                    if (unseen) throw needsCell
+                    // A radio that switches off what is not named looks at no channels.
+                    if (unseen) throw if (namesEveryNetwork) failure else needsCell
                     kept = withBands(was, mapOf(rat to bands), known, cells, channels = true)
                     send(sim, kept, known)
                     wantsChannels = true
@@ -612,6 +756,14 @@ internal class SearchForcing(
             }
         }
 
+        modemBands()?.get(rat)?.let { own ->
+            val absent = kept.bands(rat).orEmpty().filterNot(own::contains)
+            if (absent.isEmpty() || absent.size == kept.bands(rat)?.size) return@let
+            notes += Remark(R.string.shizuku_bands_not_there, absent.map { label(rat, it) })
+            kept = withBands(kept, mapOf(rat to kept.bands(rat).orEmpty() - absent.toSet()), known, cells, wantsChannels)
+            keep(sim, kept.text())
+        }
+        if (leftOff.isNotEmpty()) notes += Remark(R.string.shizuku_older_left_off, leftOff.sorted().joinToString(", ") { generation(it) })
         if (!modern && !phone.qualcomm) dropped(sim, rat, was, saved, known) { it.bands.isNotEmpty() }
         if (searchAnew != null) notes += searched(sim, hasToMove())
         if (blind) {
@@ -735,10 +887,7 @@ internal class SearchForcing(
         if (!trySend(failures) { send(sim, kept, known) }) {
             val failure = failures.first()
             if (rat != Rat.NR || failure !is Rejected) throw failure
-            // The radio switches its lock off before reading the entries, so the locks of before go out again.
-            if (!trySend { send(sim, was, known) }) log("the locks of before were not sent again after the refused NR lock")
-            keep(sim, saved)
-            throw Refusal(Remark(R.string.shizuku_mtk_no_nr_lock))
+            noNrLock(sim, was, saved, known)
         }
         log("SIM ${sim.number}: ${rat.label} ${bands.joinToString(" ") { label(rat, it) }} locked by ${channelName(rat)} ${channels.joinToString(" ")}")
         val held = Remark(R.string.shizuku_mtk_channels, channelName(rat), channels)
@@ -756,6 +905,16 @@ internal class SearchForcing(
         if (!trySend { send(sim, was, known) }) log("the locks of before were not sent again")
         keep(sim, saved)
         throw Refusal(Remark(R.string.shizuku_mtk_lock_ignored, rat.label, stray))
+    }
+
+    /**
+     * MediaTek's radio refused an NR lock. It switches its lock off before reading the entries, so the locks of before go
+     * out again; always throws a [Refusal].
+     */
+    private fun noNrLock(sim: Sim, was: KeptSearches, saved: String?, known: Map<Rat, List<Int>>): Nothing {
+        if (!trySend { send(sim, was, known) }) log("the locks of before were not sent again after the refused NR lock")
+        keep(sim, saved)
+        throw Refusal(Remark(R.string.shizuku_mtk_no_nr_lock))
     }
 
     private fun bandsOfChannel(rat: Rat, channel: Int): List<Int> = when (rat) {
@@ -823,13 +982,15 @@ internal class SearchForcing(
 
     /**
      * Locks the SIM to one LTE or NR [channel] ([band]: its band). The interface holds no PCI; [pciAsked] only adds a
-     * remark. Forms tried: band with channel, channel alone, then the band lock alone.
+     * remark. Forms tried: band with channel, channel alone, then the band lock alone (not for NR on MediaTek's radio,
+     * which takes none of them).
      */
     suspend fun lockChannel(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> =
         channelTo(sim, rat, channel, band, pciAsked, known) + listOfNotNull(gsm1800Note(sim, kept(sim), known))
 
     private suspend fun channelTo(sim: Sim, rat: Rat, channel: Int, band: Int, pciAsked: Boolean, known: Map<Rat, List<Int>>): List<Remark> {
         val was = kept(sim)
+        val saved = memory[key(sim)]
         val before = sight(sim, false).orEmpty()
         val registered = before.onCell()
         val forms = listOf(
@@ -839,7 +1000,9 @@ internal class SearchForcing(
         for (form in forms) {
             val failures = ArrayList<Refusal>()
             if (!trySend(failures) { send(sim, form, known) }) {
-                if (failures.last() is Unanswered) throw failures.last()
+                val failure = failures.last()
+                if (failure is Unanswered) throw failure
+                if (phone.mediatek && rat == Rat.NR && failure is Rejected) noNrLock(sim, was, saved, known)
                 continue
             }
             val note = if (searchAnew == null) null else searched(sim, before.any { it.role == CellRole.PRIMARY && it.rat == rat && it.arfcn != channel })

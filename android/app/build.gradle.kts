@@ -44,7 +44,7 @@ val snapshotBuild: Int? = rootProject.file("version.properties").takeIf { it.isF
     ?.let { file -> Properties().apply { file.inputStream().use { load(it) } }.getProperty("build")?.trim()?.toIntOrNull() }
 val forkCommits: Int = git("rev-list", "--count", "HEAD")?.toIntOrNull() ?: 1
 val commitCount: Int = (snapshotBuild ?: 0) + forkCommits
-val versionLabel = "1.9-beta"
+val versionLabel = "1.95-beta"
 
 // Machine-local values, never in git: the SDK path and the efira.* keys below.
 val localProperties = Properties().apply {

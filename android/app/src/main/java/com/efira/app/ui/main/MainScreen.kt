@@ -188,6 +188,7 @@ fun MainScreen(services: EfiraApp.Services, darkTheme: Boolean, onMapDarkness: (
                 },
                 mapBeside = true,
             )
+            androidx.compose.runtime.LaunchedEffect(settingsOpen) { services.modem.coverSignalling(settingsOpen) }
             CompositionLocalProvider(com.efira.app.ui.glass.LocalPageGlass provides settingsGlass) {
             AnimatedVisibility(settingsOpen, enter = fadeIn(tween(180)), exit = fadeOut(tween(140))) {
                 // Here, not above: Back goes to the newest handler, and this one must be newer than the modem's own.
@@ -290,9 +291,11 @@ private fun ModemOnlyMap(
 
     val watched = shown && services.modem.permitted
     val lines by settings.modemOnMap.state.collectAsStateWithLifecycle()
-    LaunchedEffect(engine, watched, lines, lifecycle) {
+    val linkLook by settings.modemMapLink.state.collectAsStateWithLifecycle()
+    val link = if (lines) linkLook else null
+    LaunchedEffect(engine, watched, link, lifecycle) {
         if (!watched) return@LaunchedEffect
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { ModemLinks.follow(engine, services, lines = lines, slots = snapshotFlow { host.slots }) }
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { ModemLinks.follow(engine, services, link, slots = snapshotFlow { host.slots }) }
     }
 
     // Without Vulkan (see MapGpu) the map can't draw; a notice takes its place.

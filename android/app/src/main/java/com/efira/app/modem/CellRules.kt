@@ -33,6 +33,8 @@ data class CellRules(
     val networks: List<String> = emptyList(),
     /** LTE: the TDD frame; null after SIB1: the cell is FDD. */
     val tdd: LteTdd? = null,
+    /** LTE: the cell offers this network NR beside it (SIB2 upperLayerIndication-r15); null until read. */
+    val endc: Boolean? = null,
 ) {
     /** The RSRP under which the phone measures its own channel, and other ones. */
     val searchOwnBelow: Int? get() = searchOwn?.let { above -> minLevel?.plus(above) }
@@ -104,7 +106,10 @@ class CellRulesTracker(private val decode: (L3Message) -> AsnNode?) {
                 val sib2 = tree.find("sib2")
                 val sib3 = tree.find("sib3")
                 if (sib2 == null && sib3 == null) return false
-                return update(keys) { known ->
+                // An entry per network of SIB1, in its order (36.331, plmn-InfoList).
+                val offers = sib2?.child("plmn-InfoList-r15")?.children.orEmpty().map { it.child("upperLayerIndication-r15")?.value == "true" }
+                val offered = sib2 != null && keys.distinct().map { key -> update(listOf(key)) { it.copy(endc = offers.getOrNull(keys.indexOf(key)) == true) } }.any { it }
+                return offered or update(keys) { known ->
                     var rules = known
                     if (sib2 != null) rules = rules.copy(referencePower = sib2.find("referenceSignalPower")?.value?.toIntOrNull(), barring = facts.filter { it.kind in BARRING })
                     // Release 9's values replace the first ones where given.

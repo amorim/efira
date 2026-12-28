@@ -85,8 +85,24 @@
   // Each change worth knowing of gets a version and its lines here. The pill in the window (and the link under the
   // page before a log) opens the list; a browser that had seen an older version gets a dot on the pill until the list
   // is opened. Nothing opens by itself.
-  const VIEWER = '0.8-alpha';
+  const VIEWER = '0.9-alpha';
   const NEWS = [
+    ['0.9-alpha', '28 Dec 2026', [
+      'Cell Config as in the app: «5G & Calls» (EN-DC, DCNR, VoPS, IMS Voice), «Registration & Security», «Cell Parameters», DeltaF PUCCH and the LTE TDD frame; satellite and beam of Starlink cells.',
+      '5G: Beamforming section — SSB beams with their levels, CSI-RS choice and the PMI grid.',
+      'Playback: seconds without a network show «No service» instead of the last cell; after a modem crash the pages keep the last data, dimmed.',
+      '5G: the gNB ID length is known in advance for 121 networks, so an NCI is no longer split 24+12 where it is 22+14 or 28+8.',
+      'Signalling: LTE handovers to 5G and 3G are decoded field by field, with the target cell in the hint; cell power from SIB2 names its band; MIB shows the cell’s own EARFCN.',
+      'Calls: Loss Rate and RoHC Rate as bars; numbers of one or two digits in SIP.',
+      'Sessions on LTE and NSA: Android’s own connections where the log has no NAS messages.',
+      '3G on Exynos: UARFCN and PSC of both DC-HSDPA carriers, RSCP and EcNo of the main one; HSDPA figures no longer vanish in the middle of a connection.',
+      '3G on Snapdragon: a new cell is P at once; no noise among the neighbours.',
+      'MediaTek: a neighbour is no longer taken for a second 5G carrier; the third LTE carrier is no longer missing on Dimensity 8400; LTE RSSI is of the whole channel; Power headroom no longer jumps with two uplink carriers.',
+      '5G on Exynos: a dash instead of 0.00 where the uplink PHY rate can’t be counted; uplink RB, BLER and modulation in more raw logs.',
+      'Qualcomm raw logs: grants and uplink on the right carrier with many mmWave carriers, no more false third uplink carrier on n257; 5G SINR and uplink power on SIM 2 too.',
+      'Qualcomm, LTE TDD: Timing Advance is checked against RACH, so the distance no longer comes out 3 km too long.',
+      'Samsung without root (*#0011#): 5G BLER, LTE PUSCH power and the codec of a 2G call.',
+    ]],
     ['0.8-alpha', '26 Dec 2026', [
       'Charts: drag across a chart with the mouse to zoom in on that stretch; a double-click, Esc or a span’s button goes back.',
       'Logs of UNISOC phones, and of MediaTek and Samsung phones read without root, play back with the modem’s own figures.',
@@ -303,7 +319,7 @@
     const sims = ((lastMoment && lastMoment.sims) || []).slice().sort((a, b) => (a.slot === dataSim - 1 ? -1 : b.slot === dataSim - 1 ? 1 : 0));
     for (const s of sims) {
       const cell = (s.cells || []).find((c) => c.rat === rat && c[field] != null);
-      if (cell) return { value: cell[field], sim: s.slot + 1 };
+      if (cell) return { value: cell[field], sim: s.slot + 1, cell };
     }
     return null;
   }
@@ -324,13 +340,16 @@
     const gsmCell = exampleCell('GSM', 'cellId');
     const bits = (n) => n + (n === 1 ? ' bit' : ' bits');
     const guess = gnbGuess(nci ? nci.sim : dataSim);
-    const auto = guess && guess.bits && guess.gnbs >= 4 ? guess.bits : GNB_DEFAULT;
+    const network = nci ? gnbNetwork(nci.sim, nci.value, nci.cell) : gnbNetwork(dataSim);
+    const auto = GNB_LENGTHS[network] || gnbGuessed(guess) || GNB_LIKELY[network] || GNB_DEFAULT;
     const split = (n) => bits(n) + ' + ' + bits(NCI_BITS - n);
     // What «Auto» knows of this log, as the app says it of the network on screen.
-    const autoNote = guess == null ? 'Auto: ' + split(auto) + ' · no NCIs in this log'
-      : guess.bits && guess.gnbs >= 4 ? 'Auto: ' + split(auto) + ' (from ' + guess.gnbs + ' gNBs of this log)'
-        : guess.bits ? 'Auto: ' + split(auto) + ' for now · NCIs suggest ' + split(guess.bits) + ', ' + guess.gnbs + ' of 4 gNBs seen'
-          : 'Auto: ' + split(auto) + ' for now · length unclear from ' + guess.ncis + ' NCIs';
+    const autoNote = GNB_LENGTHS[network] ? 'Auto: ' + split(auto) + ' (known for this network)'
+      : gnbGuessed(guess) ? 'Auto: ' + split(auto) + ' (from ' + guess.gnbs + ' gNBs of this log)'
+        : GNB_LIKELY[network] ? 'Auto: ' + split(auto) + ' (likely for this network)'
+          : guess == null ? 'Auto: ' + split(auto) + ' · no NCIs in this log'
+            : guess.bits ? 'Auto: ' + split(auto) + ' for now · NCIs suggest ' + split(guess.bits) + ', ' + guess.gnbs + ' of ' + GNB_ENOUGH + ' gNBs seen'
+              : 'Auto: ' + split(auto) + ' for now · length unclear from ' + guess.ncis + ' NCIs';
     const row = (key, label, options, hint) => {
       const line = el('label', 'cz-r');
       const name = el('span', null, label);
@@ -351,7 +370,7 @@
     };
     const pciAs = (f) => pciText('LTE', pciValue, f);
     row('pci', 'PCI', [['dec', 'Decimal', pciAs('dec')], ['hex', 'Hexadecimal', pciAs('hex')], ['group', 'Group / PhyID', pciAs('group')], ['pci', 'PCI / PhyID', pciAs('pci')]]);
-    const nciAs = (f) => (nci ? writeId(nci.value, NCI_BITS - gnbBits(nci.sim), CELL_FORMATS[f]) : null);
+    const nciAs = (f) => (nci ? writeId(nci.value, NCI_BITS - gnbBits(nci.sim, nci.value, nci.cell), CELL_FORMATS[f]) : null);
     row('nr', '5G Cell ID', [['dec', 'Decimal', nciAs('dec')], ['hex', 'Hexadecimal', nciAs('hex')], ['gnb', 'gNB / Cell', nciAs('gnb')], ['gnb-hex', 'gNB / Cell (hex)', nciAs('gnb-hex')]]);
     const lengths = [[0, 'Auto']];
     for (let n = 22; n <= 32; n++) lengths.push([n, split(n)]);
@@ -4130,6 +4149,8 @@
     if (end <= start) end = start + 1000;
     moment = stepTimes.length ? stepTimes[0] : start;
     dataSim = busierSim();
+    // The readings without a cell on any SIM: in no column, but steps too, each with its own answer.
+    if (series && series.unserved) stepTimes = stepTimes.concat(series.unserved).sort((a, b) => a - b);
 
     // The SIM the charts, the map and the timeline's strip show (the app's «1 ⇅ 2»): only with two.
     if (sims.length > 1) {
@@ -4699,9 +4720,14 @@
     text.animate([{ transform: 'translateX(' + Math.sign(towards) * 18 + 'px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 240, easing: 'cubic-bezier(.2, 0, 0, 1)' });
   }
 
+  /** The modem named no SIM (it was restarting): the moment has those of the last reading that had any. */
+  function noModem(d) {
+    return d.stopped === 'NO_SIM' && (d.sims || []).length > 0;
+  }
+
   /**
    * The app's title bar (TitleBar): the mode the SIM picked is in and its aggregation as the title, «NR-SA 2xCA»; under it
-   * the log's name and the network. No serving cell: «No service» in red, and since when it had one.
+   * the log's name and the network. No serving cell: «No service» in red, or «No SIM», and since when it had one.
    */
   function titleBar(d, s) {
     const title = $('tb-t');
@@ -4714,14 +4740,14 @@
       const primary = primaryOf(s);
       const mode = modeTitleOf(s, d.source);
       if (!primary || s.staleAt) {
-        title.textContent = 'No service';
+        title.textContent = noModem(d) ? 'No SIM' : 'No service';
         bad = true;
         if (s.staleAt) line.push('last cell ' + clock(s.staleAt));
       } else {
         title.textContent = mode ? mode[0] : primary.rat;
         if (mode && mode[1]) title.append(el('span', 'agg', ' ' + mode[1]));
       }
-      if (s.limited) line.push('Limited service');
+      if (s.limited && !noModem(d)) line.push('Limited service');
       const plmn = primary && primary.mcc ? primary.mcc + ' / ' + primary.mnc : '';
       line.push(s.carrier || plmn);
     }
@@ -4743,7 +4769,7 @@
     const anchor = s ? primaryOf(s) : null;
     if (!anchor) {
       const why = !d ? 'Waiting for the moment’s reading' : d.readingAt == null ? 'No reading yet at this moment'
-        : !s ? 'No reading of SIM ' + dataSim + ' at this moment' : s.limited ? 'Limited service: emergency calls only' : 'No service';
+        : !s ? 'No reading of SIM ' + dataSim + ' at this moment' : s.limited ? 'Limited service: emergency calls only' : noModem(d) ? 'No SIM' : 'No service';
       box.replaceChildren(el('p', 'sv-none', why));
       return;
     }
@@ -4774,7 +4800,7 @@
     } else {
       // The signal report's SINR (no root), not measured now: marked, as the cell table's note says.
       const value = csiQuality ? c.csiSinr : c.sinr;
-      quality = cell(csiQuality ? 'CSI-SINR' : nr ? 'SS-SINR' : 'SINR', levelBar('SINR', value, value == null ? null : number(value, Number.isInteger(value) ? 0 : 1) + (!csiQuality && c.sinrReported ? '* dB' : ' dB'), c.rat));
+      quality = cell(csiQuality ? 'CSI-SINR' : nr ? 'SS-SINR' : 'SINR', levelBar('SINR', value, value == null ? null : level(value) + (!csiQuality && c.sinrReported ? '* dB' : ' dB'), c.rat));
     }
     const top = el('div', 'sv-row');
     top.append(
@@ -4788,7 +4814,7 @@
       cell('PLMN', anchor.mcc != null && anchor.mnc != null ? anchor.mcc + ' / ' + anchor.mnc : null),
       cell('Band', c.rat === 'GSM' ? gsmBandShort(c.arfcn, c.mcc) : c.band),
       cell(areaLabel(anchor.rat), areaText(anchor.rat, anchor.tac)),
-      cell(cellLabel(anchor.rat), cellText(anchor.rat, anchor.cellId, sim)),
+      cell(cellLabel(anchor.rat), cellText(anchor.rat, anchor.cellId, sim, anchor)),
     );
     box.replaceChildren(top, under);
     fitServing(box);
@@ -6953,7 +6979,7 @@
   function lvl(v, kind, unit, rat, sim, text) {
     if (v == null) return null;
     const key = legendKey(kind.toUpperCase(), rat);
-    const bar2 = el('span', 'lvl', text ?? number(v, Number.isInteger(v) ? 0 : 1) + (unit || ''));
+    const bar2 = el('span', 'lvl', text ?? level(v) + (unit || ''));
     bar2.style.setProperty('--c', legendColor(key, v, sim));
     bar2.style.setProperty('--w', (legendRatio(key, v, sim) * 100).toFixed(1) + '%');
     return bar2;
@@ -6975,6 +7001,8 @@
 
   function renderMoment(d) {
     lastMoment = d;
+    // Every page fades then, as the app's, those of the whole log too.
+    $('app').classList.toggle('gone', noModem(d));
     markCarrying(d.dataSlot);
     servingPanel(d);
     if (pageShown() && d.pagesFor === dataSim) drawPage(d);
@@ -6999,7 +7027,15 @@
     }
     // A phone, as the app's Cell Table: the SIM picked in the head alone, what its panel above shows not again.
     const own = layout === 'narrow' ? sims.filter((s) => s.slot + 1 === dataSim) : [];
-    box.replaceChildren(...(own.length ? own.map(cellsPage) : sims.map((s) => simCard(s, d.source))));
+    // Made anew with each reading: one that goes stale, or is no longer, fades from what stood in its place.
+    const faded = [...box.children].map((x) => x.classList.contains('stale'));
+    box.replaceChildren(...(own.length ? own.map(cellsPage) : sims.map((s) => simCard(s, d.source, false, noModem(d)))));
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      [...box.children].forEach((x, k) => {
+        const stale = x.classList.contains('stale');
+        if (k < faded.length && faded[k] !== stale) x.animate([{ opacity: faded[k] ? 0.6 : 1 }, { opacity: stale ? 0.6 : 1 }], { duration: 250, easing: 'ease' });
+      });
+    }
     // The table's values and names, too wide for a phone's columns, smaller (the app's FitText).
     if (own.length) fitText([...box.querySelectorAll('.ctr > b, .ct-b > b, .ctr .bar, .ct-hd > span, .cpage > .fr .fc > b:not(.over), .cpage > .fr .bar')], 0.6);
   }
@@ -7008,7 +7044,7 @@
   // technology — its title in the middle, its columns' names, its rows on a card ──
   /** A level as the app's bar in a table or a head: its value (and [unit]) over the legend's colour for [rat]. */
   function tableBar(kind, v, rat, unit) {
-    return levelBar(kind, v, v == null ? null : number(v, Number.isInteger(v) ? 0 : 1) + (unit || ''), rat);
+    return levelBar(kind, v, v == null ? null : level(v) + (unit || ''), rat);
   }
 
   /** The app's head lines (HeadLines, «centred»): a name before each value, a block in the middle of a card. */
@@ -7114,7 +7150,7 @@
     lines.push(['Carrier RSSI', tableBar('RSSI', c.rssi, 'LTE', ' dBm')]);
     lines.push(['RSRQ', tableBar('RSRQ', c.rsrq, 'LTE', ' dB')]);
     if (s.diag && !shown.all) {
-      if (shown.totals('lteTxPower')) lines.push(['TxPower', tableBar('TX_POWER', totalsOf(s.diag).lteTxPower, 'LTE', ' dBm')]);
+      if (shown.totals('lteTxPower')) lines.push([shown.lte('ulPower') ? 'PUSCH Tx' : 'TxPower', tableBar('TX_POWER', totalsOf(s.diag).lteTxPower, 'LTE', ' dBm')]);
     } else if (s.diag) {
       lines.push(['PUSCH / PUCCH', tableBar('TX_POWER', first && first.ulPower, 'LTE', ' dBm'), tableBar('TX_POWER', first && first.ulPucch, 'LTE', ' dBm')]);
       lines.push(['PDSCH BLER', tableBar('BLER', first && first.bler, 'LTE', ' %')]);
@@ -7198,7 +7234,7 @@
       const power = rat === 'GSM' ? x.rssi ?? x.rsrp : x.rsrp ?? x.rssi;
       row.append(tableBar(rat === 'UMTS' ? 'RSCP' : rat === 'GSM' ? 'RXLEV' : 'RSRP', power, rat));
       if (withRsrq) row.append(tableBar(rat === 'UMTS' ? 'ECN0' : 'RSRQ', x.rsrq, rat));
-      if (withSinr) row.append(levelBar('SINR', x.sinr, x.sinr == null ? null : number(x.sinr, Number.isInteger(x.sinr) ? 0 : 1) + (x.sinrReported ? '*' : ''), rat));
+      if (withSinr) row.append(levelBar('SINR', x.sinr, x.sinr == null ? null : level(x.sinr) + (x.sinrReported ? '*' : ''), rat));
       if (c1c2.size) row.append(...(c1c2.get(x.arfcn) || [null, null]).map((v) => cellValue(whole(v))));
       box.append(row);
     }
@@ -7342,13 +7378,13 @@
     return egprs === false ? 'GPRS' : 'EDGE';
   }
 
-  function simCard(s, source, panelled) {
+  function simCard(s, source, panelled, gone) {
     const card = el('section', 'simcard' + (s.staleAt ? ' stale' : '') + (panelled ? ' panelled' : ''));
     const head = el('div', 'sh');
     const primary = s.cells.find((c) => c.role === 'PRIMARY');
     // As the app titles its page: the mode and the carriers aggregated («LTE 3xCA», «NR-NSA 1+3CA»), the network under it.
     const title = modeTitleOf(s, source);
-    const titled = el('b', null, title ? title[0] : primary ? primary.rat : 'No service');
+    const titled = el('b', null, title ? title[0] : primary ? primary.rat : gone ? 'No SIM' : 'No service');
     // The aggregation after the mode in the app's type, smaller and quieter, as its title bar has it: «LTE 3xCA».
     if (title && title[1]) titled.append(el('span', 'agg', ' ' + title[1]));
     head.append(titled);
@@ -7390,7 +7426,7 @@
       factOf('PLMN', plmn);
       factOf('Band', c.band);
       factOf('TAC', areaText('NR', c.tac));
-      factOf(cellLabel('NR'), cellText('NR', c.cellId, s.slot + 1));
+      factOf(cellLabel('NR'), cellText('NR', c.cellId, s.slot + 1, c));
       factOf('SS-RSRQ', lvl(c.rsrq, 'rsrq', ' dB', 'NR', s.slot + 1));
       factOf('Freq.', c.mhz != null ? c.mhz.toFixed(2) + ' MHz' : null);
       factOf('CBW', mhz(c.bandwidthKhz));
@@ -7924,6 +7960,30 @@
   const WCDMA_CELL_BITS = 16;
   const NCI_BITS = 36;
   const GNB_DEFAULT = 24;
+  /** The gNBs a length guessed from NCIs takes (NciSplit.ENOUGH_GNBS): a wrong one would be one chance in 64 or less. */
+  const GNB_ENOUGH = 6;
+  /** The networks whose gNB ID length is known, by MCC × 1000 + MNC (the app's GnbLengths.KNOWN). */
+  const GNB_LENGTHS = {
+    208001: 22, 208002: 22, 208008: 22, 208009: 22, 208010: 22, 208011: 22, 208014: 22, 208015: 22,
+    208016: 22, 208020: 22, 228002: 24, 228003: 22, 230001: 22, 230002: 22, 230003: 22, 232005: 22,
+    234015: 22, 234020: 28, 234030: 22, 262001: 28, 262002: 22, 262003: 22, 262023: 22, 268001: 22,
+    268003: 22, 268006: 22, 310260: 24, 310410: 26, 311480: 22, 424002: 22, 440010: 22, 440054: 22,
+    454012: 22, 505001: 28, 505002: 24, 505003: 22, 520003: 22, 520004: 28, 647003: 22, 724006: 26,
+    724010: 26, 724011: 26, 724023: 26,
+  };
+  /** Those with a length nobody has confirmed (GnbLengths.LIKELY): it gives way to a sure guess. */
+  const GNB_LIKELY = {
+    202001: 22, 202002: 22, 202003: 22, 204004: 22, 204008: 22, 204016: 22, 208029: 22, 208091: 22,
+    214003: 22, 214007: 22, 216001: 22, 216030: 22, 222001: 22, 222088: 24, 222099: 24, 228001: 22,
+    232001: 22, 232003: 22, 232010: 22, 234010: 22, 238001: 22, 244003: 22, 244004: 22, 244005: 22,
+    244007: 22, 244008: 22, 244009: 22, 244012: 22, 244014: 22, 244021: 22, 244033: 22, 244035: 22,
+    244036: 22, 244091: 22, 248001: 22, 248002: 22, 248003: 22, 248004: 22, 248005: 22, 248016: 22,
+    260006: 28, 302131: 22, 302610: 22, 302720: 22, 313100: 26, 313340: 24, 405840: 24, 405854: 24,
+    405855: 24, 405856: 24, 405857: 24, 405858: 24, 405859: 24, 405860: 24, 405861: 24, 405862: 24,
+    405863: 24, 405864: 24, 405865: 24, 405866: 24, 405867: 24, 405868: 24, 405869: 24, 405870: 24,
+    405871: 24, 405872: 24, 405873: 24, 405874: 24, 440011: 22, 440020: 22, 440051: 22, 520005: 22,
+    520018: 22, 525003: 22, 525005: 22, 525010: 22, 724002: 28, 724003: 28,
+  };
   /** The series' letter of a technology, as the moment's cells name it. */
   const RAT_NAMES = { L: 'LTE', N: 'NR', W: 'UMTS', G: 'GSM' };
 
@@ -7970,11 +8030,11 @@
     return 'CID';
   }
 
-  /** The cell's identity as its technology's format writes it; an NCI split at the gNB ID length of [sim]'s log. */
-  function cellText(rat, id, sim) {
+  /** The cell's identity as its technology's format writes it; an NCI split at its gNB ID length ([sim], [cell]: gnbBits). */
+  function cellText(rat, id, sim, cell) {
     if (id == null) return null;
     id = Number(id);
-    if (rat === 'NR') return writeId(id, NCI_BITS - gnbBits(sim), CELL_FORMATS[ids.nr]);
+    if (rat === 'NR') return writeId(id, NCI_BITS - gnbBits(sim, id, cell), CELL_FORMATS[ids.nr]);
     if (rat === 'LTE') return writeId(id, LTE_CELL_BITS, CELL_FORMATS[ids.lte]);
     if (rat === 'UMTS') return writeId(id, WCDMA_CELL_BITS, CELL_FORMATS[ids.wcdma]);
     return inBase(id, ids.gsm === 'hex');
@@ -7988,15 +8048,34 @@
   }
 
   /** The identity split, in its format's base: «eNB/Cell», «gNB/Cell» beside «Cell ID» (the pages). */
-  function cellSplit(rat, id, sim) {
+  function cellSplit(rat, id, sim, cell) {
     if (id == null) return null;
     const hex = CELL_FORMATS[rat === 'NR' ? ids.nr : ids.lte].hex;
-    return writeId(Number(id), rat === 'NR' ? NCI_BITS - gnbBits(sim) : LTE_CELL_BITS, { split: true, hex });
+    return writeId(Number(id), rat === 'NR' ? NCI_BITS - gnbBits(sim, id, cell) : LTE_CELL_BITS, { split: true, hex });
   }
 
-  // The gNB ID length «Auto» splits at, a SIM's: what its log's NCIs show where they show it surely, else 24 bits (the
-  // app's NciSplit.guess and GnbLengths; the page reads no SIB1).
+  // The gNB ID length «Auto» splits at: the network's where it is known, else what the SIM's NCIs in the log show where
+  // they show it surely, else 24 bits (the app's GnbLengths.bits and NciSplit.guess; the page reads no SIB1).
   const gnbGuesses = new Map();
+
+  /**
+   * The network of the cell [id], MCC × 1000 + MNC: the one [cell] (of a moment) names, else the one the SIM's readings on
+   * it had, else the SIM's in this log if it was on one alone. Null when it is not known.
+   */
+  function gnbNetwork(sim, id, cell) {
+    const number = (mcc, mnc) => (mcc == null || mnc == null ? null : Number(mcc) * 1000 + Number(mnc));
+    let network = cell ? number(cell.mcc, cell.mnc) : null;
+    if (network == null) {
+      const served = (series && series.cells && series.cells[String(sim || dataSim)]) || {};
+      const row = id == null ? null : served[String(id)];
+      network = row ? number(row[1], row[2]) : null;
+      if (network == null) {
+        const all = new Set(Object.values(served).map((r) => number(r[1], r[2])).filter((n) => n != null));
+        if (all.size === 1) [network] = all;
+      }
+    }
+    return network;
+  }
 
   function gnbGuess(sim) {
     const c = columns(sim);
@@ -8030,11 +8109,16 @@
     return guess;
   }
 
-  /** Four gNBs or more: a wrong guess would be one chance in 16 or less (GnbGuess.sure). */
-  function gnbBits(sim) {
+  /** The bits a guess is sure of (GnbGuess.sure), else null. */
+  function gnbGuessed(guess) {
+    return guess && guess.bits && guess.gnbs >= GNB_ENOUGH ? guess.bits : null;
+  }
+
+  /** The length to split the NCI [id] of [sim] at; [cell]: a moment's cell with its network, where there is one. */
+  function gnbBits(sim, id, cell) {
     if (ids.gnbLength) return ids.gnbLength;
-    const guess = gnbGuess(sim || dataSim);
-    return guess && guess.bits && guess.gnbs >= 4 ? guess.bits : GNB_DEFAULT;
+    const network = gnbNetwork(sim, id, cell);
+    return GNB_LENGTHS[network] || gnbGuessed(gnbGuess(sim || dataSim)) || GNB_LIKELY[network] || GNB_DEFAULT;
   }
 
   /** The smallest a value is set to fit, a share of its size (the app's FIT_LEAST). */
@@ -8058,7 +8142,7 @@
       }).observe($('pg'));
     }
     fitRanks(root);
-    const bars = [...root.querySelectorAll('.pc:is(.cols-3, .cols-4, .cols-5) .bar, .fr-b .bars2 > .bar')];
+    const bars = [...root.querySelectorAll('.pc:is(.cols-3, .cols-4, .cols-5, .beams) .bar, .fr-b .bars2 > .bar')];
     for (const b of bars) b.style.fontSize = '';
     if (bars.length) fitText(bars, FIT_LEAST);
     const groups = [...root.querySelectorAll('.fit')];
@@ -8408,29 +8492,67 @@
   }
 
   function signalledBy(d) {
-    return d.source === 'QUALCOMM' || d.source === 'SHANNON' || d.source === 'RECORDED';
+    return ['QUALCOMM', 'SHANNON', 'MEDIATEK', 'UNISOC', 'RECORDED'].includes(d.source);
   }
 
   // ── Sessions ──
   function sessionsPage(s, d) {
     const p = s.pages || {};
-    if (d.source === 'ANDROID' || d.source === 'SHIZUKU') return dataLinksPage(p.sessions, p.network && p.network.data && p.network.data.registered ? p.network.data.rat : null);
+    const dataRat = p.network && p.network.data && p.network.data.registered ? p.network.data.rat : null;
+    if (d.source === 'ANDROID' || d.source === 'SHIZUKU') return dataLinksPage(p.sessions, dataRat);
     const mode = modeOf(s);
     if (mode === 'GSM') return gprsPdpPage(p.sessions);
     if (mode === 'WCDMA') return wcdmaSessionsPage(p.sessions);
     const ims = s.diag && s.diag.debug ? s.diag.debug.ims : null;
-    return mode === 'SA' ? nrSessionsPage(p.sessions, ims) : eutraSessionsPage(p.sessions, ims);
+    return mode === 'SA' ? nrSessionsPage(p.sessions, ims) : eutraSessionsPage(p.sessions, ims, dataRat);
   }
 
   const NO_SESSIONS = 'No sessions at this moment: the network had set none up yet.';
 
-  function eutraSessionsPage(sessions, ims) {
+  const LTE_FROM_ANDROID = 'From Android: the log began after the network had set these up, so their bearer IDs and AMBR are not in it.';
+  const SA_FROM_ANDROID = 'From Android and RRC: the log has no 5G NAS of these sessions, so no AMBR or slice.';
+  const NAS_SILENT = 'This modem encrypts its 5G NAS logs: no AMBR or slice.';
+
+  /**
+   * What an LTE sessions page lists: the network's bearers from NAS; with no default one named,
+   * Android's connections, those last told on NR left out, and a call's own bearer after them.
+   */
+  function lteSessionItems(sessions) {
+    const bearers = (sessions && sessions.bearers) || [];
+    const links = bearers.some((x) => x.default !== false) ? [] : ((sessions && sessions.links) || []).filter((x) => x.network !== 'NR');
+    return links.map((link) => ({ id: linkId(link), link })).concat(bearers.map((bearer) => ({ id: bearer.identity, bearer })), links.length ? [{ id: 'note', note: LTE_FROM_ANDROID }] : []);
+  }
+
+  /** The same of 5G SA (the app's saSessionItems): PDU sessions from NAS, else Android's connections and RRC's sessions. */
+  function saSessionItems(sessions) {
+    const agreed = (sessions && sessions.pduSessions) || [];
+    if (agreed.length) return agreed.map((session) => ({ id: session.identity, session }));
+    const links = (sessions && sessions.links) || [];
+    const radio = (sessions && sessions.radioSessions) || [];
+    const items = links.map((link) => ({ id: linkId(link), link }));
+    if (radio.length) items.push({ id: 'radio-' + radio.map((x) => x.identity + ':' + Math.max(1, (x.bearers || []).length)).join(','), radio });
+    if (sessions && sessions.nasSilent) items.push({ id: 'note', note: NAS_SILENT });
+    else if (items.length) items.push({ id: 'note', note: SA_FROM_ANDROID });
+    return items;
+  }
+
+  function linkId(link) {
+    return 'link-' + (link.iface || link.id);
+  }
+
+  /** PDU sessions with their data bearers and QoS flows as RRC maps them (the app's RadioSessionsCard). */
+  function radioSessionsCard(sessions) {
+    const lines = sessions.flatMap((session) => ((session.bearers || []).length ? session.bearers : [null]).map((bearer, index) =>
+      matrixLine(index ? '' : 'PDU Session ' + session.identity, [bearer ? String(bearer.drb) : null, bearer && (bearer.qfis || []).length ? bearer.qfis.join(', ') : null])));
+    return card(titleChip('Radio Bearers', 'second'), matrixTitles(['DRB', 'QFI']), ...lines);
+  }
+
+  function eutraSessionsPage(sessions, ims, dataRat) {
     const out = [heading('EUTRA Sessions')];
     if (ims) out.push(imsCard(ims));
     const guti = sessions && sessions.guti;
     if (guti) out.push(card(facts('GUTI', guti.plmn.replace('-', ' ') + ' ' + guti.mmeGroup + ' ' + guti.mmeCode + ' H:' + guti.tmsi.toUpperCase())));
-    const bearers = (sessions && sessions.bearers) || [];
-    return out.concat(sessionCards('eutra', bearers, (bearer) => bearer.identity, (bearer, index) => card(
+    return out.concat(sessionCards('eutra', lteSessionItems(sessions), (item) => item.id, ({ bearer, link, note }, index) => note ? hint(note) : link ? dataLinkCard(link, index, dataRat) : card(
       titleChip('Session #' + (index + 1), 'second'),
       // A bearer the app knows of is one the network set up and has not taken down: active. One known only from a
       // modification (default null) leaves its kind, APN and addresses as dashes.
@@ -8442,10 +8564,11 @@
   function nrSessionsPage(sessions, ims) {
     const out = [heading('SA Sessions')];
     if (ims) out.push(imsCard(ims));
-    const guti = sessions && sessions.nrGuti;
-    if (guti) out.push(card(facts('5G-GUTI', guti.mcc + ' ' + guti.mnc + ' ' + guti.amf + ' ' + guti.tmsiHex)));
-    const list = (sessions && sessions.pduSessions) || [];
-    return out.concat(sessionCards('sa', list, (session) => session.identity, (session, index) => card(
+    // The network may have given another since the phone sent this one, in a message the modem did not log.
+    const sent = sessions && !sessions.nrGuti ? sessions.sentGuti : null;
+    const guti = sent || (sessions && sessions.nrGuti);
+    if (guti) out.push(card(facts(sent ? 'Last sent 5G-GUTI' : '5G-GUTI', guti.mcc + ' ' + guti.mnc + ' ' + guti.amf + ' ' + guti.tmsiHex)));
+    return out.concat(sessionCards('sa', saSessionItems(sessions), (item) => item.id, ({ session, link, radio, note }, index) => note ? hint(note) : radio ? radioSessionsCard(radio) : link ? dataLinkCard(link, index, 20, true) : card(
       titleChip('Session #' + (index + 1), 'second'),
       // Every session has its default QoS flow, the one these numbers are of; one the app knows of is up.
       facts('Context', 'Default', '5QI', session.fiveQi != null ? String(session.fiveQi) : null, 'Sess. ID', String(session.identity), 'Sess. State', 'Active'),
@@ -8539,33 +8662,33 @@
 
   /** «Sessions» without root: the data connections as Android's telephony holds them. */
   function dataLinksPage(sessions, dataRat) {
-    const out = [heading('Sessions')];
     const links = (sessions && sessions.links) || [];
-    if (!links.length) return out.concat(hint('Android held no data connection at this moment.'));
-    links.forEach((link, index) => {
-      // A connection moving between LTE and Wi-Fi: Android's own name does not fit the column.
-      const state = link.state === 'CONNECTED' ? 'Active' : link.state === 'DISCONNECTED' ? 'Failed' : /^HANDOVER_?IN_?PROGRESS$/.test(link.state) ? 'Handover' : link.state.charAt(0) + link.state.slice(1).toLowerCase();
-      const types = link.types || [];
-      const use = MAIN_USES.find((u) => types.includes(u)) || types[0] || null;
-      const rate = (guaranteed, most) => (guaranteed ?? most) != null ? (guaranteed ?? most) + ' kbps' : null;
-      // NrQos carries a 5QI, EpsQos a QCI; where the log doesn't say (older logs), the connection's RAT decides.
-      const nr = link.nrQos ?? link.network === 'NR';
-      const qosClass = (nrQos) => nrQos ? '5QI' : 'QCI';
-      // Older logs keep the 0 a radio gives for no class.
-      const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, qosClass(nr), link.qci === '0' ? null : link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
-      if (link.apn != null) parts.push(facts('APN', link.apn));
-      for (const flow of link.flows || []) parts.push(facts('Dedicated', '#' + flow.id, qosClass(flow.nrQos ?? nr), flow.qci, 'DL', rate(flow.guaranteedDownKbps, flow.maxDownKbps), 'UL', rate(flow.guaranteedUpKbps, flow.maxUpKbps)));
-      if (link.ipv4 != null || link.ipv6 != null) parts.push(namedLines('IP Addresses', [['IPv4', link.ipv4], ['IPv6', link.ipv6]]));
-      if ((link.dns || []).length) parts.push(namedLines('DNS', link.dns.slice(0, 2).map((a, n) => ['#' + (n + 1), a])));
-      parts.push(proxyFacts(link.pcscf || []));
-      if (link.iface != null || link.mtu != null) parts.push(facts('Interface', link.iface, 'MTU', link.mtu != null ? String(link.mtu) : null));
-      if (link.failCause) {
-        const cause = link.failCause.replace(/_/g, ' ').toLowerCase();
-        parts.push(facts('Fail cause', cause.charAt(0).toUpperCase() + cause.slice(1)));
-      }
-      out.push(card(parts));
-    });
-    return out;
+    return [heading('Sessions')].concat(links.length ? links.map((link, index) => dataLinkCard(link, index, dataRat)) : hint('Android held no data connection at this moment.'));
+  }
+
+  /** One of Android's data connections; [standalone]: on the 5G SA page, where the APN is the DNN. */
+  function dataLinkCard(link, index, dataRat, standalone) {
+    // A connection moving between LTE and Wi-Fi: Android's own name does not fit the column.
+    const state = link.state === 'CONNECTED' ? 'Active' : link.state === 'DISCONNECTED' ? 'Failed' : /^HANDOVER_?IN_?PROGRESS$/.test(link.state) ? 'Handover' : link.state.charAt(0) + link.state.slice(1).toLowerCase();
+    const types = link.types || [];
+    const use = MAIN_USES.find((u) => types.includes(u)) || types[0] || null;
+    const kbps = (guaranteed, most) => (guaranteed ?? most) != null ? (guaranteed ?? most) + ' kbps' : null;
+    // NrQos carries a 5QI, EpsQos a QCI; where the log doesn't say (older logs), the connection's RAT decides.
+    const nr = link.nrQos ?? (standalone || link.network === 'NR');
+    const qosClass = (nrQos) => nrQos ? '5QI' : 'QCI';
+    // Older logs keep the 0 a radio gives for no class.
+    const parts = [titleChip('Session #' + (index + 1), 'second'), facts('Type', use, qosClass(nr), link.qci === '0' ? null : link.qci, 'RAT', ratNow(link, dataRat) ? ratNow(link, dataRat).replace('_', ' ') : null, 'State', state)];
+    if (link.apn != null) parts.push(facts(standalone ? 'DNN' : 'APN', link.apn));
+    for (const flow of link.flows || []) parts.push(facts('Dedicated', '#' + flow.id, qosClass(flow.nrQos ?? nr), flow.qci, 'DL', kbps(flow.guaranteedDownKbps, flow.maxDownKbps), 'UL', kbps(flow.guaranteedUpKbps, flow.maxUpKbps)));
+    if (link.ipv4 != null || link.ipv6 != null) parts.push(namedLines('IP Addresses', [['IPv4', link.ipv4], ['IPv6', link.ipv6]]));
+    if ((link.dns || []).length) parts.push(namedLines('DNS', link.dns.slice(0, 2).map((a, n) => ['#' + (n + 1), a])));
+    parts.push(proxyFacts(link.pcscf || []));
+    if (link.iface != null || link.mtu != null) parts.push(facts('Interface', link.iface, 'MTU', link.mtu != null ? String(link.mtu) : null));
+    if (link.failCause) {
+      const cause = link.failCause.replace(/_/g, ' ').toLowerCase();
+      parts.push(facts('Fail cause', cause.charAt(0).toUpperCase() + cause.slice(1)));
+    }
+    return card(parts);
   }
 
   function imsCard(ims) {
@@ -8874,7 +8997,7 @@
     };
     const id = call && call.callId ? el('span', 'callid', call.callId) : null;
     const packets = (stream) => (stream && stream.total != null ? stream.total + (stream.totalLost > 0 ? ' (−' + stream.totalLost + ')' : '') : null);
-    const rohc = (rate) => (rate != null ? rate.toFixed(1) + ' %' : null);
+    const rohc = (rate) => amountBar(rate, 100, rate != null ? rate.toFixed(1) + ' %' : null);
     // The modem's name with its rate («EVS-SWB/13.2 kbps»), else the SDP's for the packets' payload type («EVS»), with
     // the rate the speech packets' size gives («AMR-WB/12.65 kbps»); set smaller where it is too wide, as the app's
     // FitPlain.
@@ -8887,7 +9010,7 @@
       // Technology, Call Type, Latency (half the round trip RTCP told); then the call's state, the app's own.
       facts('Technology', VOICE_OVER[technology], 'Call Type', call ? (call.video ? 'Video' : 'Voice') : null,
         'Latency', link && link.latencyMs != null ? link.latencyMs + ' ms' : null, 'State', call ? call.stateLabel : null),
-      facts('Jitter', down && down.jitterMs != null ? trim(down.jitterMs) + ' ms' : null, 'Payload', down && down.payloadBytes > 0 ? String(down.payloadBytes) : null, 'Loss Rate', down && down.lossPercent != null ? trim(down.lossPercent) + ' %' : null),
+      barFacts('Jitter', down && down.jitterMs != null ? trim(down.jitterMs) + ' ms' : null, 'Payload', down && down.payloadBytes > 0 ? String(down.payloadBytes) : null, 'Loss Rate', shareBar(down && down.lossPercent)),
       partLine(),
       matrixTitles(['Downlink', 'Uplink']),
       matrixLine('SSRC', [down ? down.ssrcText : null, up ? up.ssrcText : null]),
@@ -8938,7 +9061,7 @@
   function configPage(s, d) {
     const p = s.pages || {};
     const mode = modeOf(s);
-    if (mode === 'GSM') return gsmConfigPage(s);
+    if (mode === 'GSM') return gsmConfigPage(s, d);
     const out = [heading(prefixOf(s) + ' Cell Configurations')];
     const cell = primaryOf(s);
     if (!cell) return out;
@@ -8950,7 +9073,7 @@
     const lte = cell.rat === 'LTE';
     if (cell.rat === 'NR') {
       out.push(nrConfigCard(s, cell, sessions, p.frame || null, { vendor, signalled, bands: () => bandLines(capability, true, signalled) }));
-      return out.concat(networkFacts(network, s));
+      return out.concat(signalled ? [parametersCard(p.parameters), registrationCard(p.registration, cell.rat), servicesCard(p.services, true)] : networkFacts(network, s));
     }
     // The NR leg as the serving panel shows it: the first NR secondary cell, else the carrier the modem names first.
     let leg = null;
@@ -8959,11 +9082,11 @@
       if (leg && leg.pci == null && leg.arfcn == null) leg = null;
     }
     if (leg) {
-      // Whether NR may be added: the anchor's SIB2 as the signalling had it, else as Android tells it.
+      // Whether NR may be added: the anchor's SIB2 as the signalling had it, else as Android tells it (Export.services).
       const frame = p.frame || null;
-      const upper = frame && frame.upperLayer != null ? frame.upperLayer : network ? network.endc : null;
+      const upper = p.services ? p.services.endc : null;
       out.push(nrConfigCard(s, leg, sessions, frame ? frame.secondary || null : null, { anchor: cell, vendor, signalled, upperLayer: upper, bands: () => bandLines(capability, false, signalled) }));
-      return out.concat(networkFacts(network, s));
+      return out.concat(signalled ? [parametersCard(p.parameters), registrationCard(p.registration, cell.rat), servicesCard(p.services, false)] : networkFacts(network, s));
     }
     const number = bandNumber(cell.band);
     const parts = [
@@ -8976,17 +9099,23 @@
       lte ? 'EARFCN / Frequency DL' : 'ARFCN', cell.arfcn != null ? (frequency != null ? cell.arfcn + ' / ' + trim(frequency) + ' MHz' : String(cell.arfcn)) : null,
       'BandWidth DL', cell.bandwidthKhz != null ? trim(cell.bandwidthKhz / 1000) + ' MHz' : null,
     ));
-    parts.push(cellIdFacts(cell, vendor, signalled));
+    parts.push(cellIdFacts(cell, vendor, signalled, p.starlink));
+    if (lte) parts.push(tddLines(signalled && number >= 33 && number <= 53, p.tdd, p.frame));
     // Where the modem gives it (Qualcomm): the frame timing RX 1 and 2 find the PCell's frames at, and the first SCell's.
     const timing = lteCarriers(s);
     for (const [slot, prefix] of [[0, ''], [1, 'S1 ']]) {
       const ts = (timing.find((c) => c.slot === slot) || {}).frameTiming;
       if (ts) parts.push(facts(prefix + 'Frame Timing Rx1', ts[0] + ' Ts', prefix + 'Frame Timing Rx2', ts[1] + ' Ts'));
     }
-    parts.push(areaSessionFacts(cell, sessions, null, false));
+    // SIB2's deltaFList-PUCCH, formats 1 / 1b / 2 / 2a / 2b in dB; kept per eNB, whose cells broadcast the same list.
+    const deltaF = p.vendor && p.vendor.clues ? p.vendor.clues.deltaF : null;
+    parts.push(areaSessionFacts(cell, sessions, lte && signalled ? ['DeltaF PUCCH', deltaF ? deltaF.join('/') : null] : null));
     parts.push(bandLines(capability, false, signalled));
     out.push(card(parts));
-    return out.concat(networkFacts(network, s));
+    if (!signalled) return out.concat(networkFacts(network, s));
+    if (lte) out.push(parametersCard(p.parameters));
+    out.push(registrationCard(p.registration, cell.rat));
+    return lte ? out.concat(servicesCard(p.services, false)) : out;
   }
 
   /** An NR carrier of the modem's as a cell of the NR leg, where no cell is listed for it. */
@@ -9015,22 +9144,40 @@
     return guti ? facts('MME Group', guti.mmeGroup, 'MME Code', guti.mmeCode, 'TMSI', 'H:' + guti.tmsi.toUpperCase()) : null;
   }
 
-  /** The cell's identity; an LTE cell's eNB beside it, and the eNB's likely maker where the signalling is read. */
-  function cellIdFacts(cell, made, vendorRow) {
+  /**
+   * The cell's identity; an LTE cell's eNB beside it, and the eNB's likely maker where the signalling is read. A Starlink
+   * satellite's cell ([starlink]) has the satellite's catalogue name and the beam in place of both.
+   */
+  function cellIdFacts(cell, made, vendorRow, starlink) {
     const lte = cell.rat === 'LTE';
     const id = cell.cellId;
     return facts(
       'Cell ID', cellWhole(cell.rat, id),
-      lte ? 'eNB/Cell' : null, lte ? cellSplit('LTE', id) : null,
-      lte && vendorRow ? 'Vendor' : null, made,
+      starlink ? 'Satellite/Beam' : lte ? 'eNB/Cell' : null, starlink ? starlink.name + ' / ' + starlink.beam : lte ? cellSplit('LTE', id) : null,
+      lte && vendorRow && !starlink ? 'Vendor' : null, made,
     );
   }
 
-  /** The cell's network and area, then the data session over it; beside NR the anchor's «UpperLayer Ind.». */
-  function areaSessionFacts(cell, sessions, upperLayer, upperRow) {
+  /**
+   * An LTE cell's TDD frame and the connection's ACK/NACK mode (LteTddFacts), [shown] on TDD bands only: dashes until the
+   * cell's SIB1 was read, and for the mode without a connection. The lines fold in and out.
+   */
+  function tddLines(shown, tdd, frame) {
+    const t = tdd || {};
+    return movingParts('lte-tdd', shown ? ['tdd'] : [], (id) => id, () => {
+      const box = el('div');
+      box.append(
+        facts('TDD Config UL/DL', t.configName, 'TDD ACK/NACK Mode', frame ? frame.lteAckNackLabel : null),
+        facts('TDD Period', t.periodMs != null ? t.periodMs + ' ms' : null, 'TDD SSF Pattern', t.specialName),
+      );
+      return box;
+    });
+  }
+
+  /** The cell's network and area with [beside], a third fact as name and value, then the data session over it. */
+  function areaSessionFacts(cell, sessions, beside) {
     const parts = [facts(
-      'PLMN', cell.mcc != null ? cell.mcc + ' / ' + cell.mnc : null, areaLabel(cell.rat), areaText(cell.rat, cell.tac),
-      upperRow ? 'UpperLayer Ind.' : null, upperLayer != null ? (upperLayer ? 'True' : 'False') : null,
+      'PLMN', cell.mcc != null ? cell.mcc + ' / ' + cell.mnc : null, areaLabel(cell.rat), areaText(cell.rat, cell.tac), ...(beside || []),
     )];
     const bearers = (sessions && sessions.bearers) || [];
     // A default bearer, else one known only from a modification that gave its connection's APN-AMBR.
@@ -9068,12 +9215,13 @@
     parts.push(facts('NR-ARFCN / Freq.', carrier && carrier.dlArfcn != null ? channel(carrier.dlArfcn) : null, 'UL NR-ARFCN', carrier && carrier.uplinkArfcn != null ? String(carrier.uplinkArfcn) : null));
     parts.push(tddFacts(cell, own, frame));
     if (anchor) {
-      parts.push(cellIdFacts(anchor, opts.vendor, opts.signalled));
-      parts.push(areaSessionFacts(anchor, sessions, opts.upperLayer, opts.signalled));
+      parts.push(cellIdFacts(anchor, opts.vendor, opts.signalled, (s.pages || {}).starlink));
+      const upper = opts.upperLayer == null ? null : opts.upperLayer ? 'True' : 'False';
+      parts.push(areaSessionFacts(anchor, sessions, opts.signalled ? ['UpperLayer Ind.', upper] : null));
     } else {
       const nci = cell.cellId;
       // The cell's likely maker beside it, as the app's NR SA Cell Configurations (RanVendor's NR clues from SIB1).
-      parts.push(facts('Cell ID', cellWhole('NR', nci), 'gNB/Cell', cellSplit('NR', nci, s.slot + 1), opts.signalled ? 'Vendor' : null, opts.vendor));
+      parts.push(facts('Cell ID', cellWhole('NR', nci), 'gNB/Cell', cellSplit('NR', nci, s.slot + 1, cell), opts.signalled ? 'Vendor' : null, opts.vendor));
       parts.push(facts('PLMN', cell.mcc != null ? cell.mcc + ' / ' + cell.mnc : null, 'TAC', areaText('NR', cell.tac)));
       // What registration gave: the AMF and the temporary identity; the data session's name and rates.
       const guti = sessions && sessions.nrGuti;
@@ -9149,6 +9297,96 @@
     return [partLine(), box];
   }
 
+  /** A fact's word in an ink of its own («poor»: refused; «bad»: unprotected), as it is without one. */
+  function inked(text, ink) {
+    if (text == null || !ink) return text;
+    const word = el('span', null, text);
+    word.dataset.ink = ink;
+    return word;
+  }
+
+  /** A fact of several lines, one under another, in an ink of their own or none. */
+  function several(lines, ink) {
+    const box = el('span', 'lns');
+    if (ink) box.dataset.ink = ink;
+    box.append(...lines.map((line) => el('span', null, line)));
+    return box;
+  }
+
+  /**
+   * «Cell Parameters» (CellRulesCards), beside the modem's own signalling: what an LTE or NR cell broadcasts about using it,
+   * with the SIM's levels against it. The limit on RSRQ, the access classes held back and the networks that share the cell
+   * have a line only where there are any: they fold in and out.
+   */
+  function parametersCard(told) {
+    const n = told || {};
+    const { barring = [], networks = [] } = n;
+    const lines = [
+      ['level', () => facts('Min RSRP', n.minLevel, 'Margin', n.margin, 'P-Max', n.maxPower)],
+      n.minQuality && ['quality', () => facts('Min RSRQ', n.minQuality, 'RSRQ Margin', n.qualityMargin)],
+      ['power', () => facts('RS Power', n.referencePower, 'Path Loss', n.pathLoss, 'Idle Own Ch.', n.searchOwn, 'Idle Other Ch.', n.searchOthers)],
+      barring.length > 0 && ['barring', () => facts('Access Barring', several(barring, 'poor'))],
+      networks.length > 0 && ['networks', () => facts('Shared PLMNs', several(networks))],
+    ].filter(Boolean);
+    return card(titleChip('Cell Parameters', 'second'), movingParts('parameters', lines, ([id]) => id, ([, draw]) => draw()));
+  }
+
+  /**
+   * «Registration & Security» (RegistrationLines), beside the modem's own signalling: the SIM's registration, how often it
+   * is told anew and what protects the traffic; on 2G and 3G for calls (CS) and for data (PS) apart. A refusal's cause, a
+   * network chosen by hand and the equivalent networks have a line only while there are any: they fold in and out.
+   */
+  function registrationCard(told, rat) {
+    const { main = {}, data = null, manual = false, equivalent = [] } = told || {};
+    const older = rat === 'UMTS' || rat === 'GSM';
+    const calls = main;
+    const packet = data || {};
+    const state = (core) => inked(core.state, core.refused && 'poor');
+    const cause = (label, core) => core.cause && ['cause ' + label, () => facts(label, inked(core.cause, 'poor'))];
+    const what = rat === 'UMTS' ? 'Cipher / Integrity' : 'Cipher';
+    const lines = [
+      ['state', () => (older ? facts('CS Registration', state(calls), 'PS Registration', state(packet)) : facts('Registration', state(main), 'Periodic Update', main.periodic))],
+      older ? cause('CS Reject Cause', calls) : cause('Reject Cause', main),
+      older && cause('PS Reject Cause', packet),
+      manual && ['manual', () => facts('Network Selection', 'Manual')],
+      older && ['timers', () => facts('CS Periodic Update', calls.periodic, 'PS Periodic Update', packet.periodic)],
+      ['ciphers', () => (older
+        ? facts('CS ' + what, inked(calls.radio, calls.radioOpen && 'bad'), 'PS ' + what, inked(packet.radio, packet.radioOpen && 'bad'))
+        : facts('RRC Cipher / Integrity', inked(main.radio, main.radioOpen && 'bad'), 'NAS Cipher / Integrity', inked(main.nas, main.nasOpen && 'bad')))],
+      equivalent.length > 0 && ['equivalent', () => facts('Equivalent PLMNs', equivalent.join(', '))],
+    ].filter(Boolean);
+    return card(titleChip('Registration & Security', 'second'), movingParts('registration', lines, ([id]) => id, ([, draw]) => draw()));
+  }
+
+  /** CsFallback: whether LTE hands a call over to 2G or 3G. */
+  const CS_FALLBACK = { YES: 'Yes', SMS_ONLY: 'SMS only', REFUSED: 'Refused', NO: 'No' };
+
+  /**
+   * NR beside LTE and the ways a call may go (ServiceFacts), beside the modem's own signalling: the way over 2G / 3G only
+   * where there is none over IMS, the emergency bearer only where the network has none. [standalone]: on 5G SA nothing is
+   * said of EN-DC. The lines fold in and out.
+   */
+  function servicesCard(services, standalone) {
+    const n = services || {};
+    const yes = (v) => (v == null ? null : v ? 'Yes' : 'No');
+    const voice = ['VoPS', yes(n.vops), 'IMS Voice', yes(n.imsVoice)];
+    const refused = n.fallbackInUse === 'REFUSED';
+    const ways = [];
+    if (n.fallbackInUse) ways.push('CS Fallback', inked(CS_FALLBACK[n.fallbackInUse], refused && 'poor'));
+    if (n.emergency === false) ways.push('Emergency Bearer', 'No');
+    const lines = [];
+    if (ways.length) lines.push(['ways', () => facts(...ways)]);
+    if (refused && n.fallbackCause) lines.push(['cause', () => facts('CS Reject Cause', inked(n.fallbackCause, 'poor'))]);
+    return card(
+      titleChip('5G & Calls', 'second'),
+      standalone ? facts(...voice) : facts(
+        'EN-DC', n.endc == null ? null : n.endc ? 'Available' : 'No',
+        'DCNR', n.dcnrRestricted == null ? null : inked(n.dcnrRestricted ? 'Restricted' : 'Allowed', n.dcnrRestricted && 'poor'), ...voice,
+      ),
+      movingParts('call-ways', lines, ([id]) => id, ([, draw]) => draw()),
+    );
+  }
+
   /**
    * What Android tells any app of the SIM's network beside the cells: each domain's registration, NR as the network
    * allows it, voice over the packet network, the IMS; then what the operator's configuration lets the SIM do.
@@ -9171,7 +9409,8 @@
     const caBands = network.caBands || [];
     const bands = caBands.length && !secondary.some((c) => c.rat === 'LTE') ? caBands.map((b) => 'B' + b).join(' + ') : null;
     parts.push(facts('LTE CA Bands', bands, 'Carriers', carriers, 'Status Bar', network.icon));
-    if (network.emergencyOnly === true) parts.push(facts('Service', 'Emergency calls only'));
+    const service = [network.satellite === true && 'Satellite', network.emergencyOnly === true && 'Emergency calls only'].filter(Boolean);
+    if (service.length) parts.push(facts('Service', service.join(' · ')));
     const out = [card(parts)];
     const config = network.config;
     if (config) {
@@ -9818,6 +10057,12 @@
     return perSecond == null ? null : String(Math.round(perSecond));
   }
 
+  /** A carrier's DL grants per second, or the share of slots with one where the source has only that. */
+  function dlGrants(carrier) {
+    if (!carrier) return null;
+    return grants(carrier.dlGrants) ?? (carrier.dlSlots == null ? null : Math.round(carrier.dlSlots) + ' %');
+  }
+
   function mbpsText(v) {
     return v == null ? null : rate(v) + ' Mbps';
   }
@@ -9841,10 +10086,11 @@
     if (!s.diag) return out.concat(hint(DIAG_NONE));
     const first = lteCarriers(s)[0] || null;
     const debug = s.diag.debug || null;
+    const beams = (s.pages || {}).beams || null;
     const parts = [];
     if (nr) {
       parts.push(matrixTitles(['DL', 'UL']));
-      if (nr.dlGrants != null || nr.ulGrants != null) parts.push(cellsLine('Grants', [grants(nr.dlGrants), grants(nr.ulGrants)]));
+      if (dlGrants(nr) != null || nr.ulGrants != null) parts.push(cellsLine('Grants', [dlGrants(nr), grants(nr.ulGrants)]));
       parts.push(cellsLine('RBs', [amountBar(nr.rbs, 273), amountBar(nr.ulRbs, 273)]));
       // Each value under its direction: the CSI levels are downlink measurements, the transmit powers uplink.
       const csiRsrp = nrCsiRsrp(s, nr);
@@ -9881,13 +10127,14 @@
       const list = nrCarriers(s);
       const cards = [['page', () => card(parts)]];
       if (nr.dciLevels && list.some((c) => antennasOf(c) > 0)) cards.push(['antennas', () => antennaSinrCard(list, !isSa(s))]);
+      if (beams) cards.push(['beams', () => beamformingCard(beams)]);
       if (s.diag.drx) cards.push(['drx', () => drxCard(s.diag.drx)]);
       out.push(movingParts('dedicated', cards, ([id]) => id, ([, draw]) => draw(), 'pc-list'));
       return out;
     }
     out.push(card(parts));
     if (debug && nr) {
-      out.push(antennasCard(s, debug));
+      out.push(antennasCard(s, debug), movingParts('dedicated', beams ? [beams] : [], () => 'beams', beamformingCard, 'pc-list'));
       if (debug.drx) out.push(drxCard(debug.drx));
     }
     return out;
@@ -10019,15 +10266,187 @@
     return [card(parts), hint('Frequency and timing are in the modem’s own units.')];
   }
 
+  // ── Beamforming: worked out by the app's own code in the engine (Beams.java), drawn as its BeamformingCard ──
+  /** Most beams a line has. */
+  const BEAM_COLUMNS = 4;
+  /** The app's MOVE_MS and TITLE_MARK_MS. */
+  const BEAM_MS = 220;
+  /** Each carrier's beams as last drawn, by SIM and title: the page is drawn anew on every reading, a motion goes on over it. */
+  const beamsDrawn = new Map();
+  const NOT_SHOWN = Object.freeze({ from: [0], to: [0], since: -Infinity });
+
+  /** [list]: `pages.beams`, an NR carrier each. */
+  function beamformingCard(list) {
+    const now = performance.now();
+    const box = card(movingParts('beams', list, (beams) => beams.title, (beams, place) => carrierBeams(beams, place, now)));
+    box.classList.add('beams');
+    return headed('Beamforming', box);
+  }
+
+  function carrierBeams(beams, place, now) {
+    const key = dataSim + beams.title;
+    const drawn = beamsDrawn.get(key);
+    // As movingParts: only over what the page shows now.
+    const last = drawn && drawn.box.isConnected ? drawn : {};
+    const state = { ssb: turnTo(last.ssb, beams.used, now), cri: turnTo(last.cri, beams.chosen, now) };
+    const ink = sccInk(beams.index);
+    const name = el('span', null, beams.title);
+    if (ink) name.dataset.ink = ink;
+    // Four levels a line leave a phone no room for the unit: it goes into the line's name.
+    const tight = beams.ssb.length >= BEAM_COLUMNS;
+    const parts = beamLines('SSB', beams.ssb, state.ssb, now, tight ? unitName('SS RSRP', 'SS RSRP dBm') : 'SS RSRP', (rsrp) => {
+      const text = level(rsrp);
+      return levelBar('RSRP', rsrp, tight ? withUnit(text, ' dBm') : text && text + ' dBm', 'NR');
+    }, name);
+    if (beams.cri) parts.push(...beamLines('CRI', beams.cri.map((percent, k) => [k, percent]), state.cri, now, 'CSI-RS', shareBar));
+    const { ports, panel, asked } = beams;
+    const told = matrixLine('Ports / Panel', [ports == null ? null : ports + ' / ' + (panel ? panel.n1 + ' x ' + panel.n2 : DASH)]);
+    if (ink && ports != null) told.lastChild.dataset.ink = ink;
+    parts.push(['ports', told]);
+    // Named by its size: another panel's grid is another part, or the height would jump.
+    if (panel) parts.push(['PMI' + panel.columns + 'x' + panel.rows, cellsLine('PMI', [beamGrid(beams, last.grid, state, now)])]);
+    if (place === 0) {
+      const titles = matrixTitles(['PMI i1', 'PMI i2', 'SRS Switching'], false);
+      titles.classList.add('mxw');
+      const values = el('div', 'mx mxw');
+      values.append(plain(asked ? asked.i1.join(' / ') : null), plain(asked ? asked.i2 : null), plain(beams.srs));
+      parts.push(['asked', titles, values]);
+    }
+    const box = movingParts('beams ' + beams.title, parts, ([id]) => id, ([, ...lines]) => {
+      const part = el('div');
+      part.append(...lines);
+      return part;
+    });
+    if (place > 0) box.prepend(partLine());
+    beamsDrawn.set(key, Object.assign(state, { box }));
+    return box;
+  }
+
+  /**
+   * [beams] ([number, value]), up to four a line, the first with the bars' name ([label]): [id, titles, bars] each; without any, a line
+   * for [lead]. The last line's free columns stay empty, so that the bars keep one width. [turn]: the beam in use (turnTo).
+   */
+  function beamLines(word, beams, turn, now, label, bar, lead) {
+    const columns = Math.max(1, Math.min(BEAM_COLUMNS, beams.length));
+    const out = [];
+    for (let from = 0; from === 0 || from < beams.length; from += columns) {
+      const line = Array.from({ length: columns }, (_, k) => beams[from + k] || null);
+      const titles = titlesWith(line.map((beam) => (beam ? word + ' ' + beam[0] : '')), from === 0 ? lead : null);
+      line.forEach((beam, k) => {
+        if (!beam) return;
+        const title = titles.children[k + 1];
+        if (beam[0] === turn.to) title.classList.add('used');
+        if (beam[0] === turn.to || beam[0] === turn.was) underWay(title, now, [['turn', turn]]);
+      });
+      const bars = beams.length ? [cellsLine(from === 0 ? label : null, line.map((beam) => (beam ? bar(beam[1]) : EMPTY)))] : [];
+      out.push([word + from, titles, ...bars]);
+    }
+    return out;
+  }
+
+  /**
+   * The panel's beams, index 0 in the middle: there all antennas are in phase, the beam straight ahead, and the indices go round, so the
+   * last one is next to the first. The outlined one (`ring`) is the other layers'. [last]: the grid as drawn before; this one goes into
+   * [state].
+   */
+  function beamGrid({ panel: { columns, rows }, asked, trail }, last, state, now) {
+    const placeOf = (column, row) => [(column + columns / 2) % columns, rows === 1 ? 0 : rows - 1 - (row + rows / 2) % rows];
+    const was = last && last.columns === columns && last.rows === rows ? last : null;
+
+    const strengths = new Map(trail.map(([column, row, strength]) => {
+      const [x, y] = placeOf(column, row);
+      return [y * columns + x, strength];
+    }));
+    const tiles = new Map();
+    for (const at of new Set([...strengths.keys(), ...(was ? was.tiles.keys() : [])])) {
+      const way = setOut(was && (was.tiles.get(at) || NOT_SHOWN), [strengths.get(at) || 0], now);
+      if (way.to[0] || now - way.since < BEAM_MS) tiles.set(at, way);
+    }
+    // No way over the grid's edge, where the indices wrap: the beam changes sides at once. One gone fades where it was.
+    const spot = (before, at) => {
+      const to = at || (before && before.place.to);
+      if (!to) return null;
+      const far = !before || Math.abs(to[0] - before.place.to[0]) > columns / 2 || Math.abs(to[1] - before.place.to[1]) > rows / 2;
+      return { place: setOut(far ? null : before.place, to, now), shown: setOut(before ? before.shown : was && NOT_SHOWN, [at ? 1 : 0], now) };
+    };
+    const first = spot(was && was.first, asked && placeOf(asked.column, asked.row));
+    const second = spot(was && was.second, asked && asked.second && placeOf(...asked.second));
+    const width = asked ? asked.width : was ? was.width : 1;
+    state.grid = { columns, rows, tiles, first, second, width };
+
+    const grid = el('div');
+    for (let at = 0; at < columns * rows; at++) {
+      const tile = el('i');
+      const way = tiles.get(at);
+      if (way) {
+        const ink = el('u');
+        ink.style.opacity = trailInk(way.to[0]);
+        ink.style.setProperty('--was', trailInk(way.from[0]));
+        tile.append(underWay(ink, now, [['dim', way]]));
+      }
+      grid.append(tile);
+    }
+    const mark = (beam, wide, className) => {
+      if (!beam || (!beam.shown.to[0] && now - beam.shown.since >= BEAM_MS)) return;
+      const { place, shown } = beam;
+      const box = el('b', className);
+      box.style.opacity = shown.to[0];
+      const set = { '--was': shown.from[0], '--at': place.to[0], '--down': place.to[1], '--wide': wide,
+        '--dx': (place.from[0] - place.to[0]) * 100 / wide + '%', '--dy': (place.from[1] - place.to[1]) * 100 + '%' };
+      for (const [property, v] of Object.entries(set)) box.style.setProperty(property, v);
+      grid.append(underWay(box, now, [['go', place], ['dim', shown]]));
+    };
+    mark(second, 1, 'ring');
+    mark(first, width);
+    const box = el('div', 'bmg' + (rows === 1 ? ' one' : ''));
+    box.style.setProperty('--x', columns);
+    box.style.setProperty('--y', rows);
+    box.style.setProperty('--c', AMOUNT_BLUE);
+    box.append(grid);
+    return box;
+  }
+
+  /** A trail tile's opacity by its strength, 0…1: at most half the mark's; the first term lifts a beam asked for once off the empty tiles. */
+  function trailInk(strength) {
+    return 0.12 * Math.min(1, strength * 8) + 0.28 * strength;
+  }
+
+  /** The beam in use ([to]) and the one before it ([was]), for the titles' change of ink. */
+  function turnTo(last, to, now) {
+    return !last ? { to, since: -Infinity } : last.to === to ? last : { to, was: last.to, since: now };
+  }
+
+  /** Numbers on their way to [to] from where [last]'s are by [now]; there at once without a last. */
+  function setOut(last, to, now) {
+    if (!last) return { from: to, to, since: -Infinity };
+    if (to.every((v, k) => v === last.to[k])) return last;
+    const gone = easeCurve(Math.min(1, (now - last.since) / BEAM_MS), 0.4, 0, 0.2, 1);
+    return { from: last.to.map((v, k) => last.from[k] + (v - last.from[k]) * gone), to, since: now };
+  }
+
+  /** [box] with the CSS animations ([class, way]) still going, each begun as long ago as its way (a negative delay). */
+  function underWay(box, now, moves) {
+    const going = moves.filter(([, way]) => now - way.since < BEAM_MS);
+    for (const [name] of going) box.classList.add(name);
+    if (going.length) box.style.animationDelay = going.map(([, way]) => way.since - now + 'ms').join(', ');
+    return box;
+  }
+
+  /** [box] under its heading, as one part for movingParts. */
+  function headed(title, box) {
+    const part = el('div', 'pc-part');
+    part.append(heading(title), box);
+    return part;
+  }
+
   function drxCard(drx) {
     const ms = (v) => (v == null ? null : v + ' ms');
     const slots = (v) => (v == null ? null : v === 1 ? '1 slot' : v + ' slots');
-    return card(
-      cardSection('DRX'),
+    return headed('DRX', card(
       facts('State', drx.active != null ? (drx.active ? 'Active' : 'Inactive') : null, 'Active Time', drx.awake != null ? Math.round(drx.awake) + ' %' : null, 'Long Cycle', ms(drx.longCycleMs)),
       facts('On Duration', drx.onDurationMs != null ? trim(drx.onDurationMs) + ' ms' : null, 'Inactivity', ms(drx.inactivityMs), 'Short Cycle', drx.shortCycleMs != null ? (drx.shortCycles > 0 ? drx.shortCycleMs + ' ms × ' + drx.shortCycles : drx.shortCycleMs + ' ms') : null),
       facts('Retx DL', slots(drx.retransmissionDown), 'Retx UL', slots(drx.retransmissionUp), '', ''),
-    );
+    ));
   }
 
   // ── CA Matrix DL / UL ──
@@ -10263,11 +10682,7 @@
     const narrow = columns >= 4;
     const ink = (x) => (x.primary ? null : sccInk(Math.max(1, x.index)));
     const own = (x) => (byCarrier || x.primary ? x.c : null);
-    const tpPrb = (x) => {
-      const c = byCarrier || single ? x.c : null;
-      if (!c || c.dlPhyMbps == null || !(c.dlGrants > 0) || !(c.rbs > 0)) return null;
-      return (c.dlPhyMbps * 1e6 / c.dlGrants / c.rbs).toFixed(1) + ' bits';
-    };
+    const tpPrb = (x) => ((byCarrier || single) && x.c.dlTpPrb != null ? x.c.dlTpPrb.toFixed(1) + ' bits' : null);
     const v = (x, text) => fitPlain(text, ink(x));
     const ports = (c) => (c.csiPorts == null && c.rxAntennas == null ? null : (c.csiPorts ?? '-') + ' x ' + (c.rxAntennas ?? '-'));
     const phy = (x) => (own(x) && own(x).dlPhyMbps != null ? rate(own(x).dlPhyMbps) : null);
@@ -10294,10 +10709,10 @@
           x.c.modulation ? x.c.modulation.replace('QAM', 'Q') : null, amountBar(x.c.rbs, 273), amountBar(x.c.mcs, 31),
         ]),
         caTable('Quality', [
-          ['BLER', 1, known.nr('bler')], ['CQI', 0.9, known.nr('cqi')], ['Grants', 0.7, known.nr('dlGrants')], ['TP/PRB', 0.9, known.nr('dlTpPrb')],
+          ['BLER', 1, known.nr('bler')], ['CQI', 0.9, known.nr('cqi')], ['Grants', 0.7, known.nr('dlGrants', 'dlSlots')], ['TP/PRB', 0.9, known.nr('dlTpPrb')],
         ], shown, name, ink, (x) => [
           levelBar('BLER', x.c.bler, x.c.bler != null ? trim(x.c.bler) + ' %' : null, 'NR'), amountBar(x.c.cqi, 31, undefined, CQI_AMBER),
-          own(x) ? grants(own(x).dlGrants) : null, tpPrb(x) ? tpPrb(x).replace(' bits', '') : null,
+          dlGrants(own(x)), tpPrb(x) ? tpPrb(x).replace(' bits', '') : null,
         ]),
         caTable('Throughput', [['Phy. Thput', 1, known.nr('dlPhyMbps')], ['MAC Thput', 1, known.nr('dlMacMbps')]], shown, name, ink, (x) => [phy(x), mac(x)]),
         known.nr('mods') && caTable('Modulation', [['1024Q', 1], ['256Q', 1], ['64Q', 1], ['16Q', 1], ['QPSK', 1]], shown, name, ink, (x) => [4, 3, 2, 1, 0].map((k) => shareBar(share(x.c.mods, k)))),
@@ -10316,7 +10731,7 @@
             [known.nr('csiRsrp') && levelBar('RSRP', x.csiRsrp, 'CSI-RSRP ' + (level(x.csiRsrp) ?? DASH), 'NR'), known.nr('csiSinr') && levelBar('SINR', x.c.csiSinr, 'CSI-SINR ' + (level(x.c.csiSinr) ?? DASH), 'NR')],
           ],
           [x.c.scsKhz != null ? x.c.scsKhz + ' kHz' : null, ports(x.c) ? 'MIMO ' + ports(x.c) : null, x.c.ri != null ? 'Rank ' + x.c.ri : null, x.c.layers != null ? trim(x.c.layers) + ' L' : null, x.c.modulation,
-            own(x) && own(x).dlGrants != null ? grants(own(x).dlGrants) + ' grants/s' : null, tpPrb(x) ? 'TP/PRB ' + tpPrb(x) : null, phy(x) != null ? 'Phy ' + phy(x) + ' Mbps' : null]));
+            own(x) && own(x).dlGrants != null ? grants(own(x).dlGrants) + ' grants/s' : dlGrants(own(x)) != null ? 'Grants ' + dlGrants(own(x)) : null, tpPrb(x) ? 'TP/PRB ' + tpPrb(x) : null, phy(x) != null ? 'Phy ' + phy(x) + ' Mbps' : null]));
       }
       if (!byCarrier && known.all) out.push(hint(groupNote));
       return out;
@@ -10365,7 +10780,7 @@
       known.nr('cqi') && line('CQI', DASH, (x) => amountBar(x.c.cqi, 31, undefined, CQI_AMBER)),
       known.nr('mcs') && line('MCS', DASH, (x) => amountBar(x.c.mcs, 31)),
       known.nr('modulation') && line('Modulation', DASH, (x) => v(x, x.c.modulation)),
-      known.nr('dlGrants') && line('Grants', DASH, (x) => v(x, own(x) ? grants(own(x).dlGrants) : null)),
+      known.nr('dlGrants', 'dlSlots') && line('Grants', DASH, (x) => v(x, dlGrants(own(x)))),
       known.nr('mods') && [
         line('1024Q Util.', DASH, (x) => shareBar(share(x.c.mods, 4))),
         line('256Q Util.', DASH, (x) => shareBar(share(x.c.mods, 3))),
@@ -10405,7 +10820,8 @@
       matrixTitles(list.length <= 2 ? ['PCell', 'SCell'] : list.map(carrierTitle)),
       up('EARFCN', DASH, (i) => v(i, uplinkEarfcn(list[i]) != null ? String(uplinkEarfcn(list[i])) : null)),
       up('Band/Width', '– / –', (i) => v(i, lteBand(list[i]))),
-      shown.lte('ulPower') && up('TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPower, list[i].ulPower != null ? trim(list[i].ulPower) + ' dBm' : null)),
+      // A source's only power stands in the head above.
+      shown.lte('ulPower') && (shown.all || !shown.totals('lteTxPower')) && up('TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPower, list[i].ulPower != null ? trim(list[i].ulPower) + ' dBm' : null)),
       shown.lte('ulPucch') && up('PUCCH TxPower', null, (i) => levelBar('TX_POWER', list[i].ulPucch, list[i].ulPucch != null ? trim(list[i].ulPucch) + ' dBm' : null)),
       shown.lte('ulBler') && up('ReTx Rate', null, (i) => levelBar('BLER', list[i].ulBler, list[i].ulBler != null ? trim(list[i].ulBler) + ' %' : null)),
     ];
@@ -10457,7 +10873,7 @@
     if (shown.all) {
       const head = [matrixTitles(['Downlink', 'Uplink'])];
       // The cell group's PHY rate, as «Phy. Thput» at the head of the SA pages; 0 while nothing goes, as the app.
-      if (standalone) head.push(cellsLine('Throughput', [rate(diag.nrPhyDown ?? 0) + ' Mbps', rate(diag.nrPhyUp ?? 0) + ' Mbps']));
+      if (standalone) head.push(cellsLine('Throughput', [rate(diag.nrPhyDown ?? 0) + ' Mbps', mbpsText(diag.nrPhyUp ?? (diag.nrUpUncounted ? null : 0))]));
       else head.push(cellsLine('DC Thput', [rate(diag.totalMbps) + ' Mbps', rate(diag.totalUlMbps) + ' Mbps']));
       head.push(cellsLine('RB', [amountBar(nrGrantRbs(carriers(false), false), 273), amountBar(nrGrantRbs(carriers(true), true), 273)]));
       if (debug) head.push(cellsLine('UL Buffer', [plain(null), plain(debug.upBuffer != null ? bytesText(debug.upBuffer) : null)]));
@@ -10840,7 +11256,7 @@
   }
 
   /** «GSM Cell Config»: how the serving cell is camped on and left, and the GPRS timers. */
-  function gsmConfigPage(s) {
+  function gsmConfigPage(s, d) {
     const out = [heading('GSM Cell Config')];
     const cell = primaryOf(s);
     if (!cell) return out;
@@ -10858,6 +11274,7 @@
       facts('CBA', sel ? (sel.barred ? 'Barred' : 'Allowed') : null, 'NECI', chosen('neci') != null ? (chosen('neci') ? '1' : '0') : null),
       facts('T3212', sel ? (sel.t3212 === 0 ? 'Off' : sel.t3212 * 6 + ' min') : null, 'T3168', gprs ? gprs.t3168Ms + ' ms' : null, 'T3192', gprs ? gprs.t3192Ms + ' ms' : null),
     ));
+    if (signalledBy(d)) out.push(registrationCard((s.pages || {}).registration, 'GSM'));
     if (!sel) out.push(hint(GSM_WAIT));
     return out;
   }
@@ -11064,10 +11481,15 @@
     const speech = gsm ? gsm.speech : null;
     const named = ch && ch.mode != null ? gsmCodec(ch.mode, ch.type) : null;
     const spoken = s.diag ? s.diag.speech : null;
+    // A text screen's name for it, one for both ways.
+    const told = gsm ? gsm.codec : null;
     // The codes of TS 45.008: a level counts from −110 dBm up, a quality stands as it is.
     const rxLev = (v) => levelBar('RXLEV', v != null ? v - 110 : null, v != null ? level(v - 110) + ' dBm' : null, 'GSM');
     const rxQual = (v) => levelBar('RXQUAL', v, v != null ? String(v) : null, 'GSM');
-    const codec = (down) => (speech ? speechRate(speech, down) : null) || (spoken && (down ? spoken.down : spoken.up) ? kbpsNamed(down ? spoken.down : spoken.up) : null) || named;
+    const codec = (down) => {
+      const name = (spoken && (down ? spoken.down : spoken.up)) || told;
+      return (speech ? speechRate(speech, down) : null) || (name ? kbpsNamed(name) : null) || named;
+    };
     out.push(card(
       facts('Channel Mode', ch && ch.mode != null ? channelMode(ch.mode) : null, 'TCH ARFCN', ch && ch.arfcn != null && (ch.type === 0 || ch.type === 1) ? String(ch.arfcn) : null),
       barFacts('RLT', ch && ch.radioLinkCounter != null ? (maximum != null ? ch.radioLinkCounter + ' / ' + maximum : String(ch.radioLinkCounter)) : null, 'RxQual', rxQual(ch ? ch.rxQualSub : null)),
@@ -11078,7 +11500,7 @@
       facts('Speech Codec DL', codec(true), 'Speech Codec UL', codec(false)),
       facts('Speech Quality DL', speech && speech.quality != null ? SPEECH_QUALITY[speech.quality] || null : null, 'Speech Quality UL', null),
     ));
-    if (!ch) out.push(hint('No dedicated channel: there is one during a call.'));
+    if (!ch && !told) out.push(hint('No dedicated channel: there is one during a call.'));
     return out;
   }
 
@@ -11102,7 +11524,8 @@
     if (!primaryOf(s)) return out;
     const info = (s.pages || {}).umts || null;
     const w = s.diag ? s.diag.wcdma : null;
-    const max = info && info.maxTxPower != null ? info.maxTxPower : w ? w.rachMaxTxPower : null;
+    const limits = [info && info.maxTxPower, w && w.rachMaxTxPower].filter((x) => x != null);
+    const max = limits.length ? Math.min(...limits) : null;
     out.push(card(
       facts('Establish Cause', info && info.cause ? words(info.cause) : null),
       facts('Preamble Count', w && w.rachPreambles != null ? String(w.rachPreambles) : null, 'Max Preamble', w && w.rachMaxPreambles != null ? String(w.rachMaxPreambles) : null),
@@ -11177,7 +11600,7 @@
     out.push(totals);
     const cards = [];
     if (wcdmaNothingMoves(w, info && info.rrcState)) cards.push(['idle', () => hint(NO_TRANSFER)]);
-    if (down && (down.dualCarrier || (down.carriers || []).length >= 2)) cards.push(['dc', () => dcHsdpaCard(down, w.cells || [])]);
+    if (down && (down.dualCarrier || (down.carriers || []).length >= 2)) cards.push(['dc', () => dcHsdpaCard(down, w.cells || [], info)]);
     // Not while every line of it would be a dash.
     if (down && ['mbps', 'bler', 'initialBler', 'cqi', 'codes', 'modulation', 'mods', 'ack', 'nack', 'dtx'].some((k) => down[k] != null)) cards.push(['hsdpa', () => hsdpaCard(down)]);
     if (up) cards.push(['hsupa', () => hsupaCard(up)]);
@@ -11200,15 +11623,23 @@
     return line;
   }
 
-  /** The primary and the secondary carrier, a column each. */
-  function dcHsdpaCard(h, cells) {
+  /** DC-HSDPA's secondary cell: what the modem leaves out comes from RRC's configuration, the PSC only for the same channel. */
+  function wcdmaSecondaryCell(cells, info) {
+    const cell = cells.find((c) => c.set === 1) || null;
+    if (!info || info.secondaryUarfcn == null) return cell;
+    if (!cell) return { uarfcn: info.secondaryUarfcn, psc: info.secondaryPsc, set: 1 };
+    return cell.psc == null && cell.uarfcn === info.secondaryUarfcn ? { ...cell, psc: info.secondaryPsc } : cell;
+  }
+
+  /** The primary and the secondary carrier, a column each; [info]: the SIM's 3G RRC state. */
+  function dcHsdpaCard(h, cells, info) {
     const carriers = [0, 1].map((k) => (h.carriers || []).find((c) => c.index === k) || {});
-    const measured = [0, 1].map((k) => cells.find((c) => c.set === k) || null);
+    const measured = [cells.find((c) => c.set === 0) || null, wcdmaSecondaryCell(cells, info)];
     const line = (label, pick) => cellsLine(label, carriers.map(pick));
     return card(
       titleChip('DC-HSDPA Carriers', 'lte'),
       matrixTitles(['Primary (C0)', 'Secondary (C1)']),
-      cellsLine('UARFCN / PSC', measured.map((c) => (c ? c.uarfcn + '/' + c.psc : null))),
+      cellsLine('UARFCN / PSC', measured.map((c) => (c ? c.uarfcn + '/' + (c.psc ?? DASH) : null))),
       cellsLine('RSCP / EcNo', measured.map((c) => twoBarsOf(levelBar('RSCP', c && c.rscp, level(c && c.rscp)), levelBar('ECN0', c && c.ecio, level(c && c.ecio))))),
       line('MAC Thput', (c) => wcdmaRate(c.mbps)),
       line('L1 Sched', (c) => wcdmaRate(c.mbpsScheduled)),
@@ -11786,7 +12217,7 @@
   /** The station as the app names one without a cell file: «eNB 201134», «gNB 1234567», a 2G or 3G cell by its ID. */
   function csvStation(rat, id, sim) {
     if (rat === 'LTE') return 'eNB ' + inBase(Math.floor(id / 2 ** LTE_CELL_BITS), CELL_FORMATS[ids.lte].hex);
-    if (rat === 'NR') return 'gNB ' + inBase(Math.floor(id / 2 ** (NCI_BITS - gnbBits(sim))), CELL_FORMATS[ids.nr].hex);
+    if (rat === 'NR') return 'gNB ' + inBase(Math.floor(id / 2 ** (NCI_BITS - gnbBits(sim, id))), CELL_FORMATS[ids.nr].hex);
     return rat + ' ' + cellText(rat, id, sim);
   }
 
@@ -13542,9 +13973,8 @@
     flight = { frame: requestAnimationFrame(step) };
   }
 
-  /** cubic-bezier(.25, .1, .25, 1) at [t]: the time's share found by a few Newton steps, then the progress. */
-  function easeCurve(t) {
-    const x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1;
+  /** cubic-bezier(x1, y1, x2, y2), CSS «ease» by default, at [t]: the time's share found by a few Newton steps, then the progress. */
+  function easeCurve(t, x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1) {
     const bez = (a, b, s) => 3 * a * s * (1 - s) ** 2 + 3 * b * s * s * (1 - s) + s ** 3;
     let s = t;
     for (let i = 0; i < 6; i++) {

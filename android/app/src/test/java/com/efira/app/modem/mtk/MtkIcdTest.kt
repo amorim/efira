@@ -340,6 +340,67 @@ class MtkIcdTest {
         assertEquals(3, stats.carriers.single().band)
     }
 
+    /** "ERRC CA Config Info" [age] ms old: SCells as (EARFCN, PCI, band, active, RRC's index), each 20 MHz. */
+    private fun aggregation(age: Long, vararg scells: List<Int>) = record(MtkIcdLayouts.LTE_CA, 3, age, mapOf("Enable" to if (scells.isEmpty()) 0 else 1), scells.map { (earfcn, pci, band, active, index) ->
+        mapOf("Earfcn" to earfcn.toLong(), "Physical Cell ID" to pci.toLong(), "Freq Band Indicator" to band.toLong(), "DL Bandwidth" to 5, "DL State" to active.toLong(), "scell index" to index.toLong())
+    })
+
+    /** A carrier's receive chains; −145 dBm: not measured. */
+    private fun chains(age: Long, carrier: Int, vararg rsrp: Int) = record(MtkIcdLayouts.LTE_RX, 2, age, mapOf("Carrier type" to carrier.toLong(), "DL SINR RX0" to twos(7, 16), "DL SINR RX1" to twos(5, 16),
+        "DL RSRQ RX0" to twos(-9, 16), "DL RSRQ RX1" to twos(-8, 16)) + (0..3).associate { "DL RSRP RX$it" to twos(rsrp.getOrElse(it) { -145 }, 16) })
+
+    /** The last [count] 100 ms periods of a carrier, [mbps] on each codeword. */
+    private fun periods(carrier: Int, mbps: Int, count: Int = 5, newest: Long = 40) = (0 until count).flatMap { k ->
+        val bits = mbps * 100_000L
+        listOf(
+            record(MtkIcdLayouts.LTE_TB0_KPI, 1, newest + 100L * k, mapOf("Serving Cell Index" to carrier.toLong(), "MIMO PDSCH Throughput0" to bits, "DL BLER0" to 10, "DL TB Number0" to 60)),
+            record(MtkIcdLayouts.LTE_TB1_KPI, 1, newest + 100L * k, mapOf("Serving Cell Index" to carrier.toLong(), "MIMO PDSCH Throughput1" to bits, "DL BLER1" to 10, "DL TB Number1" to 60)),
+        )
+    }
+
+    private val first = listOf(3050, 12, 7, 1, 1)
+    private val second = listOf(500, 245, 1, 1, 4)
+
+    /** A Dimensity 8400 measures (0x7001) and counts (0x7007) the PCell and the first SCell only. */
+    @Test
+    fun anScellTheServingMeasurementLeavesOutIsACarrier() {
+        // Its L1 index is 2 (RRC's 4), by the physical configuration.
+        val place = record(MtkIcdLayouts.LTE_CONFIG, 6, 5_000, mapOf("Serving Cell ID" to 245, "EARFCN" to 500, "Carrier Index" to 2, "Transmission Mode" to 9))
+        val mac = (0 until 5).map { record(MtkIcdLayouts.LTE_MAC_DL, 3, 400L + 1_000 * it, mapOf("EMAC Throughput DL" to 154_000_000)) }
+        val load = periods(0, 22) + periods(1, 25) + periods(2, 30)
+        val records = lte() + aggregation(5_100, first, second) + place + chains(40, 2, -101, -99) + load + mac
+        val json = MtkLte.statistics(records)!!
+        val stats = DiagStats.parse(JSONObject(json.toString()))
+        assertEquals(listOf("0 1300 245", "1 3050 12", "2 500 245"), stats.carriers.map { "${it.slot} ${it.earfcn} ${it.pci}" })
+        val third = stats.carriers[2]
+        assertEquals("1 20.0 2 -99.0 -8.0 7.0 2 9", third.run { "$band $bandwidthMhz $state $rsrp $rsrq $sinr $rxAntennas $transmissionMode" })
+        // Each carrier's own rate: its traffic is not handed to the other two as the MAC's surplus.
+        assertEquals(listOf(44.0, 50.0, 60.0), (0..2).map { Math.round(json.getJSONArray("carriers").getJSONObject(it).getDouble("mbps") * 1e6) / 1e6 })
+        assertTrue(!json.has("l1_raised"))
+        assertEquals(10.0, third.bler!!, 0.0)
+        val sim = SimRadio(1, 0, "SIM", NetworkMode.LTE, listOf(RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 245, arfcn = 1300)))
+        val read = MediatekSource.withRecords(cells(sim), records).snapshot.sims[0]
+        assertEquals(NetworkMode.LTE_CA, read.mode)
+        assertEquals("1300 3050 500", read.cells.filter { it.role != CellRole.NEIGHBOUR }.joinToString(" ") { "${it.arfcn}" })
+        // Without its physical configuration: the one index and the one SCell left belong together.
+        assertEquals(3, MtkLte.statistics(records - place)!!.getJSONArray("carriers").length())
+    }
+
+    @Test
+    fun aCaRecordCountsOnlyWhileTheL1ReportsItsCarriers() {
+        fun carriers(vararg records: MtkNr.Record) = MtkLte.statistics(lte() + records)!!.getJSONArray("carriers").let { a -> (0 until a.length()).map { a.getJSONObject(it).getLong("earfcn") } }
+        // Nothing of index 2: a record that outlived its connection.
+        assertEquals(listOf(1300L, 3050L), carriers(aggregation(60_000, first, second), chains(40, 0, -98), chains(40, 1, -104)))
+        // Released 50 ms ago, the L1's last word on index 2 is older.
+        assertEquals(listOf(1300L, 3050L), carriers(aggregation(5_000, first, second), chains(140, 2, -101, -99), aggregation(50, first)))
+        // Inactive and not measured: a carrier without levels.
+        val asleep = MtkLte.statistics(lte() + aggregation(5_000, first, second.toMutableList().also { it[3] = 0 }) + chains(40, 2))!!.getJSONArray("carriers").getJSONObject(2)
+        assertEquals("500 1 false", "${asleep.getLong("earfcn")} ${asleep.getInt("state")} ${asleep.has("rsrp")}")
+        // The first SCell, inactive and last measured over 2 s ago, stays too.
+        val quiet = lte().filter { !(it.code == MtkIcdLayouts.LTE_SERVING && it.ageMs == 200L) } + aggregation(5_000, first.toMutableList().also { it[3] = 0 }) + chains(40, 1)
+        assertEquals(listOf(2, 1), MtkLte.statistics(quiet)!!.getJSONArray("carriers").let { a -> (0 until a.length()).map { a.getJSONObject(it).getInt("state") } })
+    }
+
     @Test
     fun nrGrantsAndConfiguration() {
         val records = nr() + listOf(
@@ -665,7 +726,7 @@ class MtkIcdTest {
         assertEquals(emptyList<Int>(), (asked + MtkAccess.CODES + MtkCall.CODES).filter { it in unread })
         assertEquals(asked.size, asked.toSet().size)
         assertEquals(31, MtkNr.CODES.size)
-        assertEquals(24, MtkLte.CODES.size)
+        assertEquals(26, MtkLte.CODES.size)
         val names = MtkWcdma.MESSAGES + MtkCdma.MESSAGES
         for (gone in listOf("RRCE_HSPA_CONFIG_IND", "URLC_STATUS_IND", "XL1_STATUS_INFO_IND", "EVL2_FWD_CHANNEL_INFO_IND", "L4_STATE_INFO_IND")) {
             assertTrue(gone, names.none { it.endsWith(gone) })
@@ -678,7 +739,7 @@ class MtkIcdTest {
 
     @Test
     fun everyLayoutParses() {
-        assertEquals(67, MtkIcdLayouts.codes.size)
+        assertEquals(69, MtkIcdLayouts.codes.size)
         var all = 0
         for (code in MtkIcdLayouts.codes) for (version in MtkIcdLayouts.versions(code)) {
             val layout = MtkIcdLayouts.layout(code, version)!!
@@ -689,6 +750,6 @@ class MtkIcdTest {
             MtkNr.read(code, ByteArray(1200) { if (it == 0) version.toByte() else 0xFF.toByte() })
             MtkNr.read(code, byteArrayOf(version.toByte(), 1, 2))
         }
-        assertEquals(351, all)
+        assertEquals(353, all)
     }
 }

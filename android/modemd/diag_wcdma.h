@@ -25,9 +25,11 @@
  *   0x4222 WCDMA HS Decode Status With Data V3 (v4: 5 + 32*N, a sample 4 B longer when a block passed CRC and 2 B
  *     shorter with an HS-SCCH order; v5/v7: 4 + 16*N; v6/v8: 6 + 19*N likewise, one carrier without MIMO; v9/v10:
  *     6 + 51*N, DC included; v11–v15: 6 + (25/29/33/41)*N*C): per-carrier HS-DSCH transport block size, CRC
- *     pass/fail, modulation (QPSK/16QAM/64QAM), code count, NDI/HARQ process, Final CQI (Q4), UE category, 64QAM/DC.
+ *     pass/fail, modulation (QPSK/16QAM/64QAM), code count, new-block flag, UE category, 64QAM/DC. The
+ *     CQI in v14/v15 is the modem's own estimate before the limits, so it is not read.
  *   0x4342 WCDMA Multi Carrier EUL UL E-DPCH (v1, 6 + 4*N): per-TTI E-DPDCH spreading factor / 16QAM code.
- *   0x4344 WCDMA Multi Carrier EUL Combined L1/MAC (v4, 6 + 9*N): per-TTI HICH ACK/NAK, DTX, happy bit, SG, E-TFCI.
+ *   0x4344 WCDMA Multi Carrier EUL Combined L1/MAC (v4, 6 + 9*N): per-TTI HICH ACK/NAK (of a TTI sent), DTX, happy
+ *     bit, SG, E-TFCI.
  *   0x4345 WCDMA Multi Carrier EUL Link Statistics (v1, 65 bytes): TTI (2/10 ms), new/retx/DTX counts, raw/scheduled/
  *     non-scheduled bits (in 64-bit units), sum E-TFCI, sum serving grant, sum DPCCH power, happy count.
  */
@@ -43,7 +45,8 @@ struct wcdma_cell_meas {
     int set;          /* 0 ASET primary, 1 ASET secondary (DC-HSDPA), 2 monitored/resel, 3 detected */
     int ref;          /* 1 reference cell from 0x41AC */
     int has_level;
-    double rscp, ecio;
+    double rscp, ecio;                 /* the window's mean, else the last window's */
+    struct mean rscp_win, ecio_win;
     long seen_ms;
 };
 
@@ -52,8 +55,7 @@ struct wcdma_hs_cc {
     long new_pass, new_fail;
     double bits_pass, bits_sched;
     long mods[3];     /* QPSK, 16QAM, 64QAM */
-    struct mean cqi, codes;
-    int last_ndi[8];  /* per HARQ process id: -1 unknown, 0/1 last NDI */
+    struct mean codes;
 };
 
 struct wcdma_rlc_ctr {
@@ -72,7 +74,7 @@ struct wcdma_state {
 
     /* 0x4127 serving cell identity */
     int has_cell;
-    int cell_dl, cell_ul, cell_psc, cell_lac, cell_rac, cell_ura;
+    int cell_dl, cell_ul, cell_psc_raw, cell_lac, cell_rac, cell_ura;
     uint32_t cell_id;
     char mcc[4], mnc[4];
     long cell_ms;
@@ -214,6 +216,8 @@ static int wcdma_pn_ecio(int tbl, uint32_t energy, int coh, int noncoh, int rxd_
     return 0;
 }
 
+static void wcdma_win_reset(void);
+
 static void wcdma_cell_update(int uarfcn, int psc, int set, int ref, int overwrite_set,
                               int has_level, double rscp, double ecio, long now) {
     if (uarfcn <= 0 || uarfcn > 16383 || psc < 0 || psc > 511) return;
@@ -238,11 +242,67 @@ static void wcdma_cell_update(int uarfcn, int psc, int set, int ref, int overwri
     }
     if (ref) slot->ref = 1;
     if (has_level) {
-        slot->has_level = 1;
-        slot->rscp = rscp;
-        slot->ecio = ecio;
+        mean_add(&slot->rscp_win, rscp);
+        mean_add(&slot->ecio_win, ecio);
     }
     slot->seen_ms = now;
+}
+
+/* The active set is on one frequency: a search that names a serving cell on [uarfcn] ends the set of any other. */
+static void wcdma_serving_on(int uarfcn) {
+    for (int i = 0; i < WCDMA_CELLS; i++) {
+        struct wcdma_cell_meas *c = &wc.cells[i];
+        if (c->used && c->set == 0 && c->uarfcn != uarfcn) { c->set = 2; c->ref = 0; }
+    }
+}
+
+/* Ends the window of the cells' levels: tens of searches a second, each off by a few dB from fading. */
+static void wcdma_cell_levels(void) {
+    for (int i = 0; i < WCDMA_CELLS; i++) {
+        struct wcdma_cell_meas *c = &wc.cells[i];
+        if (!c->used || !c->rscp_win.n) continue;
+        c->has_level = 1;
+        c->rscp = c->rscp_win.sum / c->rscp_win.n;
+        c->ecio = c->ecio_win.sum / c->ecio_win.n;
+        memset(&c->rscp_win, 0, sizeof c->rscp_win);
+        memset(&c->ecio_win, 0, sizeof c->ecio_win);
+    }
+}
+
+/*
+ * PSC of 0x4127. Some modems write it as it is (SM8350), others as the scrambling code's number, 16 × PSC. A multiple of
+ * 16 below 512 can be either: the form this modem has shown settles it, then the cells it measures on the channel.
+ * -1 while neither does.
+ */
+static int wcdma_psc_shift = -1; /* 0 as it is, 4 the code's number, -1 not known yet */
+static int wcdma_cell_psc(void) {
+    int raw = wc.cell_psc_raw;
+    if (raw & 0xF) wcdma_psc_shift = 0;
+    else if (raw > 511) wcdma_psc_shift = 4;
+    if (wcdma_psc_shift < 0) {
+        int plain = 0, number = 0;
+        for (int i = 0; i < WCDMA_CELLS; i++) {
+            const struct wcdma_cell_meas *c = &wc.cells[i];
+            if (!c->used || c->uarfcn != wc.cell_dl) continue;
+            if (c->psc == raw) plain = 1;
+            else if (c->psc == raw >> 4) number = 1;
+        }
+        if (raw == 0) return 0;
+        if (plain == number) return -1;
+        wcdma_psc_shift = plain ? 0 : 4;
+    }
+    return (raw >> wcdma_psc_shift) & 0x1FF;
+}
+
+/* What only a connection has: dropped with it, the window's part too, or the next one would start with it. */
+static void wcdma_released(void) {
+    wc.aset_ms = wc.hs_ms = wc.ul_ms = wc.dpch_ms = 0;
+    wc.held_sir_ms = wc.held_tpc_dl_ms = wc.held_tpc_ul_ms = wc.held_tx_ms = wc.held_bler_ms = 0;
+    wc.rlc_dl_ms = wc.rlc_ul_ms = 0;
+    struct mean c0[2] = { wc.rssi_c0[0], wc.rssi_c0[1] };
+    wcdma_win_reset();
+    wc.rssi_c0[0] = c0[0];
+    wc.rssi_c0[1] = c0[1];
 }
 
 /* Re-apply authoritative Active Set roles from 0x41AC when fresh. */
@@ -346,12 +406,7 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
             wc.rrc = p[0];
             wc.rrc_ms = now;
             if (p[0] == 0) {
-                wc.aset_ms = 0;
-                wc.hs_ms = 0;
-                wc.ul_ms = 0;
-                wc.held_sir_ms = 0;
-                wc.held_tpc_dl_ms = 0;
-                wc.held_tpc_ul_ms = 0;
+                wcdma_released();
             } else {
                 wc.at_ms = now;
             }
@@ -360,13 +415,12 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
         uint32_t ul = le32(p), dl = le32(p + 4), cid = le32(p + 8);
         int ura = le16(p + 12);
         int not_camped = (p[14] >> 3) & 1;
-        int psc = (le16(p + 16) >> 4) & 0x1FF;
         uint32_t lac = le32(p + 24), rac = le32(p + 28);
         if (!not_camped && dl >= 1 && dl <= 16383) {
             wc.has_cell = 1;
             wc.cell_dl = (int)dl;
             wc.cell_ul = (ul >= 1 && ul <= 16383) ? (int)ul : 0;
-            wc.cell_psc = psc;
+            wc.cell_psc_raw = le16(p + 16);
             wc.cell_id = (cid >= 1 && cid <= 0x0FFFFFFFu) ? cid : 0;
             wc.cell_lac = (lac >= 1 && lac <= 0xFFFEu) ? (int)lac : -1;
             wc.cell_rac = (rac <= 0xFFu) ? (int)rac : -1;
@@ -385,7 +439,11 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
             } else wc.mnc[0] = '\0';
             wc.cell_ms = now;
             wc.at_ms = now;
-            wcdma_cell_update((int)dl, psc, 0, 1, 0, 0, 0, 0, now);
+            int psc = wcdma_cell_psc();
+            if (psc >= 0) {
+                wcdma_serving_on((int)dl);
+                wcdma_cell_update((int)dl, psc, 0, 1, 0, 0, 0, 0, now);
+            }
         }
     } else if (code == 0x4116 && n >= 3) {
         int nt = p[0];
@@ -506,6 +564,7 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
                 double ecio = (double)(int8_t)r[7] / 2.0;
                 /* First entry is the serving cell during idle/FACH cell reselection. */
                 int set = (i == 0 && wc.rrc != 3) ? 0 : 2;
+                if (set == 0) wcdma_serving_on(uarfcn);
                 wcdma_cell_update(uarfcn, psc, set, i == 0 && set == 0, 0, 1, rscp, ecio, now);
             }
             wc.at_ms = now;
@@ -589,6 +648,7 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
                 if (wcdma_pn_ecio(tbl, e, coh, noncoh, rxd == 3, &ecio) != 0) continue;
                 double rscp = rssi + ecio;
                 int set = st == 0 ? (car == 0 ? 0 : 1) : (st == 4 ? 3 : 2);
+                if (set == 0) wcdma_serving_on(uarfcn);
                 wcdma_cell_update(uarfcn, psc, set, 0, 1, 1, rscp, ecio, now);
                 any = 1;
             }
@@ -744,14 +804,6 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
                         if (c >= WCDMA_HS_CARRIERS) continue;
                         const uint8_t *r = p + 6 + (s * nc + c) * stride;
                         struct wcdma_hs_cc *cc = &wc.hs[c];
-                        if (ver >= 14) {
-                            /* Final CQI (9-bit Q4): at +35.7 in v14, +37.1 in v15. */
-                            unsigned cqi_raw = ver == 14
-                                ? ((unsigned)(le16(r + 35) >> 7) & 0x1FFu)
-                                : ((unsigned)(le16(r + 37) >> 1) & 0x1FFu);
-                            if (cqi_raw > 0 && cqi_raw <= 30 * 16)
-                                mean_add(&cc->cqi, cqi_raw / 16.0);
-                        }
                         int scch_valid = (r[2] >> 5) & 1;
                         int dsch_ok = (r[2] >> 6) & 1;
                         int order = ver >= 14 ? ((r[3] >> 4) & 1) : 0;
@@ -763,12 +815,10 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
                         if (ver >= 14) {
                             int codes = (r[4] >> 4) & 0x0F;
                             int mod = r[5] & 3;
-                            int harq = (r[5] >> 2) & 7;
-                            int ndi = (r[6] & 1) + 1; /* 1 or 2; 0 means unseen */
-                            if (cc->last_ndi[harq] != ndi) {
+                            /* 1 for a block sent the first time: it does not alternate like the NDI on the HS-SCCH. */
+                            if (r[6] & 1) {
                                 if (dsch_ok) cc->new_pass++;
                                 else cc->new_fail++;
-                                cc->last_ndi[harq] = ndi;
                             }
                             if (mod < 3) cc->mods[mod]++;
                             if (codes >= 1 && codes <= 15) mean_add(&cc->codes, codes);
@@ -866,10 +916,11 @@ static void wcdma_log(uint16_t code, const uint8_t *p, int n) {
             for (int i = 0; i < ns; i++) {
                 const uint8_t *r = p + hdr + i * stride;
                 int hich = r[0] & 3;
-                if (hich == 1) wc.ul_hich_ack++;
-                else if (hich == 2) wc.ul_hich_nack++;
+                int dtx = (r[0] >> 4) & 1;
+                /* The E-HICH field is filled in for a TTI with nothing sent too, mostly as a NACK. */
+                if (!dtx && hich == 1) wc.ul_hich_ack++;
+                else if (!dtx && hich == 2) wc.ul_hich_nack++;
                 if (!wc.ul_4345_seen) {
-                    int dtx = (r[0] >> 4) & 1;
                     int happy = (r[0] >> 6) & 1;
                     int retx_ctr = r[5] & 0x0F;
                     int sg = r[6] & 0x3F;
@@ -945,10 +996,7 @@ static void wcdma_win_reset(void) {
     wc.tpc_dl_up = wc.tpc_dl_all = wc.tpc_ul_up = wc.tpc_ul_all = 0;
     wc.trch_rx = wc.trch_err = 0;
     for (int c = 0; c < WCDMA_HS_CARRIERS; c++) {
-        int ndi[8];
-        memcpy(ndi, wc.hs[c].last_ndi, sizeof ndi);
         memset(&wc.hs[c], 0, sizeof wc.hs[c]);
-        memcpy(wc.hs[c].last_ndi, ndi, sizeof ndi);
         memset(&wc.dpcch_cqi[c], 0, sizeof wc.dpcch_cqi[c]);
     }
     wc.hs_ack = wc.hs_nack = wc.hs_dtx = 0;
@@ -999,6 +1047,7 @@ static size_t wcdma_put(char *out, size_t cap, long now, long ms) {
         wc.held_tpc_ul = 100.0 * wc.tpc_ul_up / wc.tpc_ul_all;
         wc.held_tpc_ul_ms = now;
     }
+    wcdma_cell_levels();
     if (wc.trch_rx > 0) {
         wc.held_bler = 100.0 * (double)wc.trch_err / (double)wc.trch_rx;
         wc.held_bler_ms = now;
@@ -1053,28 +1102,30 @@ static size_t wcdma_put(char *out, size_t cap, long now, long ms) {
     }
     if (ncells > 0) qsort(list, (size_t)ncells, sizeof list[0], wcdma_cell_cmp);
 
-    /* Serving cell identity (0x4127). After a soft handover in DCH, 0x4127 may still name the previous PSC:
-     * if live ASET measurements disagree with it, keep PLMN/LAC/RAC and omit the stale cell id / PSC. */
-    if (wc.has_cell && wc.cell_dl > 0) {
+    /* Serving cell identity (0x4127). It comes with a cell change, but later than the search names the new cell. A
+     * measured active set without its cell: after a soft handover (same channel, connected) PLMN, LAC and RAC stay and
+     * the cell id goes; after a move to another channel or in idle nothing of it holds. */
+    int cell_psc = wc.has_cell && wc.cell_dl > 0 ? wcdma_cell_psc() : -1;
+    if (cell_psc >= 0) {
         int has_aset = 0, matches_aset = 0;
         for (int i = 0; i < ncells; i++) {
             if (list[i]->set == 0 && list[i]->has_level) {
                 has_aset = 1;
-                if (list[i]->uarfcn == wc.cell_dl && list[i]->psc == wc.cell_psc) matches_aset = 1;
+                if (list[i]->uarfcn == wc.cell_dl && list[i]->psc == cell_psc) matches_aset = 1;
             }
         }
         int cell_current = !has_aset || matches_aset;
-        int dl = cell_current ? wc.cell_dl : list[0]->uarfcn;
-        int psc = cell_current ? wc.cell_psc : list[0]->psc;
-        WSEP();
-        WPUT("\"cell\":{\"dl\":%d,\"psc\":%d", dl, psc);
-        if (cell_current && wc.cell_ul > 0) WPUT(",\"ul\":%d", wc.cell_ul);
-        if (cell_current && wc.cell_id > 0) WPUT(",\"cid\":%u", wc.cell_id);
-        if (wc.cell_lac >= 0) WPUT(",\"lac\":%d", wc.cell_lac);
-        if (wc.cell_rac >= 0) WPUT(",\"rac\":%d", wc.cell_rac);
-        if (wc.mcc[0]) WPUT(",\"mcc\":\"%s\"", wc.mcc);
-        if (wc.mnc[0]) WPUT(",\"mnc\":\"%s\"", wc.mnc);
-        WPUT("}");
+        if (cell_current || (wc.rrc > 0 && list[0]->uarfcn == wc.cell_dl)) {
+            WSEP();
+            WPUT("\"cell\":{\"dl\":%d,\"psc\":%d", wc.cell_dl, cell_current ? cell_psc : list[0]->psc);
+            if (cell_current && wc.cell_ul > 0) WPUT(",\"ul\":%d", wc.cell_ul);
+            if (cell_current && wc.cell_id > 0) WPUT(",\"cid\":%u", wc.cell_id);
+            if (wc.cell_lac >= 0) WPUT(",\"lac\":%d", wc.cell_lac);
+            if (wc.cell_rac >= 0) WPUT(",\"rac\":%d", wc.cell_rac);
+            if (wc.mcc[0]) WPUT(",\"mcc\":\"%s\"", wc.mcc);
+            if (wc.mnc[0]) WPUT(",\"mnc\":\"%s\"", wc.mnc);
+            WPUT("}");
+        }
     }
 
     if (ncells > 0) {
@@ -1106,10 +1157,9 @@ static size_t wcdma_put(char *out, size_t cap, long now, long ms) {
             new_pass += cc->new_pass;
             new_fail += cc->new_fail;
             for (int m = 0; m < 3; m++) mods[m] += cc->mods[m];
-            if (cc->cqi.n) mean_join(&cqi, cc->cqi);
-            else if (wc.dpcch_cqi[c].n) mean_join(&cqi, wc.dpcch_cqi[c]);
+            mean_join(&cqi, wc.dpcch_cqi[c]);
             mean_join(&codes, cc->codes);
-            if (cc->tb_pass + cc->tb_fail > 0 || cc->cqi.n > 0 || wc.dpcch_cqi[c].n > 0) active_cc++;
+            if (cc->tb_pass + cc->tb_fail > 0 || wc.dpcch_cqi[c].n > 0) active_cc++;
         }
         WSEP();
         WPUT("\"hsdpa\":{\"mbps\":%.3f,\"mbps_sched\":%.3f", pass_bits / (ms * 1000.0), sched_bits / (ms * 1000.0));
@@ -1132,7 +1182,7 @@ static size_t wcdma_put(char *out, size_t cap, long now, long ms) {
             for (int c = 0, out_c = 0; c < WCDMA_HS_CARRIERS; c++) {
                 struct wcdma_hs_cc *cc = &wc.hs[c];
                 long tb = cc->tb_pass + cc->tb_fail;
-                struct mean cq = cc->cqi.n ? cc->cqi : wc.dpcch_cqi[c];
+                struct mean cq = wc.dpcch_cqi[c];
                 if (tb == 0 && !cq.n) continue;
                 if (out_c++) WPUT(",");
                 WPUT("{\"i\":%d,\"tb\":%ld,\"mbps\":%.3f,\"mbps_sched\":%.3f",

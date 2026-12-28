@@ -45,6 +45,12 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val sets = HashMap<Int, Pair<Boolean, List<Int>>>()
         val configs = HashMap<Int, List<Int>>()
         val reports = HashMap<Int, Report>()
+        /**
+         * For the CSI-RS beams of a report: how many resources each set has that is not for tracking, and the sets of each
+         * resource config. A handover's configuration is a delta, so these survive it, like [members].
+         */
+        val beamSets = HashMap<Int, Int>()
+        val beamConfigs = HashMap<Int, List<Int>>()
         /** Dedicated downlink BWPs (1–4), the first active one, whether an inactivity timer is set; uplink BWPs. */
         val bwps = java.util.TreeMap<Int, Part>()
         var firstBwp: Int? = null
@@ -68,25 +74,41 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val identity: Pair<Int, Long>? get() = pci?.let { p -> ssb?.let { p to it } } ?: heard
     }
 
-    private class Report(val config: Int, val carrier: Int, val codebook: Int, val beam: Boolean)
+    private class Report(val config: Int, val carrier: Int, val codebook: Int, val beam: Boolean, val panel: NrPanel?)
 
     /**
-     * An uplink BWP's PUSCH and SRS: codebook or not (null until known), SRS resource sets (id → usage, resources) and
-     * resources (id → ports).
+     * An uplink BWP's PUSCH and SRS: codebook or not (null until known), SRS resource sets (id → usage, resources, how
+     * they are triggered) and resources (id → ports).
      */
     private class UpMimo {
         var codebook: Boolean? = null
-        val sets = HashMap<Int, Pair<String, List<Int>>>()
+        val sets = HashMap<Int, SrsSet>()
         val resources = HashMap<Int, Int>()
 
         /** PUSCH port count; null when the config does not tell. */
         fun ports(): Int? {
             val codebook = codebook ?: return null
-            val members = sets.values.filter { it.first == if (codebook) "codebook" else "nonCodebook" }.flatMap { it.second }
+            val members = sets.values.filter { it.usage == if (codebook) "codebook" else "nonCodebook" }.flatMap { it.resources }
             if (members.isEmpty()) return null
             return if (codebook) members.maxOf { resources[it] ?: 0 }.takeIf { it > 0 } else members.size
         }
+
+        /**
+         * Antenna switching as "1T4R": as many turns as a trigger type's sets have resources, each from as many ports
+         * (38.214 6.2.1.2). [NrBeamSetup.SRS_OFF] when the sets are known ([whole]) and none sounds more antennas than it
+         * sends from; null when they do not tell.
+         */
+        fun switching(whole: Boolean): String? {
+            if (sets.isEmpty()) return null
+            val turns = sets.values.filter { it.usage == "antennaSwitching" }.groupBy { it.trigger }.values
+                .map { kind -> kind.flatMap { it.resources }.toSet() }.maxByOrNull { it.size }.orEmpty()
+            val ports = turns.mapNotNull { resources[it] }.maxOrNull()
+            if (ports != null && turns.size > 1) return "${ports}T${ports * turns.size}R"
+            return NrBeamSetup.SRS_OFF.takeIf { whole && (turns.isEmpty() || ports != null) }
+        }
     }
+
+    private class SrsSet(val usage: String, val resources: List<Int>, val trigger: String?)
 
     /** A BWP's locationAndBandwidth and subcarrier spacing (kHz); null until the network sends them. */
     private class Part(val location: Int?, val scsKhz: Int?)
@@ -155,7 +177,7 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
                     val entry = entry(0, master, master.spcell, cell)
                     // A connection released before any dedicated configuration leaves the earlier one.
                     if (entry.ports != null || entry.parts.isNotEmpty() || entry.upPorts != null) {
-                        kept[slot] = CsiPorts.Entry(0, at.first, at.second, entry.ports, true, entry.band, entry.bwp, entry.parts, entry.upPorts, kept = true)
+                        kept[slot] = CsiPorts.Entry(0, at.first, at.second, entry.ports, true, entry.band, entry.bwp, entry.parts, entry.upPorts, kept = true, beams = entry.beams)
                     }
                 }
                 groups.indices.forEach { groups[it] = Group(known = true) }
@@ -211,7 +233,21 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
 
     private fun entry(g: Int, group: Group, index: Int, cell: Cell): CsiPorts.Entry {
         val up = cell.upMimo.values.mapNotNull { it.ports() }.distinct().singleOrNull()
-        return CsiPorts.Entry(g, cell.pci, cell.ssb, ports(group, index), index == group.spcell, cell.band, cell.bwp, parts(cell), up, cell.heard.takeIf { cell.pci == null }, index = index, csiRs = csiRs(cell))
+        return CsiPorts.Entry(g, cell.pci, cell.ssb, ports(group, index), index == group.spcell, cell.band, cell.bwp, parts(cell), up, cell.heard.takeIf { cell.pci == null }, index = index, csiRs = csiRs(cell), beams = beams(group, index, cell))
+    }
+
+    /** The cell's CSI reports (not those of beam levels) and SRS antenna switching; null while RRC has told neither. */
+    private fun beams(group: Group, index: Int, cell: Cell): NrBeamSetup? {
+        val reports = group.cells.values.flatMap { owner ->
+            owner.reports.filterValues { it.carrier == index && !it.beam }.map { (id, report) ->
+                val measured = cell.configs[report.config].orEmpty().mapNotNull { cell.sets[it] }.filter { !it.first }.flatMap { it.second }
+                val ports = measured.maxOfOrNull { cell.resources[it] ?: 0 }?.takeIf { it > 0 } ?: report.codebook
+                val beams = cell.beamConfigs[report.config].orEmpty().mapNotNull { cell.beamSets[it] }.maxOrNull()
+                NrCsiReport(id, ports, report.panel?.takeIf { it.ports == ports }, beams?.takeIf { it > 0 })
+            }
+        }.filter { it.ports > 0 }
+        val srs = cell.upMimo.values.mapNotNull { it.switching(cell.whole) }.distinct().singleOrNull()
+        return if (reports.isEmpty() && srs == null) null else NrBeamSetup(reports, srs)
     }
 
     private fun csiRs(cell: Cell): CsiRsConfig =
@@ -232,6 +268,8 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
                     if (before != null) {
                         cell.slots += before.slots
                         cell.members += before.members
+                        cell.beamSets += before.beamSets
+                        cell.beamConfigs += before.beamConfigs
                         cell.bwps += before.bwps
                         cell.firstBwp = before.firstBwp
                         cell.bwpTimer = before.bwpTimer
@@ -288,7 +326,7 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         val csi = dedicated.child("csi-MeasConfig") ?: return
         if (csi.child("release") != null) {
             cell.resources.clear(); cell.sets.clear(); cell.configs.clear(); cell.reports.clear()
-            cell.slots.clear(); cell.members.clear()
+            cell.slots.clear(); cell.members.clear(); cell.beamSets.clear(); cell.beamConfigs.clear()
             return
         }
         val setup = csi.child("setup") ?: return
@@ -300,16 +338,18 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
             val ports = resource.child("resourceMapping")?.child("nrofPorts")?.value?.removePrefix("p")?.toIntOrNull() ?: return@forEach
             cell.resources[id] = ports
         }
-        setup.ids("nzp-CSI-RS-ResourceSetToReleaseList").forEach { cell.sets.remove(it); cell.members.remove(it) }
+        setup.ids("nzp-CSI-RS-ResourceSetToReleaseList").forEach { cell.sets.remove(it); cell.members.remove(it); cell.beamSets.remove(it) }
         setup.child("nzp-CSI-RS-ResourceSetToAddModList")?.children?.forEach { set ->
             val id = set.child("nzp-CSI-ResourceSetId")?.value?.toIntOrNull() ?: return@forEach
             cell.sets[id] = (set.child("trs-Info") != null) to set.ids("nzp-CSI-RS-Resources")
             cell.members[id] = set.ids("nzp-CSI-RS-Resources")
+            if (set.child("trs-Info") != null) cell.beamSets.remove(id) else cell.beamSets[id] = cell.members.getValue(id).size
         }
-        setup.ids("csi-ResourceConfigToReleaseList").forEach(cell.configs::remove)
+        setup.ids("csi-ResourceConfigToReleaseList").forEach { cell.configs.remove(it); cell.beamConfigs.remove(it) }
         setup.child("csi-ResourceConfigToAddModList")?.children?.forEach { config ->
             val id = config.child("csi-ResourceConfigId")?.value?.toIntOrNull() ?: return@forEach
             cell.configs[id] = config.child("csi-RS-ResourceSetList")?.child("nzp-CSI-RS-SSB")?.ids("nzp-CSI-RS-ResourceSetList").orEmpty()
+            cell.beamConfigs[id] = cell.configs.getValue(id)
         }
         setup.ids("csi-ReportConfigToReleaseList").forEach(cell.reports::remove)
         setup.child("csi-ReportConfigToAddModList")?.children?.forEach { report ->
@@ -320,7 +360,8 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
             // What it reports: CSI (CQI, PMI, RI) or a beam's L1-RSRP / SINR.
             val quantity = report.child("reportQuantity")?.children?.firstOrNull()?.name.orEmpty()
             val beam = quantity == "none" || "RSRP" in quantity || "SINR" in quantity
-            cell.reports[id] = Report(config, carrier, singlePanelPorts(report.child("codebookConfig")), beam)
+            val codebook = report.child("codebookConfig")
+            cell.reports[id] = Report(config, carrier, singlePanelPorts(codebook), beam, singlePanel(codebook).takeIf { "PMI" in quantity })
         }
     }
 
@@ -359,7 +400,7 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
         setup.ids("srs-ResourceSetToReleaseList").forEach(into.sets::remove)
         setup.child("srs-ResourceSetToAddModList")?.children?.forEach { set ->
             val id = set.child("srs-ResourceSetId")?.value?.toIntOrNull() ?: return@forEach
-            into.sets[id] = set.child("usage")?.value.orEmpty() to set.ids("srs-ResourceIdList")
+            into.sets[id] = SrsSet(set.child("usage")?.value.orEmpty(), set.ids("srs-ResourceIdList"), set.child("resourceType")?.children?.firstOrNull()?.name)
         }
         setup.ids("srs-ResourceToReleaseList").forEach(into.resources::remove)
         setup.child("srs-ResourceToAddModList")?.children?.forEach { resource ->
@@ -424,12 +465,20 @@ class CsiPortsTracker(private val decode: (L3Message) -> AsnNode?) {
  * where the n1-n2 choice names the layout ("four-two-TypeI-SinglePanel-Restriction" = 2 × 4 × 2 = 16).
  */
 internal fun singlePanelPorts(codebook: AsnNode?): Int {
-    fun AsnNode.child(name: String): AsnNode? = children.firstOrNull { it.name == name }
-    val panel = codebook?.find("typeI-SinglePanel")?.child("nrOfAntennaPorts") ?: return 0
-    if (panel.child("two") != null) return 2
-    val layout = panel.child("moreThanTwo")?.child("n1-n2")?.children?.firstOrNull()?.name ?: return 0
-    val parts = layout.split("-").take(2).map { PANEL_WORDS[it] ?: return 0 }
-    return 2 * parts[0] * parts[1]
+    if (portsOf(codebook)?.children?.any { it.name == "two" } == true) return 2
+    return panelOf(codebook)?.ports ?: 0
+}
+
+/** A CSI report's Type I single panel; null for two ports, and for codebookMode 2, whose PMI is laid out otherwise. */
+internal fun singlePanel(codebook: AsnNode?): NrPanel? = panelOf(codebook).takeIf { codebook?.find("codebookMode")?.value != "2" }
+
+private fun portsOf(codebook: AsnNode?): AsnNode? = codebook?.find("typeI-SinglePanel")?.children?.firstOrNull { it.name == "nrOfAntennaPorts" }
+
+private fun panelOf(codebook: AsnNode?): NrPanel? {
+    val layout = portsOf(codebook)?.children?.firstOrNull { it.name == "moreThanTwo" }?.children?.firstOrNull { it.name == "n1-n2" }
+        ?.children?.firstOrNull()?.name ?: return null
+    val parts = layout.split("-").take(2).map { PANEL_WORDS[it] ?: return null }
+    return NrPanel(parts[0], parts[1])
 }
 
 private val PANEL_WORDS = mapOf("one" to 1, "two" to 2, "three" to 3, "four" to 4, "six" to 6, "eight" to 8, "twelve" to 12, "sixteen" to 16)
@@ -451,6 +500,7 @@ class CsiPorts(private val sims: Map<Int, List<Entry>>, private val past: Map<In
         /** Its serving-cell index in the group, and its CSI-RS resources; null for [kept]. */
         val index: Int? = null,
         val csiRs: CsiRsConfig? = null,
+        val beams: NrBeamSetup? = null,
     )
 
     /** The CSI-RS configuration the serving cell [index] of [group] had until [until]. */
@@ -486,6 +536,10 @@ class CsiPorts(private val sims: Map<Int, List<Entry>>, private val past: Map<In
     /** PUSCH ports of the cell [pci] on [arfcn] (see [candidates]); null when RRC does not tell. */
     fun upPorts(slot: Int, pci: Int, arfcn: Long, primary: Boolean, idle: Boolean = false): Int? =
         candidates(slot, pci, arfcn, primary, idle).firstNotNullOfOrNull { it.upPorts }
+
+    /** CSI reports and SRS switching of the cell [pci] on [arfcn] (see [candidates]); null until RRC tells. */
+    fun beams(slot: Int, pci: Int, arfcn: Long, primary: Boolean, idle: Boolean = false): NrBeamSetup? =
+        candidates(slot, pci, arfcn, primary, idle).firstNotNullOfOrNull { it.beams }
 
     /**
      * Finds the cell [pci] on SSB channel [arfcn]: the live configuration first, then the released connection's on that
@@ -527,7 +581,8 @@ fun nrTxMode(layers: Double?, ports: Int?): String? = when {
  * Fills NR carriers from [CsiPorts]: CSI-RS ports; the band when the modem gave none (Qualcomm logs it only when the
  * carrier is configured); the active BWP when the modem does not report it (Shannon, and Qualcomm whose 0xB887 is
  * before 3.11); the BWP list; an uplink Tx mode from layers and PUSCH ports ([nrTxMode]) when the modem gives
- * none (Shannon); and with several NR cells the CSI-SINR of each, which the modem gives without their names ([sinrs]).
+ * none (Shannon); the CSI reports and SRS switching ([NrBeamSetup]); and with several NR cells the CSI-SINR of each, which
+ * the modem gives without their names ([sinrs]).
  *
  * In SA with NR RRC idle only a configuration matched by its cell counts (the released connection's, or a new one
  * whose RRC Setup named it before the reading caught up): a connection left without RRC Release (e.g. under a lock to
@@ -551,8 +606,9 @@ fun ResolvedSim.withPorts(ports: CsiPorts?, at: Long? = null): ResolvedSim {
         val bwp = c.bwp ?: ports.bwp(sim.slot, c.pci, c.arfcn, primary, idle)
         val parts = ports.parts(sim.slot, c.pci, c.arfcn, primary, idle).ifEmpty { null }
         val txMode = c.ulTxMode ?: nrTxMode(c.ulLayers, ports.upPorts(sim.slot, c.pci, c.arfcn, primary, idle))
-        if (counted == c.csiPorts && band == c.band && bwp == c.bwp && parts == c.bwps && txMode == c.ulTxMode) c
-        else c.copy(csiPorts = counted, band = band, bwp = bwp, bwps = parts, ulTxMode = txMode)
+        val beams = ports.beams(sim.slot, c.pci, c.arfcn, primary, idle)
+        if (counted == c.csiPorts && band == c.band && bwp == c.bwp && parts == c.bwps && txMode == c.ulTxMode && beams == c.beamSetup) c
+        else c.copy(csiPorts = counted, band = band, bwp = bwp, bwps = parts, ulTxMode = txMode, beamSetup = beams)
     }
     if (diag.nrCsiSinr.isEmpty() && nr.indices.all { nr[it] === diag.nr[it] }) return this
     // The measurements by resource are given out: a carrier's are its own now.

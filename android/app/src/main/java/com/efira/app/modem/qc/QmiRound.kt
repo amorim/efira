@@ -229,15 +229,19 @@ class QmiRound(private val frames: Map<String, QmiReply>, private val signalled:
         out += RadioCell(
             rat = Rat.WCDMA, role = CellRole.PRIMARY, mcc = serving.network?.mcc, mnc = serving.network?.mnc, tac = serving.lac,
             cellId = serving.cellId, pci = serving.cell.psc, arfcn = serving.cell.uarfcn, band = wcdmaBandForUarfcn(serving.cell.uarfcn),
-            rsrp = serving.cell.rscp.toDouble(), rsrq = ecio(serving.cell),
+            rsrp = rscp(serving.cell), rsrq = ecio(serving.cell),
         )
         for (cell in serving.neighbours) {
-            out += RadioCell(rat = Rat.WCDMA, role = CellRole.NEIGHBOUR, pci = cell.psc, arfcn = cell.uarfcn, band = wcdmaBandForUarfcn(cell.uarfcn), rsrp = cell.rscp.toDouble(), rsrq = ecio(cell))
+            out += RadioCell(rat = Rat.WCDMA, role = CellRole.NEIGHBOUR, pci = cell.psc, arfcn = cell.uarfcn, band = wcdmaBandForUarfcn(cell.uarfcn), rsrp = rscp(cell), rsrq = ecio(cell))
         }
     }
 
-    /** A cell's Ec/Io; 0 and above or below −40 dB means the modem had none. */
-    private fun ecio(cell: NasLocation.WcdmaCell): Double? = cell.ecio.takeIf { it in -40..-1 }?.toDouble()
+    /**
+     * A cell's levels; null where the modem had none. It writes −121 dBm and −31 dB, below what a phone reports (TS 25.133,
+     * 9.1.1.3 and 9.1.2.3: down to −120 and −24), while the other SIM holds the radio.
+     */
+    private fun rscp(cell: NasLocation.WcdmaCell): Double? = cell.rscp.takeIf { it > -121 }?.toDouble()
+    private fun ecio(cell: NasLocation.WcdmaCell): Double? = cell.ecio.takeIf { it in -30..-1 }?.toDouble()
 
     private fun gsm(out: MutableList<RadioCell>) {
         val serving = loc?.gsm ?: return

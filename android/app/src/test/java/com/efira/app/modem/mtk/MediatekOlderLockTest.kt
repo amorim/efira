@@ -2,6 +2,7 @@ package com.efira.app.modem.mtk
 
 import com.efira.app.modem.CellLock
 import com.efira.app.modem.ForcingCommand
+import com.efira.app.modem.ForcingPreset
 import com.efira.app.modem.Rat
 import java.io.IOException
 import org.junit.Assert.assertEquals
@@ -24,6 +25,9 @@ class MediatekOlderLockTest {
         /** Whether an LTE or NR lock with the mode (six fields) is refused. */
         var refusesMode = false
 
+        /** Whether a whole channel reads back as cell 0. */
+        var zeroForWhole = false
+
         /** CA switch state; null for a modem without the command. */
         var aggregation: Int? = 0
         var takesAggregation = false
@@ -45,7 +49,7 @@ class MediatekOlderLockTest {
                     val fields = command.substringAfter('=').split(',')
                     if (fields[1] == "0" && fields.size > 4) throw IOException("$command: ERROR")
                     if (refusesMode && fields.size > 5) throw IOException("$command: +CME ERROR: 50")
-                    if (keeps) lock = "+EMMCHLCK: " + fields.joinToString(",")
+                    if (keeps) lock = "+EMMCHLCK: " + (if (zeroForWhole && fields.getOrElse(4) { "-1" } == "-1") fields.take(4) + "0" else fields).joinToString(",")
                     ""
                 }
                 command == "AT+ECASW?" -> aggregation?.let { "+ECASW: $it" } ?: throw IOException("$command: ERROR")
@@ -128,6 +132,21 @@ class MediatekOlderLockTest {
         assertEquals(MediatekForcing.IDLE_ONLY, older.read().note)
         older.apply(ForcingCommand.ReleaseCells)
         assertNull(older.read().note)
+    }
+
+    /** A template of a whole channel sees it held where the modem reads it back as cell 0. */
+    @Test
+    fun aTemplateKnowsItsWholeChannelReadBackAsCellZero() {
+        val forcing = forcing(Helio().apply { zeroForWhole = true })
+        val template = ForcingPreset("t", "", technologies = null, nrMode = null, bands = emptyMap(), cells = listOf(CellLock(6400, -1)))
+        val lock = template.next(forcing.read())
+        assertEquals(ForcingCommand.LockCells(6400, emptyList()), lock)
+        forcing.apply(lock!!)
+        val held = forcing.read()
+        assertEquals(listOf(CellLock(6400, -1)), held.lteCells)
+        assertNull(template.next(held))
+        forcing.apply(ForcingCommand.ReleaseCells)
+        assertEquals(emptyList<CellLock>(), forcing.read().lteCells)
     }
 
     @Test

@@ -87,16 +87,7 @@ internal fun ColumnScope.UnisocModemPart(modem: ModemMonitor, slot: Int, details
         details?.roaming?.let {
             CapsLine(stringResource(R.string.modem_caps_roaming), stringResource(if (it) R.string.modem_caps_yes else R.string.modem_caps_no))
         }
-        details?.carrierConfig?.let { c ->
-            val flags = listOfNotNull(
-                c.nsa?.let { "5G NSA" to it }, c.sa?.let { "5G SA" to it },
-                c.volte?.let { "VoLTE" to it }, c.vonr?.let { "VoNR" to it }, c.vowifi?.let { "VoWiFi" to it },
-            )
-            if (flags.isNotEmpty()) {
-                CapsHeading(stringResource(R.string.modem_caps_carrier_config))
-                for ((name, on) in flags) CapsLine(name, stringResource(if (on) R.string.modem_caps_yes else R.string.modem_caps_no))
-            }
-        }
+        CarrierConfigLines(details?.carrierConfig)
 
         CapsHeading(stringResource(R.string.modem_caps_apn))
         val links = details?.links.orEmpty()

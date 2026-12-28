@@ -478,6 +478,41 @@ int main(int argc, char **argv) {
           item(2) ? word(item(2), 20) : 0, item(2) ? word(item(2), 24) : 0, item(2) ? word(item(2), 28) : 0,
           item(2) ? (int32_t)word(item(2), 40) : 0, item(2) ? word(item(2), 108) : 0, item(2) ? word(item(2), 112) : 99);
 
+    /* v75: a transmission record longer than the 36 bytes known: read where its fields are possible ones, and only while
+     * nearly all of its length are; every unknown length is kept for the debug archive. */
+    icd_major = 9; icd_minor = 0;
+    uint8_t longer[40] = {0};
+    char longer_hex[2 * sizeof longer + 1];
+    wr32(longer, 11);
+    wr32(longer + 8, (1u << 1) | (6u << 9) | (10u << 14) | (100u << 23));   /* new data, 64QAM, 100 RBs from 10 */
+    wr32(longer + 12, (13u << 4) | (1u << 25));                              /* 13 symbols, one layer */
+    wr32(longer + 28, 73776);
+    wr32(longer + 32, 190);
+    wr32(longer + 36, 0xffffffff);
+#define LONGER() do { for (size_t i = 0; i < sizeof longer; i++) snprintf(longer_hex + 2 * i, 3, "%02x", longer[i]); common(0, 0xf1, longer_hex); } while (0)
+    LONGER();
+    second += 1000;
+    sched_turn(second);
+    CHECK(word(item(2), 20) == 1 && word(item(2), 24) == 100 && word(item(2), 108) == 73, "v75: 40 B 0xF1 11 sent=%u rbs=%u kbit=%u",
+          word(item(2), 20), word(item(2), 24), word(item(2), 108));
+    wr32(longer + 28, 10000000);                                             /* more bits than the elements carry */
+    LONGER();
+    second += 1000;
+    sched_turn(second);
+    CHECK(word(item(2), 20) == 0, "v75: an impossible block was read");
+    wr32(longer + 28, 73776);                                                /* half of them impossible: none is trusted */
+    LONGER();
+    second += 1000;
+    sched_turn(second);
+    CHECK(word(item(2), 20) == 0, "v75: a doubtful length was read");
+    const OddRecord *odd = NULL;
+    for (int i = 0; i < odd_kinds; i++) if (odd_records[i].id == 11 && odd_records[i].len == 40) odd = &odd_records[i];
+    CHECK(odd && odd->count == 3 && odd->fit == 2 && !memcmp(odd->sample[2], longer, sizeof longer), "v75: the unknown length was not kept");
+    int pipes[2];
+    char told[4096] = "";
+    CHECK(!pipe(pipes) && !answer(pipes[1], "{\"cmd\":\"odd\"}") && read(pipes[0], told, sizeof told - 1) > 0 && strstr(told, "{\"id\":11,\"len\":40,\"n\":3,\"fit\":2,\"hex\":[\"0b000000") &&
+          strstr(told, "]}]}\n"), "v75: odd: %s", told);
+
     /* v52: older LTE 0x12 (41B block on ICD 5.15..5.32) and 0x13 (53B on 5.14..5.32, 51B with u16 counter on 5.13). */
     icd_major = 5; icd_minor = 20;
     uint8_t old12[41 + 4 + 41] = {0};

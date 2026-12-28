@@ -125,6 +125,10 @@
  * "unable". Where a Helio's order takes one recording on the public storage (v50, "An order lent a public log" below):
  * "once" (it can be made), "asking" (the logger warns the person of that storage), and
  *   {"cmd":"order_start"}             → {"ok":true|false}: it is begun, if "filter" is "once"
+ * Where only copies of that folder can be had (v89, -pieces <folder> in place of -follow; "The log in pieces" below),
+ * {"cmd":"state","raw":0|1|2} reads what has come; "state" has "pieces":true, "piece" (the last one read) and "left" (there is
+ * more to read: ask again), and "records" and "past" answer as for the flushes (v61). -gone <component>: the app's receiver to
+ * call once this helper is gone, however it went.
  * A modem without the agent (v44): its classic trace is read by what the modem's database beside the log tells ("A modem
  * without the agent, without root"). "state" has "layout": "making", "ready" or "missing" ("layout_why"), and
  *   {"cmd":"layout"}                  → {"ok":true,"bytes":N} and right after the line that text, as md1_mdmlayout has it
@@ -137,8 +141,12 @@
  *   -public <kind>: the logger writes to the public storage, by its own name for it; it is told to use the closed folder
  *     before each start and given <kind> back afterwards;
  *   -asks: it asks the person on the screen before it writes: "state" has "asks":true until its file comes;
- *   -lends <kind> (v50): its name for a public storage it can be told to use for one recording, where no filter can be chosen.
+ *   -lends <kind> (v50): its name for a public storage it can be told to use for one recording, where no filter can be chosen;
+ *   -end (v90): only what helpers before this one left behind is ended, and said in a line.
  * "closed":true in "state": this firmware does not let the shell user into the logger's folder, so it is not started.
+ * The logger is stopped and set back once the helper has gone, by a process it leaves; where both were killed at once, by the
+ * next helper (v90, "What a run leaves to be done" below). While a recording of its goes on, "state" has "run", the file that is
+ * noted in, and "stops", the commands that stop the logger in its mode at hand (v91): an app left alone with it can send them.
  * A firmware that keeps the shell user out of the logger's folder while its app may read it (v51): the helper has the
  * app copy the growing log into shared storage through its Dynamic Settings, and reads that copy; see "The logger's
  * files through its app" below. "state" then has "bridge":true.
@@ -190,7 +198,7 @@
 #include "mtk_mddb.h"
 #define STREAM_IDLE_MS 20000
 
-#define VERSION "86"
+#define VERSION "91"
 /* (Names can be overridden at build time: test/mtkd runs the helper against a fake logger.) */
 #ifndef GS_PORT
 #define GS_PORT "/dev/ttyGS3"
@@ -268,6 +276,11 @@ static const char *follow_dir = NULL;   /* the folder in use, of those the log m
 #define MAX_FOLDERS 8
 static const char *follow_dirs[MAX_FOLDERS];
 static int follow_dir_count = 0;
+static int pieces = 0;                  /* the app puts the log there piece by piece: "The log in pieces" below */
+static int64_t copied_at = 0;           /* when the piece at hand was copied (monotonic); 0 not told */
+static int64_t piece_read = 0;          /* the number of the last one read */
+static int pieces_left = 0;             /* there is more to read */
+static const char *gone_to = NULL;      /* the app's receiver the guard calls when this helper is gone */
 /* The logger's app; NULL where the phone has none. */
 static const char *logger_app = "com.debug.loggerui";
 /* The logger's name for the public storage it uses by default, where it can be told to use the closed folder; whether it
@@ -407,16 +420,19 @@ static void bridge_paths(void) {
 static int64_t log_lag = 0, log_newest = 0;
 static int64_t last_data = -1;
 
+/* When the bytes at hand came from the modem at the latest. */
+static int64_t came_ms(void) { return copied_at ? copied_at : mono_ms(); }
+
 static int64_t record_mono(void) {
-    int64_t at = mono_ms() - log_lag;
+    int64_t at = came_ms() - log_lag;
     if (at > log_newest) log_newest = at;
     return at;
 }
 static int64_t record_wall(void) { return record_mono() + wall_ms() - mono_ms(); }
 
 /* The moment ages are counted to. Between two batches a file's log stands still: its readings are not older for that,
- * until the pause is longer than the logger holds data back (its flush timer is 5 s). */
-#define FOLLOW_HOLD_MS 6000
+ * until the pause is longer than the logger holds data back (its flush timer is 5 s), or a piece of a log takes. */
+#define FOLLOW_HOLD_MS (pieces ? 40000 : 6000)
 static int64_t log_now(void) {
     int64_t mono = mono_ms();
     if (!follow_dir || last_data < 0) return mono;
@@ -995,11 +1011,11 @@ static int flush_clock(uint32_t count, int64_t log_at) {
 static void stamp_record(const uint8_t *p, int n) {
     if (!clock_move(&log_clock, p, n, HOLE_MS)) {
         /* A flush file's first new records without a stamp go on from where the file before ended, 2.7 s ago. */
-        if (pls_wanted && clock_known) log_lag = mono_ms() - log_clock.at - clock_offset;
+        if ((pls_wanted || pieces) && clock_known) log_lag = came_ms() - log_clock.at - clock_offset;
         return;
     }
-    int64_t offset = mono_ms() - log_clock.at;
-    if (!clock_known || (!flush_at.n && (offset < clock_offset || (offset - clock_offset > 10000 && log_clock.at >= log_known)))) {
+    int64_t offset = came_ms() - log_clock.at;
+    if (!clock_known || (!flush_at.n && (offset < clock_offset || (offset - clock_offset > (pieces ? 60000 : 10000) && log_clock.at >= log_known)))) {
         /* The newest record's moment moves with the clock: left behind, it would make every reading look that much older. */
         if (clock_known) log_newest += offset - clock_offset;
         clock_offset = offset;
@@ -1060,7 +1076,7 @@ static void on_record(const uint8_t *p, int n) {
         return;
     }
     if (follow_dir) stamp_record(p, n);
-    if (pls_wanted) past_keep(mono_ms() - log_lag);
+    if (pls_wanted || pieces) past_keep(came_ms() - log_lag);
     if (stream_level == 1) {
         int trace = type == 0x15 || (type == 0x14 && n >= 28 + 8 && p[24] == 0x15 && (int)(p[25] | (p[26] << 8) | (p[27] << 16)) == n - 24);
         if (trace) {
@@ -3549,7 +3565,8 @@ static int write_stream(int fd, const char *line) {
         pthread_mutex_lock(&lock);
         stream_set(0);
         pthread_mutex_unlock(&lock);
-        return write_all(fd, "{\"ok\":true,\"level\":0}\n", 23);
+        const char *off = "{\"ok\":true,\"level\":0}\n";
+        return write_all(fd, off, strlen(off));
     }
     const char *number = strstr(line, "\"since\":");
     uint32_t since = number ? (uint32_t)strtoul(number + 8, NULL, 10) : 0;
@@ -3619,7 +3636,7 @@ static void records_json(Out *o, const char *line, int64_t mono, int64_t wall, i
  * A flush file brings 2.7 s of the log at once, and a poll after it sees only their end. So while the file is read, what a
  * poll would have been answered is kept for each [past_step] ms of the log's own time, for the app's last "records" request.
  * Its last moment is the poll's own. Kept while the app asks for them ({"cmd":"past"}). */
-#define PAST_MOST 12
+#define PAST_MOST 32
 #define PAST_ASKED_MS 15000
 #define PAST_GAP_MS 8000            /* a longer silence in the log is no seconds missed */
 static char *past[PAST_MOST];
@@ -3639,6 +3656,10 @@ static void past_keep(int64_t at) {
         past[past_next++ % PAST_MOST] = o.p;
     }
 }
+
+#ifdef __ANDROID__
+static void run_told(Out *o);
+#endif
 
 static int answer(int fd, const char *line) {
     Out o = {0};
@@ -3713,11 +3734,16 @@ static int answer(int fd, const char *line) {
             out_str(&o, ",\"folder\":");
             out_json(&o, follow_dir);
             out_str(&o, pls_wanted ? ",\"pls\":true" : ",\"pls\":false");
+            if (pieces) {
+                snprintf(tmp, sizeof tmp, ",\"pieces\":true,\"piece\":%lld%s", (long long)piece_read, pieces_left ? ",\"left\":true" : "");
+                out_str(&o, tmp);
+            }
             snprintf(tmp, sizeof tmp, ",\"pls_files\":%d,\"pls_told\":%d,\"pls_lag\":%lld,\"again\":%lld,\"again_records\":%lld,\"lost_ms\":%lld", pls_files, pls_told, (long long)pls_lag, (long long)again.bytes,
                      (long long)again.records, (long long)again.lost_ms);
             out_str(&o, tmp);
             out_str(&o, ",\"filter_sent\":");
             out_json(&o, pls_said_last);
+            run_told(&o);
         }
 #endif
         out_str(&o, ",\"types\":{");
@@ -3929,10 +3955,10 @@ static int answer(int fd, const char *line) {
     } else if (strstr(line, "\"records\"")) {
         /* {"cmd":"records"}: all of them, for the debug archive; {"cmd":"records","codes":[…],"em":[…]} (v17/v34): only
          * these logcodes or 0x13 em_info values, the app's poll every second. */
-        if (pls_wanted && strstr(line, "\"codes\"")) snprintf(past_line, sizeof past_line, "%s", line);
+        if ((pls_wanted || pieces) && strstr(line, "\"codes\"")) snprintf(past_line, sizeof past_line, "%s", line);
         int64_t mono = log_now(), wall = log_wall(), unless = number_after(line, "\"unless\"", 0);
         /* "unless": nothing has come since that "now", and hundreds of KB are not said again. */
-        if (pls_wanted && unless && llabs(wall - unless) <= 5) {
+        if ((pls_wanted || pieces) && unless && llabs(wall - unless) <= 5) {
             snprintf(tmp, sizeof tmp, "{\"ok\":true,\"now\":%lld,\"same\":true}\n", (long long)unless);
             out_str(&o, tmp);
         } else {
@@ -4063,6 +4089,7 @@ static int answer(int fd, const char *line) {
 #define LOGGER_WAKE_MS 2000
 /* The log counts as coming in this long after its last bytes. */
 #define FOLLOW_FLOWS_MS 15000
+#define FLOWS_MS (pieces ? 60000 : FOLLOW_FLOWS_MS)         /* 18 s to the next copy, 9 s for that of a long log, 10 s for a new recording */
 
 /* One Snappy block: the number of bytes unpacked, or -1. */
 static int unpack_block(const uint8_t *in, int n, uint8_t *out, int cap) {
@@ -4150,6 +4177,30 @@ static int log_file_open(const char *path) { return strstr(path, ".muxz.") != NU
  * files they had. */
 static int folder_error = 0, folder_files = 0;
 
+/* The log file written last of one recording, [name] in [folder], when newer than [out] ([found]: there is one yet). */
+static int newest_of(const char *folder, const char *name, LogFile *out, int found) {
+    char path[320];
+    if (snprintf(path, sizeof path, "%s/%s", folder, name) >= (int)sizeof path) return found;
+    DIR *dir = opendir(path);
+    if (!dir) return found;
+    for (struct dirent *f; (f = readdir(dir)); ) {
+        if (!log_file_name(f->d_name)) continue;
+        LogFile now;
+        struct stat st;
+        if (snprintf(now.path, sizeof now.path, "%s/%s", path, f->d_name) >= (int)sizeof now.path || stat(now.path, &st) != 0) continue;
+        now.ino = st.st_ino;
+        now.size = st.st_size;
+        now.at = st.st_mtim.tv_sec;
+        now.ns = st.st_mtim.tv_nsec;
+        snprintf(now.folder, sizeof now.folder, "%s", folder);
+        if (!found || now.at > out->at || (now.at == out->at && now.ns > out->ns)) *out = now;
+        found = 1;
+        folder_files++;
+    }
+    closedir(dir);
+    return found;
+}
+
 /* The log file written last of [folder] or of a folder below it, when newer than [out] ([found]: there is one yet). */
 static int newest_in(const char *folder, LogFile *out, int found) {
     DIR *dir = opendir(folder);
@@ -4157,28 +4208,7 @@ static int newest_in(const char *folder, LogFile *out, int found) {
         if (!folder_error || folder_error == ENOENT) folder_error = errno;
         return found;
     }
-    for (struct dirent *e; (e = readdir(dir)); ) {
-        if (e->d_name[0] == '.') continue;
-        char path[320];
-        if (snprintf(path, sizeof path, "%s/%s", folder, e->d_name) >= (int)sizeof path) continue;
-        DIR *sub = opendir(path);
-        if (!sub) continue;
-        for (struct dirent *f; (f = readdir(sub)); ) {
-            if (!log_file_name(f->d_name)) continue;
-            LogFile now;
-            struct stat st;
-            if (snprintf(now.path, sizeof now.path, "%s/%s", path, f->d_name) >= (int)sizeof now.path || stat(now.path, &st) != 0) continue;
-            now.ino = st.st_ino;
-            now.size = st.st_size;
-            now.at = st.st_mtim.tv_sec;
-            now.ns = st.st_mtim.tv_nsec;
-            snprintf(now.folder, sizeof now.folder, "%s", folder);
-            if (!found || now.at > out->at || (now.at == out->at && now.ns > out->ns)) *out = now;
-            found = 1;
-            folder_files++;
-        }
-        closedir(sub);
-    }
+    for (struct dirent *e; (e = readdir(dir)); ) if (e->d_name[0] != '.') found = newest_of(folder, e->d_name, out, found);
     closedir(dir);
     return found;
 }
@@ -4970,9 +5000,19 @@ static int filter_tick(int64_t mono) {
     return 0;
 }
 
-/* Stops the logger once this helper is gone, however it went (the app killed, Shizuku stopped): the logger would write on
- * by itself, several MB a second. A process of its own, told over a pipe what is left to do. */
-enum { GUARD_NOTHING, GUARD_STOP, GUARD_BACK, GUARD_SILENT, GUARD_SILENT_APP };   /* _BACK: it was stopped by hand, only its storage is to be given back */
+/* ── What a run leaves to be done ─────────────────────────────────────────
+ * The logger is the system's: once started it records on, several MB a second, until it is told to stop, and goes on by itself
+ * after a restart of the phone (its start switches that on, its stop off). Stopping it and giving it back its settings is the
+ * guard's: a process of its own that outlives the helper, however that went (the app killed, Shizuku stopped), and is told
+ * over a pipe what is left to do.
+ *
+ * The two can go at once: with the phone, or with Android's debugging service, which ends all that was started through it as it
+ * restarts (debugging or the USB mode switched, Wi-Fi gone under wireless debugging). So what is left to do stands in a file
+ * too, one for each helper (RUN_NAME…). Both keep it locked while they live, and the guard removes it when it is through. One that
+ * nobody keeps locked is of a run left behind: the next helper does what its guard would have ("Runs left behind" below). A phone
+ * that is being shut down gives the time to do it before: some seconds from its word to the end of the processes. */
+/* _BACK: it was stopped by hand, only its storage is to be given back; _DOWN: at once, the phone is being shut down. */
+enum { GUARD_NOTHING, GUARD_STOP, GUARD_BACK, GUARD_SILENT, GUARD_SILENT_APP, GUARD_DOWN };
 /* The commands of a start may still be on their way this long: a stop must not get ahead of them. */
 #define GUARD_START_MS 5000
 /* Those of a public recording and of its end are one more. */
@@ -4980,6 +5020,8 @@ enum { GUARD_NOTHING, GUARD_STOP, GUARD_BACK, GUARD_SILENT, GUARD_SILENT_APP }; 
 static int guard_fd = -1;
 /* The logger closes its file this long after a stop. */
 #define LEND_CLOSE_MS 2000
+/* And a stop has not reached it when the file is still written after this long. */
+#define RUN_CLOSE_MS 10000
 /* The daemon's own words for its PLS mode ("An order in the daemon's PLS mode"); a test may talk to an older one. */
 #ifndef QUIET_PATH
 #define QUIET_PATH "silent_log_path"
@@ -5000,6 +5042,26 @@ static int guard_fd = -1;
 enum { LENT_NOT, LENT_ASKED, LENT_RECORDS, LENT_ENDING };
 typedef struct { uint32_t order[5]; int agentless, ordered, lent, pls, quiet; char config[320], lent_log[320]; } OrderLeft;
 static OrderLeft *order_left = NULL;
+/* One for all apps with this helper: the phone has one logger. */
+#ifndef RUN_FOLDER
+#define RUN_FOLDER "/data/local/tmp"
+#endif
+#define RUN_NAME "efira-mtk-log."
+#ifndef BOOT_ID
+#define BOOT_ID "/proc/sys/kernel/random/boot_id"
+#endif
+/* What a file of these begins with; another number whenever the struct changes. */
+static const char RUN_HEAD[16] = "efira-mtk-log 1";
+typedef struct {
+    char head[sizeof RUN_HEAD], boot[40];   /* boot: the phone's start it is of */
+    int last, silent, waits;                /* what the guard was told last, and of the daemon's path; told to start, and no file yet */
+    int64_t told, asked;                    /* when the logger was last told to start: by [mono_ms], and by the clock, s */
+    char folder[80];                        /* the folder of its recording, by its name alone; the last one's while it waits */
+    OrderLeft order;
+} RunLeft;
+static RunLeft *run_left = NULL;
+static char run_path[sizeof RUN_FOLDER + 32] = "", run_boot[40] = "";
+static int run_fd = -1;
 /* [quiet]: the daemon has the path it was told, or forgot it as it laid out its memory there. */
 enum { QUIET_KEPT = 1, QUIET_FORGOTTEN };
 static void lend_remove(void);
@@ -5010,62 +5072,170 @@ static void quiet_clean(void);
 static const char *quiet_back(void);
 static void rm_tree(const char *path);
 
+static void read_boot(void) {
+    int fd = open(BOOT_ID, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? 0 : read(fd, run_boot, sizeof run_boot - 1);
+    if (fd >= 0) close(fd);
+    run_boot[n > 0 ? n : 0] = 0;
+    run_boot[strcspn(run_boot, "\n")] = 0;
+}
+
+/* Writes down what has changed of it; -1 when it can't be. */
+static int run_save(void) {
+    static RunLeft saved;
+    if (run_fd < 0 || !run_left || !memcmp(&saved, run_left, sizeof saved)) return 0;
+    RunLeft now = *run_left;
+    if (pwrite(run_fd, &now, sizeof now, 0) != (ssize_t)sizeof now) return -1;
+    saved = now;
+    return 0;
+}
+
+/* In memory for the guard, which is started before any of it is known, and in the file: that has its name only once it is
+ * locked and whole. No file where there is no logger to be told anything (-pieces). */
+static void run_begin(void) {
+    run_left = mmap(NULL, sizeof *run_left, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (run_left == MAP_FAILED) { run_left = NULL; return; }
+    order_left = &run_left->order;
+    memcpy(run_left->head, RUN_HEAD, sizeof run_left->head);
+    memcpy(run_left->boot, run_boot, sizeof run_left->boot);
+    if (!logger_app) return;
+    char made[] = RUN_FOLDER "/.efira-mtk-log.XXXXXX";
+    run_fd = mkostemp(made, O_CLOEXEC);
+    if (run_fd < 0) return;
+    snprintf(run_path, sizeof run_path, "%s/%s%s", RUN_FOLDER, RUN_NAME, strrchr(made, '.') + 1);
+    if (flock(run_fd, LOCK_EX | LOCK_NB) == 0 && fchmod(run_fd, 0644) == 0 && run_save() == 0 && rename(made, run_path) == 0) return;
+    unlink(made);
+    close(run_fd);
+    run_fd = -1;
+    run_path[0] = 0;
+}
+
+/* Of a process that outlives the helper: none of its pipes and files but [kept], as the app would wait for their end. */
+static void stand_apart(const int *kept, int n) {
+    setsid();
+    for (int fd = 3; fd < 256; fd++) {
+        int keep = 0;
+        for (int i = 0; i < n; i++) keep |= kept[i] == fd;
+        if (!keep) close(fd);
+    }
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
+}
+
+/* The commands that stop the logger in the mode it was put into, one after the other. */
+static int run_stops(const char *commands[4], int quiet) {
+    int n = 0;
+    /* The daemon does neither of the two while a filter given by command is noted ("The filter of a PLS log"). */
+    if (order_left && order_left->pls) commands[n++] = PLS_FREE;
+    /* The app may take a recording it did not start itself for none. */
+    if (quiet) commands[n++] = QUIET_PAUSE;
+    if (quiet == QUIET_KEPT) commands[n++] = quiet_back();
+    /* The app's word for setauto,0 and deep_pause: autostart goes off too, whatever mode was on. */
+    commands[n++] = "stop";
+    return n;
+}
+
+/* For "state": while the guard would stop a recording, the file of this run and the commands for it. */
+static void run_told(Out *o) {
+    const char *commands[5];
+    int n = 0;
+    if (!run_path[0] || run_left->last != GUARD_STOP) return;
+    if (order_left->lent) commands[n++] = LOGGER_CLOSED;
+    n += run_stops(commands + n, order_left->quiet);
+    out_str(o, ",\"run\":");
+    out_json(o, run_path);
+    for (int i = 0; i < n; i++) {
+        out_str(o, i ? "," : ",\"stops\":[");
+        out_json(o, commands[i]);
+    }
+    out_str(o, "]");
+}
+
+/* Does what [order_left] and these tell; [recording]: a log goes on till then. */
+static void run_end(int last, int silent, int64_t told, int recording) {
+    int lent = order_left ? order_left->lent : LENT_NOT, quiet = order_left ? order_left->quiet : 0;
+    int64_t early = told + GUARD_START_MS + (lent || quiet ? GUARD_LENT_MS : 0) - mono_ms();
+    if (last == GUARD_STOP && early > 0) usleep((useconds_t)early * 1000);
+    if (order_left && order_left->ordered) order_leave(recording);
+    else if (order_left && order_left->config[0]) order_clear();
+    if (lent == LENT_ASKED) logger_quit();
+    if (lent) logger_command(LOGGER_CLOSED);
+    if (last == GUARD_STOP) {
+        const char *commands[4];
+        if ((!order_left || (!order_left->agentless && !order_left->pls)) && !filter_over()) filter_rest();
+        for (int i = 0, n = run_stops(commands, quiet); i < n; i++) logger_command(commands[i]);
+    }
+    if (lent) { usleep(LEND_CLOSE_MS * 1000); lend_remove(); }
+    if (quiet) quiet_clean();
+    if (last != GUARD_NOTHING && logger_public) logger_command(logger_storage(logger_public));
+    if (silent) redirect_restore(silent == 2);
+    if (order_left && order_left->pls) {
+        usleep(3000 * 1000);
+        pls_clean();
+    }
+}
+
+/* Whether the recording in the folder of this name is over: its last file closed, or not written for long. One that can't be looked
+ * at counts as over. */
+static int run_over(const char *folder) {
+    LogFile last;
+    for (int i = 0; folder[0] && i < follow_dir_count; i++) {
+        if (newest_of(follow_dirs[i], folder, &last, 0) && log_file_open(last.path) && time(NULL) - last.at < LIVE_S) return 0;
+    }
+    return 1;
+}
+
+/* Waits for that; 0 when it goes on all the same. */
+static int run_closes(const char *folder) {
+    for (int64_t until = mono_ms() + RUN_CLOSE_MS; !run_over(folder); usleep(200 * 1000)) if (mono_ms() > until) return 0;
+    return 1;
+}
+
 static void start_guard(void) {
     int ends[2];
+    run_begin();
     if (pipe2(ends, O_CLOEXEC) != 0) return;
-    order_left = mmap(NULL, sizeof *order_left, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (order_left == MAP_FAILED) order_left = NULL;
     if (fork() == 0) {
-        setsid();
-        /* Not a copy of the answers' pipe either: the app would wait for its end. */
-        for (int fd = 3; fd < 256; fd++) if (fd != ends[0]) close(fd);
-        signal(SIGTERM, SIG_IGN);
-        signal(SIGINT, SIG_IGN);
-        signal(SIGHUP, SIG_IGN);
-        signal(SIGCHLD, SIG_DFL);
+        const int kept[] = {ends[0], run_fd};
+        stand_apart(kept, 2);
         am_said[1] = -1;
         char last = GUARD_NOTHING, c;
-        int silent = 0;
+        int silent = 0, down = 0;
         int64_t told = 0;
-        for (;;) {
+        while (!down) {
             ssize_t got = read(ends[0], &c, 1);
             if (got == 1) {
-                if (c == GUARD_SILENT || c == GUARD_SILENT_APP) silent = c == GUARD_SILENT_APP ? 2 : 1;
+                if (c == GUARD_DOWN) down = 1;
+                else if (c == GUARD_SILENT || c == GUARD_SILENT_APP) silent = c == GUARD_SILENT_APP ? 2 : 1;
                 else { last = c; told = mono_ms(); }
             } else if (got == 0 || errno != EINTR) break;
         }
-        int lent = order_left ? order_left->lent : LENT_NOT, quiet = order_left ? order_left->quiet : 0;
-        int64_t early = told + GUARD_START_MS + (lent || quiet ? GUARD_LENT_MS : 0) - mono_ms();
-        if (last == GUARD_STOP && early > 0) usleep((useconds_t)early * 1000);
-        if (order_left && order_left->ordered) order_leave(last != GUARD_BACK);
-        else if (order_left && order_left->config[0]) order_clear();
-        if (lent == LENT_ASKED) logger_quit();
-        if (lent) logger_command(LOGGER_CLOSED);
-        if (last == GUARD_STOP) {
-            if ((!order_left || (!order_left->agentless && !order_left->pls)) && !filter_over()) filter_rest();
-            /* The daemon does neither of the two while a filter given by command is noted ("The filter of a PLS log"). */
-            if (order_left && order_left->pls) logger_command(PLS_FREE);
-            /* The app may take a recording it did not start itself for none. */
-            if (quiet) logger_command(QUIET_PAUSE);
-            if (quiet == QUIET_KEPT) logger_command(quiet_back());
-            logger_command("stop");
-            if (order_left && order_left->pls) logger_command("setauto,2");
+        if (gone_to) {
+            execl(LOGGER_AM, "am", "broadcast", "--receiver-foreground", "--include-stopped-packages", "-n", gone_to, (char *)NULL);
+            _exit(127);
         }
-        if (lent) { usleep(LEND_CLOSE_MS * 1000); lend_remove(); }
-        if (quiet) quiet_clean();
-        if (last != GUARD_NOTHING && logger_public) logger_command(logger_storage(logger_public));
-        if (silent) redirect_restore(silent == 2);
-        if (order_left && order_left->pls) {
-            usleep(3000 * 1000);
-            pls_clean();
-        }
+        /* The modem goes with the phone, and an order with it. */
+        run_end(last, silent, down ? 0 : told, last != GUARD_BACK && !down);
+        /* A stop that did not get through, or may have been before the start, is left to the next helper. */
+        if (run_path[0] && (last != GUARD_STOP || (run_closes(run_left->folder) && !(down && run_left->waits)))) unlink(run_path);
         _exit(0);
     }
     close(ends[0]);
     guard_fd = ends[1];
 }
 
-static void guard_tell(char left) { if (guard_fd >= 0 && write(guard_fd, &left, 1) != 1) { /* it is gone */ } }
+static void guard_tell(char left) {
+    if (run_left) {
+        if (left == GUARD_SILENT || left == GUARD_SILENT_APP) run_left->silent = left == GUARD_SILENT_APP ? 2 : 1;
+        else if (left != GUARD_DOWN) run_left->last = left;
+        /* Each start makes a folder of its own; the recording before it may go on for a moment. */
+        if (left == GUARD_STOP) { run_left->told = mono_ms(); run_left->asked = time(NULL); run_left->waits = 1; }
+        run_save();
+    }
+    if (guard_fd >= 0 && write(guard_fd, &left, 1) != 1) { /* it is gone */ }
+}
 
 static LogFile file_now;
 
@@ -6190,7 +6360,7 @@ static void look_begin(void) {
     look_blocks_bad = file_blocks_bad;
 }
 
-static int look_over(void) { return log_start.begins || mono_ms() - look_since > LOOK_MS; }
+static int look_over(void) { return pieces || log_start.begins || mono_ms() - look_since > LOOK_MS; }
 
 static void look_end(void) {
     log_looking = 0;
@@ -6198,7 +6368,7 @@ static void look_end(void) {
         log_left = left_before(&log_start);
         log_known = (int64_t)(int32_t)(log_start.last - log_start.resumed) * COUNT_US / 1000;
         if (!flush_clock(log_start.last, log_known)) {
-            clock_offset = mono_ms() - log_known;
+            clock_offset = came_ms() - log_known;
             clock_known = 1;
         }
         if (start_held(&log_start) >= HELD_MS) note("%s: goes back %d s before the start", "log", (int)(start_held(&log_start) / 1000), 0);
@@ -6212,12 +6382,20 @@ static void look_end(void) {
     file_blocks_bad = look_blocks_bad;
 }
 
+/* The name of the folder [f] lies in: one for each start of the logger, however many files it writes. */
+static void recording_name(const LogFile *f, char *name, size_t size) {
+    const char *end = strrchr(f->path, '/'), *from = end;
+    while (from && from > f->path && from[-1] != '/') from--;
+    snprintf(name, size, "%.*s", end ? (int)(end - from) : 0, end ? from : "");
+}
+
 static int open_file(const LogFile *f, int joined) {
     int fd = open(f->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     if (file_fd >= 0) close(file_fd);
     file_fd = fd;
     file_now = *f;
+    if (run_left && filter_started) { recording_name(f, run_left->folder, sizeof run_left->folder); run_left->waits = 0; }
     if (!bridge_active) follow_dir = file_now.folder;
     bridge_prune(file_now.path);
     if (file_ended) { error_text[0] = 0; if (over_state == OVER_DONE && !over_failed) over_state = OVER_DUE; }   /* recorded again */
@@ -6257,10 +6435,11 @@ static void unpack(void) {
     else if (pack_len == PACK_BYTES) { pack_len = 0; in_blocks = 0; }
 }
 
-/* Reads what the file has grown by; how much. */
+/* Reads what the file has grown by, up to a little over READ_MOST; how much. */
+#define READ_MOST (8 << 20)
 static int64_t read_file(void) {
     int64_t read_now = 0;
-    while (read_now < (8 << 20)) {
+    while (read_now < READ_MOST) {
         ssize_t got = pread(file_fd, pack + pack_len, (size_t)(PACK_BYTES - pack_len), file_at);
         if (got <= 0) {
             if (!log_looking || !look_over()) break;
@@ -6286,7 +6465,7 @@ static int records_seen(void) {
  * daemon's StopPolling clears the flag the path sets, so the path is sent again for every flush: it is read only there, so
  * log_flush goes first and the path while the daemon waits for the log's end; before the first flush, or after one without
  * a file, the path goes first. The copy lies <base>/efira-mtk/mdlog1/MDLog1_*.muxz (flat, complete files only); the helper reads and deletes each one and
- * schedules the next flush. On leaving the guard stops the logger, sets autostart back to mode 2 and gives /data back. */
+ * schedules the next flush. On leaving the guard stops the logger, which switches autostart off, and gives /data back. */
 static int logger_pinned(void) {
     char v[PROP_VALUE_MAX] = "";
     __system_property_get("ro.vendor.customer_logpath", v);
@@ -6977,14 +7156,266 @@ static void quiet_go_on(int64_t mono) {
     if (mono - quiet_at > QUIET_HOLD_MS) quiet_end("the logger does not say it was sent");
 }
 
+/* ── Runs left behind ("What a run leaves to be done" above) ──────────────
+ * Looked for once, before anything else. A recording of theirs is stopped, by a process of its own that does it all as their
+ * guards would have; then this helper begins as if there had been none. Somebody else's is left alone and read, and what the
+ * runs left stays as it is until that is over. A run whose guard is at it still is not one of these: its recording is read up to
+ * its end (FOLLOW_ENDING_MS). */
+#define RUNS_MOST 8
+/* The longest an ending takes is some 25 s: that of an order lent a public log, or of the PLS mode. */
+#define RUNS_END_MS 40000
+/* From the last file closed for a restart of the phone to its start, s. */
+#define RESTART_S 120
+/* From that start to the recording the logger goes on with, s: its app begins once the person has unlocked the phone. */
+#define RESUMED_S 900
+/* From the word to start to the recording, s: the logger's app may be slow, or ask the person first. */
+#ifndef ASKED_S
+#define ASKED_S 90
+#endif
+static enum { RUNS_LOOK, RUNS_END, RUNS_OVER } runs_state = RUNS_LOOK;
+static struct { char path[sizeof RUN_FOLDER + 300]; int fd; RunLeft left; } runs[RUNS_MOST];
+static int runs_n = 0, runs_done = -1;
+static int runs_held = 0, runs_ended = 0;   /* files of helpers at work; whether any were left behind and ended */
+static pid_t runs_by = 0;
+static int64_t runs_since = 0, runs_looked = 0;
+
+static int run_nothing(const RunLeft *left) {
+    return left->last == GUARD_NOTHING && !left->silent && !left->order.lent && !left->order.quiet && !left->order.pls;
+}
+
+static void run_unchoose(OrderLeft *left);
+
+/* Takes the files nobody keeps locked. */
+static void runs_find(void) {
+    runs_held = 0;
+    DIR *dir = opendir(RUN_FOLDER);
+    if (!dir) return;
+    for (struct dirent *e; runs_n < RUNS_MOST && (e = readdir(dir)); ) {
+        if (strncmp(e->d_name, RUN_NAME, sizeof RUN_NAME - 1)) continue;
+        char *path = runs[runs_n].path;
+        RunLeft *left = &runs[runs_n].left;
+        struct stat st;
+        if (snprintf(path, sizeof runs[0].path, "%s/%s", RUN_FOLDER, e->d_name) >= (int)sizeof runs[0].path) continue;
+        int taken = 0;
+        for (int i = 0; i < runs_n; i++) taken |= !strcmp(runs[i].path, path);
+        if (taken) continue;
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        int held = flock(fd, LOCK_EX | LOCK_NB) != 0;
+        runs_held += held;
+        /* Read once it is locked: its guard may have finished with it in between. */
+        if (held || fstat(fd, &st) != 0 || !st.st_nlink || st.st_size != sizeof *left ||
+            read(fd, left, sizeof *left) != (ssize_t)sizeof *left || memcmp(left->head, RUN_HEAD, sizeof left->head)) {
+            close(fd);
+            continue;
+        }
+        left->boot[sizeof left->boot - 1] = left->folder[sizeof left->folder - 1] = 0;
+        left->order.config[sizeof left->order.config - 1] = left->order.lent_log[sizeof left->order.lent_log - 1] = 0;
+        if (run_nothing(left)) {
+            run_unchoose(&left->order);
+            unlink(path);
+            close(fd);
+            continue;
+        }
+        runs[runs_n++].fd = fd;
+    }
+    closedir(dir);
+}
+
+/* When the logger made a folder, by the date and time at the end of its name; 0 without them. */
+static time_t folder_time(const char *name) {
+    int digits[14], n = 14;
+    for (size_t i = strlen(name); i > 0 && n > 0; i--) if (name[i - 1] >= '0' && name[i - 1] <= '9') digits[--n] = name[i - 1] - '0';
+    if (n) return 0;
+    struct tm t = {0};
+    t.tm_year = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3] - 1900;
+    t.tm_mon = digits[4] * 10 + digits[5] - 1;
+    t.tm_mday = digits[6] * 10 + digits[7];
+    t.tm_hour = digits[8] * 10 + digits[9];
+    t.tm_min = digits[10] * 10 + digits[11];
+    t.tm_sec = digits[12] * 10 + digits[13];
+    t.tm_isdst = -1;
+    time_t at = mktime(&t);
+    return at > 0 ? at : 0;
+}
+
+/* Whether the recording [now], called [name], is what the logger went on with by itself after the phone was restarted in the
+ * midst of the run. A restart cuts a file short, a stop closes it: with one closed since, somebody has stopped the logger and
+ * started it. The run's own folder may be gone, as the logger deletes its oldest files: then the moment tells, unless there has
+ * been another recording since, which may have been anybody's. */
+static int run_resumed(const RunLeft *left, const LogFile *now, const char *name) {
+    const time_t started = (time_t)phone_started();
+    int there = 0, others = 0;
+    DIR *dir = opendir(now->folder);
+    for (struct dirent *e; dir && (e = readdir(dir)); ) {
+        LogFile last;
+        if (e->d_name[0] == '.' || !strcmp(e->d_name, name)) continue;
+        int its = !strcmp(e->d_name, left->folder);
+        time_t made = folder_time(e->d_name);
+        if ((!its && (!made || made < left->asked)) || !newest_of(now->folder, e->d_name, &last, 0)) continue;
+        const int cut = log_file_open(last.path);
+        /* One closed shortly before the start may have been closed for it. */
+        if (!cut && (last.at > started || started - last.at > RESTART_S)) { closedir(dir); return 0; }
+        if (its) there = cut; else others = 1;
+    }
+    if (dir) closedir(dir);
+    time_t made = folder_time(name);
+    return there || (!others && made > started && made - started < RESUMED_S);
+}
+
+/* Whether [now], a file being written, is of the run's recording. */
+static int run_records(const RunLeft *left, const LogFile *now) {
+    char name[sizeof left->folder];
+    if (left->last != GUARD_STOP) return 0;
+    recording_name(now, name, sizeof name);
+    if (left->folder[0] && !strcmp(name, left->folder)) return 1;
+    if (strcmp(left->boot, run_boot)) return run_resumed(left, now, name);
+    /* Told to start, and gone before a file came. */
+    time_t made = folder_time(name);
+    return left->waits && made >= left->asked - 1 && made <= left->asked + ASKED_S;
+}
+
+/* A log lent to an order is deleted only where the logger puts them. */
+static int in_log_folders(const char *path) {
+    for (int i = 0; i < follow_dir_count; i++) {
+        size_t n = strlen(follow_dirs[i]);
+        if (!strncmp(path, follow_dirs[i], n) && path[n] == '/' && path[n + 1] && path[n + 1] != '.' && !strchr(path + n + 1, '/')) return 1;
+    }
+    return 0;
+}
+
+/* What is chosen for the logger at [config]: 0 nothing, 1 the file made here, 2 somebody's own. */
+static int choice_at(const char *config) {
+    char said[420];
+    int fd = config[0] ? open(config, O_RDONLY | O_CLOEXEC) : -1;
+    ssize_t n = fd < 0 ? 0 : read(fd, said, sizeof said - 1);
+    if (fd >= 0) close(fd);
+    while (n > 0 && (uint8_t)said[n - 1] <= ' ') n--;
+    said[n > 0 ? n : 0] = 0;
+    return !said[0] ? 0 : strcmp(said, FILTER_PATH) ? 2 : 1;
+}
+
+/* A file chosen for an order in the midst of which its helper went: all that a recording begun since had from the modem. The
+ * logger takes the phone's own filter again within 2 s. */
+static void run_unchoose(OrderLeft *left) {
+    if (choice_at(left->config) != 1) return;
+    order_left = left;
+    order_clear();
+    order_left = run_left ? &run_left->order : NULL;
+}
+
+/* Ends them all, their files locked till then; [now]: the file of theirs being written, NULL for none. */
+static int runs_end(const LogFile *now) {
+    int done[2];
+    if (pipe2(done, O_CLOEXEC) != 0) return -1;
+    runs_by = fork();
+    if (runs_by == 0) {
+        int kept[2 + RUNS_MOST] = {done[1], am_said[1]};
+        for (int i = 0; i < runs_n; i++) kept[2 + i] = runs[i].fd;
+        stand_apart(kept, 2 + runs_n);
+        for (int i = 0; i < runs_n; i++) {
+            run_left = &runs[i].left;
+            order_left = &run_left->order;
+            /* The modem has restarted with the phone and forgotten an order, and [mono_ms] began anew. */
+            const int since = !strcmp(run_left->boot, run_boot);
+            if (!since || run_left->told > mono_ms()) run_left->told = 0;
+            if (choice_at(order_left->config) == 2) {
+                unlink(FILTER_FOLDER "/" FILTER_FILE);
+                order_left->ordered = order_left->config[0] = 0;
+            }
+            if (!in_log_folders(order_left->lent_log)) order_left->lent_log[0] = 0;
+            run_end(run_left->last, run_left->silent, run_left->told, now != NULL && since);
+        }
+        char folder[sizeof run_left->folder] = "";
+        if (now) recording_name(now, folder, sizeof folder);
+        if (run_closes(folder)) for (int i = 0; i < runs_n; i++) unlink(runs[i].path);
+        _exit(0);
+    }
+    close(done[1]);
+    if (runs_by > 0) { runs_done = done[0]; runs_ended = 1; return 0; }
+    close(done[0]);
+    return -1;
+}
+
+static void runs_let_go(void) {
+    for (int i = 0; i < runs_n; i++) close(runs[i].fd);
+    runs_n = 0;
+}
+
+/* 1 while runs left behind are being ended. */
+static int runs_tick(int64_t mono) {
+    if (runs_state == RUNS_OVER) return 0;
+    if (runs_looked && mono - runs_looked < FOLLOW_LOOK_MS) return 1;
+    if (!runs_looked) runs_since = mono;
+    runs_looked = mono;
+    if (runs_state == RUNS_LOOK) {
+        LogFile now;
+        runs_find();
+        if (runs_n) {
+            /* Where the folder is closed to this user, nothing tells of anybody else's: what goes on there is taken for the run's.
+             * A file cut short by a restart of the phone is written no more. */
+            int here = newest_log(&now), writes = here && log_file_open(now.path) && now.at >= phone_started(), its = 0;
+            /* Between two files of one recording there is a moment without one being written. */
+            if (here && !writes && time(NULL) - now.at < CLOSED_S && mono - runs_since < FOLLOW_HOLD_MS) return 1;
+            for (int i = 0; writes && i < runs_n; i++) its |= run_records(&runs[i].left, &now);
+            if (writes && !its) {
+                note("%s: somebody else's recording after one left behind", "logger", 0, 0);
+                for (int i = 0; i < runs_n; i++) run_unchoose(&runs[i].left.order);
+            } else if (runs_end(its ? &now : NULL) == 0) {
+                note(its ? "%s: a recording left behind is stopped" : "%s: a run left behind is ended", "logger", 0, 0);
+                runs_let_go();
+                runs_state = RUNS_END;
+                runs_since = mono;
+                return 1;
+            }
+            runs_let_go();
+        }
+    } else {
+        struct pollfd pf = {runs_done, POLLIN, 0};
+        int r = poll(&pf, 1, 0);
+        if (r == 0 || (r < 0 && errno == EINTR)) {
+            if (mono - runs_since < RUNS_END_MS) return 1;
+            note("%s: it takes too long, left at that", "logger", 0, 0);
+            kill(runs_by, SIGKILL);
+        }
+        close(runs_done);
+        runs_done = -1;
+    }
+    runs_state = RUNS_OVER;
+    follow_since = mono;
+    if (order_left && !follow_nr && !strcmp(logger_app, QUIET_APP) && quiet_kept()) order_left->quiet = QUIET_KEPT;
+    return 0;
+}
+
 /* When a recording already going on was joined. One that ends this soon after was being stopped before: the guard of the
  * last helper does so in its own time. It counts as none found, not as one stopped by hand. */
 #define FOLLOW_ENDING_MS 20000
 static int64_t follow_joined = 0;
 
+/* The phone has said that it is being shut down: its processes, the logger's app among them, go on for some seconds. */
+#define DOWN_LOOK_MS 500
+static int phone_goes(int64_t mono) {
+    static int before = -1, goes = 0;
+    static int64_t looked = 0;
+    if (goes || (looked && mono - looked < DOWN_LOOK_MS)) return goes;
+    looked = mono;
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("sys.shutdown.requested", v);
+    /* Said before this helper began, it means nothing here. */
+    if (before < 0) before = v[0] != 0;
+    if (before || !v[0]) return 0;
+    goes = 1;
+    guard_tell(GUARD_DOWN);
+    note("%s: stopped, the phone is being shut down", "logger", 0, 0);
+    return 1;
+}
+
 static void follow_tick(void) {
     int64_t mono = mono_ms();
     LogFile found;
+    if (phone_goes(mono)) return;
+    run_save();
+    if (logger_app && runs_tick(mono)) return;
     bridge_pump(mono);
     if (pls_wanted) { pls_tick(mono); return; }
     if (quiet_state != QUIET_NOT) { quiet_go_on(mono); return; }
@@ -7445,6 +7876,74 @@ static int await_ask(int out, const char *line) {
     return await_tell(out, !pls_wanted);
 }
 
+/* ── The log in pieces ────────────────────────────────────────────────────
+ * Where the logger's folder is closed to this user and another program hands out copies of it, the app lays down what is new
+ * in each copy as a file of its own in -pieces <folder>/active: "<number>[n]-<when it was copied, wall ms>.piece", whole as
+ * soon as it has that name, "n" where another of the logger's files begins. The records' ages are counted from the copy. So
+ * there is no logger to start or to choose a filter for here, and the pieces are read when the app asks for the state, which
+ * tells the level of the raw stream ("raw"): the first records are to be in it too. The app deletes what has been read
+ * ("piece"). A long piece is read 8 MB at a time, "left" telling that there is more: its raw stream, twice as long, would not
+ * all fit into the ring. */
+static int next_piece(LogFile *out, int64_t *number, int *anew, int64_t *copied) {
+    DIR *dir = NULL;
+    *number = 0;
+    if (snprintf(out->folder, sizeof out->folder, "%s/active", follow_dirs[0]) < (int)sizeof out->folder) dir = opendir(out->folder);
+    for (struct dirent *e; dir && (e = readdir(dir)); ) {
+        char *end;
+        long long n = strtoll(e->d_name, &end, 10), at;
+        int first = *end == 'n';
+        if (n <= piece_read || (*number && n > *number) || end[first] != '-') continue;
+        at = strtoll(end + first + 1, &end, 10);
+        if (strcmp(end, ".piece") != 0 || snprintf(out->path, sizeof out->path, "%s/%s", out->folder, e->d_name) >= (int)sizeof out->path) continue;
+        *number = n;
+        *anew = first;
+        *copied = at;
+    }
+    if (dir) closedir(dir);
+    return *number > 0;
+}
+
+static void pieces_read(const char *line) {
+    static int64_t number = 0;      /* of the piece being read, 0 none */
+    if (!strstr(line, "\"cmd\":\"state\"")) return;
+    int64_t raw = number_after(line, "\"raw\"", 0), copied = 0;
+    if (raw > 0) {
+        pthread_mutex_lock(&lock);
+        stream_set(raw >= 2 ? 2 : 1);
+        pthread_mutex_unlock(&lock);
+        stream_asked = mono_ms();
+    }
+    pieces_left = 0;
+    for (;;) {
+        if (!number) {
+            LogFile found = {0};
+            int anew = 0;
+            if (!next_piece(&found, &number, &anew, &copied)) break;
+            int fd = open(found.path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) { piece_read = number; number = 0; continue; }
+            copied_at = copied > 0 ? mono_ms() - (wall_ms() - copied) : 0;
+            file_fd = fd;
+            file_at = 0;
+            file_now = found;
+            follow_dir = file_now.folder;
+            /* A block goes on from one piece into the next. */
+            if (anew || follow_state != FOLLOW_READ) { pack_len = 0; in_blocks = 0; }
+            if (follow_state != FOLLOW_READ) look_begin();
+            if (!hw_name[0]) read_names(fd);
+            mode = "file";
+            follow_state = FOLLOW_READ;
+            log_ready = 1;
+        }
+        if (read_file() >= READ_MOST) { pieces_left = 1; break; }
+        close(file_fd);
+        file_fd = -1;
+        piece_read = number;
+        number = 0;
+    }
+    layout_tick(mono_ms());
+    agent = last_data >= 0 && mono_ms() - last_data < FLOWS_MS && records_seen();
+}
+
 static int follow_main(void) {
     /* Whatever a child prints must not get among the answers. */
     int in = fcntl(0, F_DUPFD_CLOEXEC, 3), out = fcntl(1, F_DUPFD_CLOEXEC, 3), null = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -7457,6 +7956,7 @@ static int follow_main(void) {
     if (!pack) return 3;
     if (pipe2(am_said, O_CLOEXEC | O_NONBLOCK) != 0) am_said[0] = am_said[1] = -1;
     redirect_paths();
+    read_boot();
     start_guard();
     filter_auto_clean();
     bridge_paths();
@@ -7466,23 +7966,22 @@ static int follow_main(void) {
     int64_t last_request = mono_ms();
     follow_since = rate_mark_at = last_request;
     follow_nr = nr_modem();
-    if (order_left && !follow_nr && logger_app && !strcmp(logger_app, QUIET_APP) && quiet_kept()) order_left->quiet = QUIET_KEPT;
     while (!quit) {
         struct pollfd pf[2] = {{in, POLLIN, 0}, {pls_events, POLLIN, 0}};   /* a negative one is passed over */
         /* The filter is to be given before the daemon's second look, and a file read as soon as it is there. */
         int64_t asked = pls_wanted && pls_phase == 1 ? mono_ms() - pls_at : 0;
         int close_look = (pls_giving != GIVE_NOTHING && pls_giving != GIVE_DONE) || (asked > PLS_DUE_MS && asked < PLS_DUE_MS + 2000);
-        int pause = close_look ? 20 : 100;
+        int pause = pieces ? 1000 : close_look ? 20 : 100;
         if (await_until && await_until - mono_ms() < pause) pause = await_until > mono_ms() ? (int)(await_until - mono_ms()) : 0;
         int ready = poll(pf, 2, pause);
         if (ready < 0 && errno != EINTR) break;
         pls_read_events();
-        follow_tick();
+        if (!pieces) follow_tick();
         if (await_tell(out, 0) < 0) break;
         read_am();
         int64_t mono = mono_ms();
         if (mono - last_request > IDLE_MS) break;
-        agent = last_data >= 0 && mono - last_data < FOLLOW_FLOWS_MS && !file_ended && records_seen();
+        agent = last_data >= 0 && mono - last_data < FLOWS_MS && !file_ended && records_seen();
         if (stream_level && mono - stream_asked > STREAM_IDLE_MS) {
             pthread_mutex_lock(&lock);
             stream_set(0);
@@ -7506,6 +8005,7 @@ static int follow_main(void) {
             line[len] = 0;
             last_request = mono_ms();
             static const char too_long[] = "{\"ok\":false,\"error\":\"request too long\"}\n", root[] = "{\"ok\":false,\"error\":\"not without root\"}\n";
+            if (pieces && !over) pieces_read(line);
             failed = await_tell(out, 1) < 0
                 || (over ? write_all(out, too_long, sizeof too_long - 1) : strstr(line, "\"cmd\":\"await\"") ? await_ask(out, line) : needs_root(line) ? write_all(out, root, sizeof root - 1) : strstr(line, "\"cmd\":\"layout\"") ? write_layout(out)
                       : strstr(line, "\"cmd\":\"database\"") ? write_database(out)
@@ -7523,18 +8023,44 @@ static int follow_main(void) {
     return 0;   /* the guard sees the pipe close and stops the logger */
 }
 
+/* -end: what other helpers left behind is ended and nothing begun, for an app that does not read the log (any more). Says what it
+ * did. */
+static int runs_main(void) {
+    signal(SIGCHLD, SIG_IGN);
+    redirect_paths();
+    read_boot();
+    while (!quit && logger_app && runs_tick(mono_ms())) usleep(100000);
+    /* The app's copy of a closed folder, which a helper removes as it begins; one at work may be reading its own there. */
+    if (runs_ended && !runs_held) {
+        bridge_paths();
+        bridge_cleanup();
+        filter_auto_clean();
+    }
+    if (start_note[0]) printf("%s\n", start_note);
+    return 0;
+}
+
 #endif
 
 static void on_signal(int sig) { (void)sig; quit = 1; }
 
 int main(int argc, char **argv) {
     long app_uid = -1;
+    int runs_only = 0;
     const char *name = "efira_mtk";
     for (int i = 1; i + 1 < argc; i++) {
         if (!strcmp(argv[i], "-uid")) app_uid = strtol(argv[i + 1], NULL, 10);
         else if (!strcmp(argv[i], "-name")) name = argv[i + 1];
         else if (!strcmp(argv[i], "-filter")) filter_name = argv[i + 1];
         else if (!strcmp(argv[i], "-follow")) { if (follow_dir_count < MAX_FOLDERS) follow_dirs[follow_dir_count++] = argv[i + 1]; }
+        else if (!strcmp(argv[i], "-gone")) gone_to = argv[i + 1];
+        else if (!strcmp(argv[i], "-pieces")) {
+            pieces = 1;
+            filter_state = "unable";
+            logger_app = NULL;
+            follow_dirs[0] = argv[i + 1];
+            follow_dir_count = 1;
+        }
         else if (!strcmp(argv[i], "-logger")) logger_app = strcmp(argv[i + 1], "none") ? argv[i + 1] : NULL;
         else if (!strcmp(argv[i], "-public")) logger_public = argv[i + 1];
         else if (!strcmp(argv[i], "-lends")) logger_lends = argv[i + 1];
@@ -7550,6 +8076,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "-asks")) logger_asks = 1;
         else if (!strcmp(argv[i], "-no-choice")) logger_fixed = 1;
         else if (!strcmp(argv[i], "-closed")) force_closed = 1;
+        else if (!strcmp(argv[i], "-end")) runs_only = 1;
     }
     if (follow_dir_count) follow_dir = follow_dirs[0];
     if (app_uid < 0 && !follow_dir) { fprintf(stderr, "usage: %s -uid <app uid> [-name <socket>] | -follow <folder> …\n", argv[0]); return 2; }
@@ -7570,7 +8097,7 @@ int main(int argc, char **argv) {
         signal(SIGINT, on_signal);
         signal(SIGHUP, on_signal);
         signal(SIGPIPE, SIG_IGN);
-        return follow_main();
+        return runs_only ? runs_main() : follow_main();
     }
 #endif
 

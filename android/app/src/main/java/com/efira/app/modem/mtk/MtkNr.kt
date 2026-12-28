@@ -240,19 +240,31 @@ object MtkNr {
         return counted?.takeIf { it >= mbps * 0.97 && it <= mbps * 3 + 1 }?.coerceAtLeast(mbps) ?: bler?.takeIf { it < 100 }?.let { mbps / (1 - it / 100) } ?: mbps
     }
 
-    /** "NL1 CSI Report": carrier, wideband CQI and rank per report. */
-    class Csi(val carrier: Int, val cqi: Int?, val rank: Int?)
+    /** "NL1 CSI Report": carrier, wideband CQI, rank and precoder per report. */
+    class Csi(val carrier: Int, val cqi: Int?, val rank: Int?, val pmi: com.efira.app.modem.NrPmi? = null)
 
     fun csi(body: ByteArray): List<Csi> {
         val r = read(CSI, body) ?: return emptyList()
         val list = r.records.ifEmpty { listOf(r.once) }
         return list.map { one ->
+            val rank = one["RI Value"]?.toInt()?.takeIf { (one["RI Valid"] ?: 1L) == 1L && it in 0..7 }?.plus(1)
             Csi(
                 carrier = (one["Carrier Index"] ?: r.once["Carrier Index"] ?: 0L).toInt(),
                 cqi = one["WB CQI0 Value"]?.toInt()?.takeIf { (one["WB CQI0 Valid"] ?: 1L) == 1L && it in 1..15 },
-                rank = one["RI Value"]?.toInt()?.takeIf { (one["RI Valid"] ?: 1L) == 1L && it in 0..7 }?.plus(1),
+                rank = rank,
+                pmi = precoder(one, rank),
             )
         }
+    }
+
+    /** The precoder of a report ([one]) of [rank]. A part a panel has no use for (i1,2 of a single row, i1,3 of rank 1) is not valid. */
+    private fun precoder(one: Map<String, Long>, rank: Int?): com.efira.app.modem.NrPmi? {
+        fun told(name: String): Int? = one["$name Value"]?.toInt()?.takeIf { one["$name Valid"] == 1L }
+        val i11 = told("WB PMI i1_1") ?: return null
+        return com.efira.app.modem.NrPmi(
+            rank ?: return null, told("CRI"), one["Report Id"]?.toInt(), told("WB PMI i2") ?: return null,
+            listOf(i11, told("WB PMI i1_2") ?: 0, told("WB PMI i1_3") ?: 0), i11Bits = 4,
+        )
     }
 
     /** "NL1 UL Throughput" of a carrier: BLER (%), rate of all blocks sent (Mbit/s) and their count. */
@@ -605,8 +617,15 @@ object MtkNr {
         /** Relative MAC CE TA steps (TS 38.213 §4.2: T_A - 31) on MCG TAG 0 when L1 timing updates (0x9506) are absent. */
         private var macTaDelta = 0
 
-        /** Power headroom per UL carrier, dB, with its time. */
+        /** Power headroom per UL carrier, dB, with its time: the reports made from a PUSCH the carrier sent. */
         private val headroom = HashMap<Int, Pair<Int, Long>>()
+
+        /**
+         * The same for reports made without a PUSCH, from the reference format (TS 38.213 7.7.1): it counts no resource
+         * blocks and no power reduction, so under load it is over 20 dB above the carrier's real one. With two UL
+         * carriers each report has one of each kind, and the carriers take turns.
+         */
+        private val referenceHeadroom = HashMap<Int, Pair<Int, Long>>()
 
         private val drx = MtkDebug.Drx()
 
@@ -631,6 +650,7 @@ object MtkNr {
                     endc = state == ENDC_ADDED || state == ENDC_SUSPENDED
                     if (rrc != CONNECTED) {
                         headroom.clear()
+                        referenceHeadroom.clear()
                         drx.clear()
                     }
                     if (rrc == null || rrc == IDLE) {
@@ -653,7 +673,11 @@ object MtkNr {
                     if (cg == 0 && tag == 0 && ta != null) macTaDelta += ta - 31
                 }
                 NR_DRX -> drx.on(r.once, at, clock)
-                NR_HEADROOM -> r.signedOnce["TX power headroom"]?.toInt()?.takeIf { it in -40..60 }?.let { headroom[r.once["UL Cc Index"]?.toInt() ?: 0] = it to at }
+                NR_HEADROOM -> r.signedOnce["TX power headroom"]?.toInt()?.takeIf { it in -40..60 }?.let { db ->
+                    // The time is the PUSCH's; a report from the reference format has zeros there.
+                    val sent = HEADROOM_TIME.any { r.once[it] != 0L }
+                    (if (sent) headroom else referenceHeadroom)[r.once["UL Cc Index"]?.toInt() ?: 0] = db to at
+                }
                 // "No cell" reports are skipped for the master group, as for LTE (MtkLte.identityOf); for the secondary
                 // one it is the group's release.
                 NR_SERVING_EVENT -> nrIdentity(body)?.let { told ->
@@ -672,13 +696,18 @@ object MtkNr {
         /** PCell timing advance in network units: steps of 16 T_s at 15 kHz, half that at 30 kHz … */
         fun advance(scsKhz: Int?): Int? = advance[0]?.let { (it * ((scsKhz ?: 15) / 15) / 16).toInt() }?.takeIf { it in 0..4095 }
 
-        /** Headroom of a UL carrier reported within the last seconds before [now], dB. */
-        fun headroom(carrier: Int, now: Long): Int? = headroom[carrier]?.takeIf { now - it.second <= HEADROOM_FRESH_MS }?.first
+        /**
+         * Headroom of a UL carrier reported within the last seconds before [now], dB: from its own PUSCH, else, on a
+         * carrier that sent none all that time, from the reference format.
+         */
+        fun headroom(carrier: Int, now: Long): Int? =
+            listOf(headroom, referenceHeadroom).firstNotNullOfOrNull { kind -> kind[carrier]?.takeIf { now - it.second <= HEADROOM_FRESH_MS }?.first }
 
         companion object {
             /** Events handled by [on]. */
             val CODES = listOf(NR_RRC_STATE, NR_TIMING, NR_MAC_TA, NR_HEADROOM, NR_DRX, NR_SERVING_EVENT, NR_SCG_FAILURE, LTE_RRC_STATE)
             private const val HEADROOM_FRESH_MS = 5_000L
+            private val HEADROOM_TIME = listOf("SFN", "Subframe", "Slot index")
             private const val IDLE = "IDLE"
             private const val CONNECTED = "CONNECTED"
 
@@ -918,7 +947,7 @@ object MtkNr {
             PDSCH -> pdsch(r.body)?.let { pdsch[it.carrier] = it; period(r, it.carrier, periods, seconds) }
             CSI -> csi(r.body).forEach { one ->
                 val prev = csi[one.carrier]
-                csi[one.carrier] = Csi(one.carrier, one.cqi ?: prev?.cqi, one.rank ?: prev?.rank)
+                csi[one.carrier] = Csi(one.carrier, one.cqi ?: prev?.cqi, one.rank ?: prev?.rank, one.pmi ?: prev?.pmi)
             }
             UL -> ul(r.body)?.let { ul[it.carrier] = it; period(r, it.carrier, periods, seconds) }
             NR_PUSCH_STATS -> puschStats(r.body)?.let { puschStats[it.carrier] = it }
@@ -975,6 +1004,7 @@ object MtkNr {
             set?.ulMiddle?.let { o.put("ul_arfcn", it) }
             csi[index]?.cqi?.let { o.put("cqi", it) }
             csi[index]?.rank?.let { o.put("ri", it) }
+            csi[index]?.pmi?.let { o.put("pmi", com.efira.app.modem.qc.json(it)) }
             val phy = pdsch[index]
             // "mbps" counts passed blocks (as the MAC does), "mbps_sched" every scheduled block (as the PHY).
             phy?.mbps?.let { o.put("mbps", it).put("mbps_sched", phy.sentMbps ?: it).put("tb", phy.blocks ?: 1) }

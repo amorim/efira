@@ -74,6 +74,53 @@ class LinkHoldTest {
         assertEquals(13.6, pcell.ulSrs!!, 0.0)
     }
 
+    /** Grants with their MCS and a power, but no blocks: a Shannon whose transmission records are not read. */
+    private fun granted(pci: Int = 695, grants: Double = 400.0) = nr(pci = pci, power = 19.0).copy(ulMcs = 27.0, ulGrants = grants)
+
+    @Test
+    fun anUplinkWhoseBlocksAreNotCountedHasNoPhyRateInSilenceToo() {
+        val hold = LinkHold()
+        var held: LinkHeld? = null
+        fun read(vararg carriers: DiagNrCarrier): DiagStats {
+            val reading = snapshot(*carriers, apart = false)
+            held = hold.on(reading) ?: held
+            return shown(reading, held)
+        }
+        // Quiet from the start: nothing says the rate is unknown.
+        assertEquals(0.0, read(nr(pucch = -6.0)).nrPhyUpShown!!, 0.0)
+        read(granted())
+        // Sending, quiet, and on the next cell before its first grant: unknown all along, never 0 between.
+        for (carrier in listOf(granted(), granted(grants = 3.0), nr(power = 19.0), nr(pucch = -6.0), nr(pci = 12, pucch = -6.0), granted(pci = 12), nr(pci = 12))) {
+            val diag = read(carrier)
+            assertNull(diag.nrPhyUpShown)
+            assertNull(diag.nr.single().ulPhyMbps)
+        }
+        // The grants are counted: 0 in silence.
+        assertEquals(0.0, read(nr(pci = 12)).nr.single().ulGrants!!, 0.0)
+        // A first block counted: the rate is known from here on.
+        assertEquals(30.0, read(nr(pci = 12, power = 19.0, rbs = 100.0, mbps = 30.0, grants = 90.0)).nrPhyUpShown!!, 0.0)
+        assertEquals(0.0, read(nr(pci = 12)).nrPhyUpShown!!, 0.0)
+    }
+
+    @Test
+    fun aCountedUplinkReadsZeroInEveryQuietSecond() {
+        val hold = LinkHold()
+        var held: LinkHeld? = null
+        fun rate(vararg carriers: DiagNrCarrier): Double? {
+            val reading = snapshot(*carriers, apart = false)
+            held = hold.on(reading) ?: held
+            return shown(reading, held).nrPhyUpShown
+        }
+        // A reading that ends between the first grant and its transmission is no sign of a modem that counts none.
+        assertEquals(0.0, rate(granted(grants = 1.0))!!, 0.0)
+        assertEquals(12.0, rate(nr(power = 19.0, rbs = 50.0, mbps = 12.0, grants = 40.0))!!, 0.0)
+        // Silence, and the same boundary again later, on this cell and the next.
+        for (carrier in listOf(nr(), granted(grants = 1.0), nr(pucch = -6.0), granted(grants = 1.0), granted(grants = 2.0), nr(pci = 12), granted(pci = 12, grants = 1.0)))
+            assertEquals(0.0, rate(carrier)!!, 0.0)
+        // No log at all: unknown, not 0.
+        assertNull(DiagStats(1000, emptyList(), listOf(nr()), stalled = true).nrPhyUpShown)
+    }
+
     @Test
     fun anScellThatWasThePcellHasNoUplinkOfItsOwn() {
         val hold = LinkHold()

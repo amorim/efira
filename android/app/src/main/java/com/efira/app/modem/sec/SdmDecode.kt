@@ -5,6 +5,7 @@ import com.efira.app.modem.CellRole
 import com.efira.app.modem.CsiRsSinr
 import com.efira.app.modem.GsmRr
 import com.efira.app.modem.NetworkMode
+import com.efira.app.modem.NrPmi
 import com.efira.app.modem.RadioCell
 import com.efira.app.modem.RadioSnapshot
 import com.efira.app.modem.Rat
@@ -35,6 +36,7 @@ import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.qc.RachAttemptEnd
 import com.efira.app.modem.qc.RachConfig
 import com.efira.app.modem.qc.RachTrigger
+import com.efira.app.modem.qc.WcdmaCellMeas
 import kotlin.math.roundToInt
 
 /**
@@ -73,6 +75,8 @@ object SdmDecode {
     private const val HSPA_TRCH = 0x0E
     private const val HSPA_RF = 0x10
     private const val HSPA_POWER_CONTROL = 0x13
+    /** How old [HSPA_POWER_CONTROL] may be on a dedicated channel: as the HSDPA statistics. */
+    private const val DEDICATED_MS = 600
     private const val HSPA_OLPC = 0x14
     private const val HSPA_HSDPA = 0x15
     private const val HSPA_CELLS = 0x17
@@ -80,6 +84,8 @@ object SdmDecode {
     private const val HSPA_RESELECTION = 0x1C
     private const val HSPA_INTERFREQ = 0x1D
     private const val HSPA_RRC = 0x20
+    /** CELL_DCH in [HSPA_RRC]. */
+    private const val RRC_DCH = 1
     private const val HSPA_RACH = 0x28
     private const val HSPA_DPCH = 0x29
     private const val HSPA_UL_POWER = 0x2A
@@ -1421,7 +1427,8 @@ object SdmDecode {
         if (rat == RAT_WCDMA || rat == RAT_HSDPA) {
             // This RF item layout is from interface version 5 on; earlier ones had no PSC.
             val rf = item(HSPA, HSPA_RF)?.takeIf { rfWithPsc(icd) }
-            val carrier = umtsCarrier(raw.items, icd)
+            val carriers = umtsCarriers(raw.items, icd)
+            val carrier = carriers?.primary
             // The receiver's own items (radio 0) belong to this SIM while the RF item names its carrier, or while it alone
             // has a 3G connection: in a connection's gaps the RF item reports the other SIM's carrier (seen on a
             // Tensor G5, for part of the seconds on a dedicated channel) while the statistics stay this SIM's.
@@ -1434,7 +1441,7 @@ object SdmDecode {
             val rlcAm = raw.items[SdmRaw.key(HSPA, HSPA_RLC_AM)]?.takeIf { it.ageMs <= 1_000 }
                 ?.let { rlcAmChange(state, raw.slot, at - it.ageMs, Bytes(it.bytes)) }
             val hspa = UmtsHspa(recent(hsdpa, 600), recent(raw.items[SdmRaw.key(HSPA, HSPA_HSUPA)], 2_200), rlc?.let { Bytes(it.bytes) }, rlcAm, rlcItem != null)
-            return wcdma(raw, carrier, umtsConnected(raw.items), rf, item(HSPA, HSPA_NETWORK, fresh = false),
+            return wcdma(raw, carriers, umtsConnected(raw.items), rf, item(HSPA, HSPA_NETWORK, fresh = false),
                 raw.items[umtsHeardKey]?.let { Bytes(it.bytes) }, { command, fresh -> item(HSPA, command, fresh) }, shared, hspa, item(SCHEDULED, HSPA_TPC_SECOND))
         }
         // CDMA2000 has no technology code of its own: its fresh items decide, unless LTE's cells are fresh too.
@@ -1585,9 +1592,13 @@ object SdmDecode {
         var nrLegs: List<NrLeg> = emptyList()
         val serving = item(LTE, CELL_INFO)?.let { cellInfo(it, icd) }
         val rawCarriers = item(LTE, CA_INFO)?.let { caInfo(it, icd) }
-        val carriers = if (rawCarriers == null || peerScells.isEmpty()) rawCarriers else {
-            rawCarriers.take(1) + rawCarriers.drop(1).filterNot { c ->
-                !c.activated && c.rsrp == null && c.rsrq == null && c.rssi == null && c.sinr == null && (c.earfcn to c.pci) in peerScells
+        val carriers = rawCarriers?.let { listed ->
+            // For some 0.2 s after a handover or an SCell's addition the modem may still list an SCell on the PCell's
+            // channel, by either record of the PCell: no such SCell can be.
+            val primary = setOf(listed.first().earfcn, serving?.earfcn)
+            listed.take(1) + listed.drop(1).filterNot { c ->
+                c.earfcn in primary ||
+                    !c.activated && c.rsrp == null && c.rsrq == null && c.rssi == null && c.sinr == null && (c.earfcn to c.pci) in peerScells
             }
         }
         val quality = item(LTE, CHANNEL_QUALITY)?.let { channelQuality(it, icd) }.orEmpty()
@@ -1978,25 +1989,41 @@ object SdmDecode {
      */
     val imsCodecKey: Int = SdmRaw.key(0x86, 0x01)
 
+    /** A SIM's 3G carriers (downlink UARFCN): the serving cell's and, with DC-HSDPA, the secondary HS-DSCH cell's. */
+    class UmtsCarriers(val primary: Int, val secondary: Int? = null)
+
+    /** The 3G carrier (downlink UARFCN) of [items]' SIM; null off 3G. With DC-HSDPA the primary one. */
+    fun umtsCarrier(items: Map<Int, SdmItem>, icd: Int = 900): Int? = umtsCarriers(items, icd)?.primary
+
     /**
-     * The 3G carrier (downlink UARFCN) of [items]' SIM; null off 3G. From the basic info's downlink frequency in Hz
-     * at 3 (the uplink word holds the uplink UARFCN × 100 000). While searching for a network the modem also reports
-     * 3G here, the frequency changing every second; [wcdma] decides whether it camps. For bands that number one
-     * frequency differently (1 and 4…) the RF item's own number wins. With DC-HSDPA the frequency is the midpoint of
-     * the two carriers, off the 200 kHz raster: then the carrier paired with the uplink is taken, as is the RF item's
-     * (within 2.5 MHz).
+     * The 3G carriers of [items]' SIM; null off 3G. From the basic info: the downlink frequency in Hz at 3, the uplink
+     * UARFCN × 100 000 at 7. While searching for a network the modem also reports 3G here, the frequency changing every
+     * second; [wcdma] decides whether it camps. For bands that number one frequency differently (1 and 4…) the RF item's
+     * own number wins.
+     *
+     * With DC-HSDPA the frequency is the midpoint of the two carriers, 2.5 MHz off either, and the uplink word is paired
+     * with the secondary one; the RF item names the primary. The other carrier lies as far
+     * beyond the midpoint.
      */
-    fun umtsCarrier(items: Map<Int, SdmItem>, icd: Int = 900): Int? {
+    fun umtsCarriers(items: Map<Int, SdmItem>, icd: Int = 900): UmtsCarriers? {
         val basic = items[SdmRaw.key(COMMON, BASIC_INFO)]?.takeIf { it.ageMs <= FRESH_MS }?.let { Bytes(it.bytes) } ?: return null
         if (technology(basic) != RAT_WCDMA && technology(basic) != RAT_HSDPA) return null
         val mhz = (basic.u32(3).toLong() and 0xFFFFFFFFL) / 1_000_000.0
+        /** From [uarfcn] to the reported frequency, MHz. */
+        fun off(uarfcn: Int): Double? = com.efira.app.modem.qc.wcdmaDownlinkMhz(uarfcn)?.let { mhz - it }
+        fun on(uarfcn: Int) = off(uarfcn)?.let { Math.abs(it) < 0.05 } == true
+        fun beside(uarfcn: Int) = off(uarfcn)?.let { Math.abs(it) in 0.05..2.6 } == true
+        /** The carrier on the other side of the midpoint: twice the distance, five channels per MHz. */
+        fun across(uarfcn: Int) = uarfcn + Math.round(10 * off(uarfcn)!!).toInt()
+        val rf = items[SdmRaw.key(HSPA, HSPA_RF)]?.takeIf { it.ageMs <= FRESH_MS && rfWithPsc(icd) }?.let { Bytes(it.bytes).u16(0) }
+        if (rf != null && on(rf)) return UmtsCarriers(rf)
+        val paired = com.efira.app.modem.qc.wcdmaDownlinkForUplink(((basic.u32(7).toLong() and 0xFFFFFFFFL) / 100_000).toInt())
         val onRaster = Math.abs(mhz * 5 - Math.round(mhz * 5)) < 0.05
-        val near = if (onRaster) 0.05 else 2.6
-        fun near(uarfcn: Int) = com.efira.app.modem.qc.wcdmaDownlinkMhz(uarfcn)?.let { Math.abs(it - mhz) < near } == true
-        val rf = items[SdmRaw.key(HSPA, HSPA_RF)]?.takeIf { it.ageMs <= FRESH_MS && rfWithPsc(icd) }?.let { Bytes(it.bytes) }
-        rf?.u16(0)?.takeIf(::near)?.let { return it }
-        if (!onRaster) com.efira.app.modem.qc.wcdmaDownlinkForUplink(((basic.u32(7).toLong() and 0xFFFFFFFFL) / 100_000).toInt())?.takeIf(::near)?.let { return it }
-        return com.efira.app.modem.qc.wcdmaUarfcnForMhz(mhz)
+        if (!onRaster || paired != null && beside(paired)) {
+            if (rf != null && beside(rf)) return UmtsCarriers(rf, across(rf))
+            if (paired != null && beside(paired)) return UmtsCarriers(across(paired), paired)
+        }
+        return com.efira.app.modem.qc.wcdmaUarfcnForMhz(mhz)?.let { UmtsCarriers(it) }
     }
 
     /**
@@ -2004,10 +2031,18 @@ object SdmDecode {
      * from the RRC connection request or a cell update, 4 with a radio bearer; back to 2 on release), 5 while the
      * other SIM's connection holds the radio, 0 and 1 briefly in between. Seen on a Tensor G5; it stays 2 while
      * searching for a network.
+     *
+     * It may also say 2 for seconds on a dedicated channel, HSDPA going on. So CELL_DCH in the RRC item (0x20) counts
+     * too while the SIM's own power control commands (0x13, every 10 ms on a dedicated channel) keep coming: alone the RRC
+     * item, sent on a change, can say CELL_DCH for minutes after the release. The uplink power (0x2A) would not do: it
+     * comes with a random access too.
      */
     fun umtsConnected(items: Map<Int, SdmItem>): Boolean {
         val basic = items[SdmRaw.key(COMMON, BASIC_INFO)]?.takeIf { it.ageMs <= FRESH_MS }?.let { Bytes(it.bytes) } ?: return false
-        return (technology(basic) == RAT_WCDMA || technology(basic) == RAT_HSDPA) && basic.u8(1) in 3..4
+        if (technology(basic) != RAT_WCDMA && technology(basic) != RAT_HSDPA) return false
+        if (basic.u8(1) in 3..4) return true
+        val dedicated = items[SdmRaw.key(HSPA, HSPA_RRC)]?.let { Bytes(it.bytes).u8(0) } == RRC_DCH
+        return dedicated && items[SdmRaw.key(HSPA, HSPA_POWER_CONTROL)]?.let { it.ageMs <= DEDICATED_MS } == true
     }
 
     /**
@@ -2017,7 +2052,7 @@ object SdmDecode {
     private fun rfWithPsc(icd: Int): Boolean = icd == 0 || icd >= 500
 
     /**
-     * A SIM on 3G (basic info RAT 0x12 WCDMA, 0x14 HSDPA): its serving cell on [uarfcn] ([umtsCarrier]) while the SIM
+     * A SIM on 3G (basic info RAT 0x12 WCDMA, 0x14 HSDPA): its serving cell on [carriers]' primary while the SIM
      * camps there, that is while [connected], while RRC's network item names the carrier, or once the SIM has heard
      * its own network's MIB on it ([heard], [UmtsBroadcast]); otherwise it is searching: no service. From a Tensor G5
      * log:
@@ -2029,13 +2064,15 @@ object SdmDecode {
      *   carriers, a second or two each. For the other SIM's turn, [serving] ("UL1 Serving Cell Measurement Info", per
      *   SIM): PSC, RSCP, ΔRSCP, Ec/No in whole dB, DRX cycle; RSSI is RSCP − Ec/No.
      * - Neighbours: at most [UMTS_ROWS] − 1, best Ec/No first.
-     * - The modem's measurements ([umtsStats]).
+     * - The modem's measurements ([umtsStats]). With DC-HSDPA the serving cell is carrier 0 with the levels above and
+     *   carrier 1 has its channel only: no item gives the secondary cell's PSC or levels.
      */
     private fun wcdma(
-        raw: SdmSimRaw, uarfcn: Int?, connected: Boolean, rf: Bytes?, network: Bytes?, heard: Bytes?,
+        raw: SdmSimRaw, carriers: UmtsCarriers?, connected: Boolean, rf: Bytes?, network: Bytes?, heard: Bytes?,
         item: (command: Int, fresh: Boolean) -> Bytes?, shared: Boolean, hspa: UmtsHspa = UmtsHspa(null, null),
         tpcSum: Bytes? = null,
     ): SimRadio? {
+        val uarfcn = carriers?.primary
         val camped = uarfcn != null && (connected || heard?.let { it.u8(0) and 1 != 0 } == true || network?.u16(2) == uarfcn)
         if (!camped || uarfcn == null) return if (raw.known) SimRadio(raw.subscriptionId, raw.slot, raw.carrier, NetworkMode.NONE, emptyList(), null) else null
         val measured = rf?.takeIf { it.u16(0) == uarfcn }
@@ -2075,7 +2112,13 @@ object SdmDecode {
             ?.let { Bytes(it.bytes).u32(31) }?.takeIf { it in -60..40 }?.toDouble()
         val speechDown = item(HSPA_VOCODER_RX, true)?.takeIf { connected }?.let { umtsSpeech(it, sent = false) }
         val speechUp = item(HSPA_VOCODER_TX, true)?.takeIf { connected }?.let { umtsSpeech(it, sent = true) }
-        val stats = umtsStats(txPower, connected, item, shared, hspa, psc, speechDown?.frame, speechUp?.frame, tpcSum)
+        val stats = umtsStats(txPower, connected, item, shared, hspa, psc, speechDown?.frame, speechUp?.frame, tpcSum)?.let {
+            if (it.hsdpa?.dualCarrier != true) return@let it
+            it.copy(cells = listOfNotNull(
+                WcdmaCellMeas(uarfcn, psc, cell.rsrp, cell.rsrq, set = 0),
+                carriers.secondary?.let { other -> WcdmaCellMeas(other, null, null, null, set = 1) },
+            ))
+        }
         val codecs = if (speechDown != null || speechUp != null) com.efira.app.modem.SpeechCodecs(speechDown?.codec, speechUp?.codec) else null
         val diag = if (stats != null || codecs != null) DiagStats(windowMs = 1000, carriers = emptyList(), wcdma = stats, speech = codecs) else null
         return SimRadio(raw.subscriptionId, raw.slot, raw.carrier, NetworkMode.WCDMA, listOf(cell) + around, diag)
@@ -2268,7 +2311,7 @@ object SdmDecode {
      */
     internal fun umtsRrcState(p: Bytes, connected: Boolean): String? = when (p.u8(0)) {
         0 -> if (connected) "CONNECTING" else "IDLE"
-        1 -> "CELL_DCH".takeIf { connected }
+        RRC_DCH -> "CELL_DCH".takeIf { connected }
         2 -> "CELL_FACH".takeIf { connected }
         3 -> "CELL_PCH"
         4 -> "URA_PCH"
@@ -2914,6 +2957,8 @@ object SdmDecode {
                 ulMacMbps = upMbps, ulPhyMbps = up?.mbps,
                 dlPhyMbps = down?.mbps, dlMacMbps = downMbps,
                 csiSinr = csi?.sinr ?: scheduled.nrCsiSinr?.let { csiSinr(legs, index, it) },
+                // Beside other carriers there is no telling whose report it is.
+                pmi = scheduled.nrPower?.pmi.takeIf { legs.size == 1 },
                 csiRsrp = c.rsrpRx.filterNotNull().filter { it > NO_ANTENNA_DBM }.takeIf { it.isNotEmpty() }?.average(),
                 scg = leg.scg, pscell = leg.pscell,
             )
@@ -3687,13 +3732,18 @@ object SdmDecode {
     class UpCarrier(val up: Granted?, val power: NrPower?)
 
     /** NR uplink transmit power by channel over about a second, dBm (mean of the records); primary cell's last rank and CQI. */
-    class NrPower(val pusch: Double?, val pucch: Double?, val srs: Double?, val rank: Int? = null, val cqi: Int? = null)
+    class NrPower(
+        val pusch: Double?, val pucch: Double?, val srs: Double?, val rank: Int? = null, val cqi: Int? = null,
+        /** The last CSI report's precoder (0xF1 29, helper v74); the report names no carrier. */
+        val pmi: NrPmi? = null,
+    )
 
     /**
      * The helper's sum of 0xF1 1 ("NR PHY Debug Statistics") over about a second: span in ms, then for PUSCH, PUCCH
      * and SRS the number of records with that channel's power, their sum and the last value, whole dBm. The modem
      * writes 0 for a channel not sent; those are not counted. Then the primary cell's rank, the records' layout (0 for
-     * interface 9.00's) and, from helper v43 on interface 7.03, its CQI. The rank only with [rankRead].
+     * interface 9.00's), from helper v43 on interface 7.03 its CQI, and from v74 the last CSI report. The rank only with
+     * [rankRead].
      */
     fun nrPower(p: Bytes, rankRead: Boolean = true): NrPower? {
         fun mean(channel: Int): Double? {
@@ -3704,7 +3754,12 @@ object SdmDecode {
         // trailing zeros (the modem's padding), so the word may be cut short; missing bytes read as 0.
         val rank = if (rankRead && p.size > 40) p.u32(40).takeIf { it in 1..8 } else null
         val cqi = p.u32(48).takeIf { it in 1..15 }
-        return NrPower(mean(0), mean(1), mean(2), rank, cqi).takeIf { it.pusch != null || it.pucch != null || it.srs != null || it.rank != null || it.cqi != null }
+        val report = p.u32(52)
+        val pmi = if (report ushr 4 and 0xF == 0) null else NrPmi(
+            (report and 3) + 1, report ushr 8 and 0xF, null, report ushr 24, listOf(report ushr 12 and 0x3F, report ushr 18 and 0xF, report ushr 22 and 3),
+        )
+        return NrPower(mean(0), mean(1), mean(2), rank, cqi, pmi)
+            .takeIf { it.pusch != null || it.pucch != null || it.srs != null || it.rank != null || it.cqi != null || it.pmi != null }
     }
 
     /**

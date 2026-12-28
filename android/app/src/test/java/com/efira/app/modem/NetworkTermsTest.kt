@@ -91,10 +91,10 @@ class NetworkTermsTest {
         rrc(L3Layer.NR_RRC, "Security Mode Command", node("m", algorithms("nea2", "nia2")))
         // Registration Accept: 3GPP access, equivalent PLMN 262-01, T3512 22 min.
         assertTrue(nr("7e 00 42 01 01 4a 03 62f210 5e 01 b6"))
-        assertEquals(NetworkTerms(Protection(2, 2), null, RegistrationOutcome.REGISTERED, null, "22 min", listOf("262-01")), of(CoreDomain.FIVE_GS))
+        assertEquals(NetworkTerms(Protection(2, 2), null, RegistrationOutcome.REGISTERED, null, "22 min", listOf("262-01"), voice = false, emergency = false), of(CoreDomain.FIVE_GS))
         // The next one names neither: the timer stays, the list goes.
         assertTrue(nr("7e 00 42 01 01"))
-        assertEquals(NetworkTerms(Protection(2, 2), null, RegistrationOutcome.REGISTERED, null, "22 min", emptyList()), of(CoreDomain.FIVE_GS))
+        assertEquals(NetworkTerms(Protection(2, 2), null, RegistrationOutcome.REGISTERED, null, "22 min", emptyList(), voice = false, emergency = false), of(CoreDomain.FIVE_GS))
         // Registration Reject, cause 11.
         assertTrue(nr("7e 00 44 0b"))
         assertEquals(RegistrationOutcome.REJECTED, of(CoreDomain.FIVE_GS)!!.outcome)
@@ -135,6 +135,62 @@ class NetworkTermsTest {
             assertTrue(detach(type, uplink))
             assertEquals(RegistrationOutcome.DEREGISTERED, of(CoreDomain.EPS)!!.outcome)
         }
+    }
+
+    private fun ways() = of(CoreDomain.EPS)!!.let { listOf(it.voice, it.emergency, it.dcnrRestricted) }
+
+    /** EPS network feature support (IEI 0x64): octet 3 has VoPS and the emergency bearer, octet 4 restrictDCNR. */
+    @Test
+    fun anEpsAcceptNamesWhatTheNetworkOffers() {
+        assertTrue(lte("07 49 01 5a 49 64 02 03 20"))
+        assertEquals(listOf(true, true, true), ways())
+        assertTrue(lte("07 49 01 5a 49 64 02 00 00"))
+        assertEquals(listOf(false, false, false), ways())
+        // An older network's single octet says nothing of NR; an accept without the field, nothing at all.
+        assertTrue(lte("07 49 01 5a 49 64 01 01"))
+        assertEquals(listOf(true, false, null), ways())
+        assertTrue(lte("07 49 01 5a 49"))
+        assertEquals(listOf(null, null, null), ways())
+    }
+
+    @Test
+    fun aCombinedRegistrationTellsOfCsFallback() {
+        fun fallback() = of(CoreDomain.EPS)!!.let { it.fallback to it.fallbackCause?.substringBefore(' ') }
+        assertTrue(lte("07 49 01 5a 49"))
+        assertEquals(CsFallback.YES to null, fallback())
+        // A periodic update: the registration for calls stands.
+        assertTrue(lte("07 49 00 5a 49"))
+        assertEquals(CsFallback.YES to null, fallback())
+        // Additional update result 2, then 1 (CS fallback not preferred).
+        assertTrue(lte("07 49 01 5a 49 f2"))
+        assertEquals(CsFallback.SMS_ONLY to null, fallback())
+        assertTrue(lte("07 49 01 5a 49 f1"))
+        assertEquals(CsFallback.YES to null, fallback())
+        // For EPS only, EMM cause 18.
+        assertTrue(lte("07 49 00 5a 49 53 12"))
+        assertEquals(CsFallback.REFUSED to "18", fallback())
+        assertTrue(lte("07 49 00 5a 49"))
+        assertEquals(CsFallback.REFUSED to "18", fallback())
+        // An attach for EPS only, as asked.
+        assertTrue(lte("07 42 01 49 06 00 62f210 03e8 0003 5201c1"))
+        assertEquals(CsFallback.NO to null, fallback())
+        // The network ends the registration for calls alone.
+        assertTrue(lte("07 49 01 5a 49"))
+        assertTrue(lte("07 45 03"))
+        assertEquals(CsFallback.NO to null, fallback())
+        assertEquals(RegistrationOutcome.REGISTERED, of(CoreDomain.EPS)!!.outcome)
+    }
+
+    /** 5GS network feature support (IEI 0x21): IMS voice, emergency services (bits 3-4), emergency fallback (bits 5-6). */
+    @Test
+    fun a5gAcceptNamesWhatTheNetworkOffers() {
+        fun ways() = of(CoreDomain.FIVE_GS)!!.let { it.voice to it.emergency }
+        assertTrue(nr("7e 00 42 01 01 21 02 05 00"))
+        assertEquals(true to true, ways())
+        assertTrue(nr("7e 00 42 01 01 21 02 10 00"))
+        assertEquals(false to true, ways())
+        assertTrue(nr("7e 00 42 01 01 21 02 01 00"))
+        assertEquals(true to false, ways())
     }
 
     // ── 2G and 3G: calls (CS) and data (PS) apart ──

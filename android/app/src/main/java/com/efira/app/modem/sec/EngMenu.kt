@@ -1,6 +1,7 @@
 package com.efira.app.modem.sec
 
 import android.content.Context
+import com.efira.app.modem.qc.HelperLink
 import com.efira.app.modem.qc.RootHelper
 import org.json.JSONObject
 import java.io.IOException
@@ -47,12 +48,23 @@ class EngScreen(val lines: List<EngLine>, val level: Int, val stale: Boolean, va
 
     fun has(text: String): Boolean = lines.any { it.text.contains(text, ignoreCase = true) }
 
+    /** Whether the menu asks for the SIM here: "Select SIM", or "Select STACK" (an Exynos 2200 over its diagnostic port). */
+    val asksSim: Boolean get() = has("Select SIM") || has("Select STACK")
+
+    /** The line of the SIM in [slot] (from 0) where the menu [asksSim]: "SIM 1", "STACK 1". */
+    fun simLine(slot: Int): EngLine? = lines.firstOrNull { line -> SIM_NAMES.any { line.label.equals("$it ${slot + 1}", ignoreCase = true) } }
+
     override fun toString(): String = lines.joinToString(" | ")
+
+    private companion object {
+        val SIM_NAMES = listOf("SIM", "STACK")
+    }
 }
 
 /**
  * Thrown when the phone has no modem engineering menu, as on Samsung's Galaxy firmware (neither the AIDL nor the HIDL
- * service exists; seen on an Exynos 2200 with One UI 8). [detail]: the helper's message, for the journal.
+ * service exists), or the menu on its diagnostic port is not one the app knows
+ * ([EngMenu.open]). [detail]: the helper's message or the screen, for the journal.
  */
 class NoMenu(val detail: String) : IOException(NO_MENU)
 
@@ -96,18 +108,28 @@ fun saysNoMenu(said: String?): Boolean = said != null && (said == NO_MENU || NO_
  * reads the modem), for phones without that HAL. There a line is chosen only by the key it shows and no number can be
  * typed ([canType]), and the RIL's lock record is not read ([lock]). Requests outside the menu stay with modemd/eng.
  */
-class EngMenu(context: Context, private val overPort: () -> Boolean = { false }) {
-    private val helper = RootHelper(
-        context, asset = "modem/efira-engd.dex", process = "efira-engd", socketName = "efira_eng",
-        version = HELPER_VERSION, javaMain = "com.efira.modemd.EngMenu",
-    )
-
+class EngMenu internal constructor(
+    private val helper: HelperLink,
     /** The reading helper's own connection for the menu; the helper and its version are [ShannonSource]'s. */
-    private val port = RootHelper(context, asset = "modem/efira-sdmd", process = "efira-sdmd", socketName = "efira_sdm", version = ShannonSource.HELPER_VERSION)
+    private val port: HelperLink,
+    private val overPort: () -> Boolean,
+) {
+    constructor(context: Context, overPort: () -> Boolean = { false }) : this(
+        RootHelper(
+            context, asset = "modem/efira-engd.dex", process = "efira-engd", socketName = "efira_eng",
+            version = HELPER_VERSION, javaMain = "com.efira.modemd.EngMenu",
+        ),
+        RootHelper(context, asset = "modem/efira-sdmd", process = "efira-sdmd", socketName = "efira_sdm", version = ShannonSource.HELPER_VERSION),
+        overPort,
+    )
 
     /** Whether the menu opened last went over the diagnostic port; chosen at each opening, kept until the next. */
     @Volatile
     private var onPort = false
+
+    /** Whether "Network Setting" has opened over the diagnostic port in this process ([notOpened]). */
+    @Volatile
+    private var portKnown = false
 
     /** False while the menu goes over the diagnostic port, which takes no typed numbers (channel, PCI). */
     val canType: Boolean get() = !overPort()
@@ -128,7 +150,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     var changes = 0
         private set
 
-    /** Opens the menu's "Network Setting" and selects the SIM ([slot] from 0). */
+    /** Opens the menu's "Network Setting" and selects the SIM ([slot] from 0). Throws [NoMenu] as [notOpened] says. */
     fun open(slot: Int): EngScreen {
         val request = opening(NETWORK_SETTING).page()
         var screen = opened(request)
@@ -136,17 +158,30 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
         // of the SIM choice: ask again.
         var again = 0
         while (true) {
-            screen = settled(screen) { it.has("Select SIM") }
-            if (screen.has("Select SIM")) {
-                val sim = screen.lines.firstOrNull { it.label.equals("SIM ${slot + 1}", ignoreCase = true) }
-                    ?: throw IOException("the menu has no SIM ${slot + 1}")
+            screen = settled(screen) { it.asksSim }
+            if (screen.asksSim) {
+                val sim = screen.simLine(slot) ?: throw notOpened(screen, "the menu has no SIM ${slot + 1}")
                 screen = settled(select(sim, page = true)) { it.has("Network Setting") }
             }
-            if (screen.has("Network Setting")) return screen
-            if (again++ == 2) throw IOException(screen.why ?: "the menu opened on «${screen.title}»")
+            if (screen.has("Network Setting")) {
+                if (onPort) portKnown = true
+                return screen
+            }
+            if (again++ == 2) throw notOpened(screen, screen.why ?: "the menu opened on «${screen.title}»")
             Thread.sleep(150)
             screen = ask(request)
         }
+    }
+
+    /**
+     * The failure for a menu that stopped at [screen] short of "Network Setting". Over the diagnostic port, where it
+     * has not opened yet in this process, a drawn screen is another firmware's menu: [NoMenu], with the whole screen
+     * journaled. No screen at all may pass, so that stays an ordinary failure.
+     */
+    private fun notOpened(screen: EngScreen, why: String): IOException {
+        if (!onPort || portKnown || screen.lines.isEmpty()) return IOException(why)
+        com.efira.app.modem.ModemJournal.add("Engineering menu: no «Network Setting» over the diagnostic port, it stopped at $screen")
+        return NoMenu(why)
     }
 
     /**
@@ -190,7 +225,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     fun answers(waitMs: Long = 800): Boolean {
         val screen = ask(opening(NETWORK_SETTING).put("wait", waitMs))
         close()
-        return !screen.stale && screen.has("Select SIM")
+        return !screen.stale && screen.asksSim
     }
 
     /**
@@ -361,7 +396,7 @@ class EngMenu(context: Context, private val overPort: () -> Boolean = { false })
     }
 
     /** The helper the open menu goes through. */
-    private val menuHelper: RootHelper get() = if (onPort) port else helper
+    private val menuHelper: HelperLink get() = if (onPort) port else helper
 
     /** A menu request by modemd/eng's name; the reading helper's are "menu_" and that name. */
     private fun command(name: String): JSONObject = JSONObject().put("cmd", if (onPort) "menu_$name" else name)

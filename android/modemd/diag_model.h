@@ -305,6 +305,7 @@ struct nr_win {
     struct mean sent[NR_POWER_LOGS][NR_CHANNELS];
     struct mean level[NR_LEVELS], level_rx[NR_RX_LEVELS][RX_CHAINS];
     int cqi, ri, have_csf;            /* B8A7: the last report */
+    struct nr_pmi { int known, rank, cri, report; unsigned x1, x2; } pmi;   /* B8A7: the last one with a precoder */
     /* B885: the phone's own DCIs by aggregation level (1, 2, 4, 8, 16) and by format (0_0, 0_1, 1_0, 1_1). */
     long dci_level[DCI_LEVELS], dci_format[DCI_FORMATS];
 };
@@ -329,7 +330,10 @@ struct nr_carrier {
     int beam_left_out;                /* the last B97F named the serving beam without listing it (b975 then has its level) */
 };
 
-/* A cell of B825's list, with the channels of its SSB (0 where the log does not say), its carrier and its uplink. */
+/* A cell of B825's list, with the channels of its SSB (0 where the log does not say), its carrier and its uplink. A master
+ * group cell stands at its place in the list, which is the number the L1 and MAC logs have for its carrier: the PCell 0,
+ * the SCells after it in the order of their RRC index. "CC Id" is not that number: eight cells may go as 1 to 7 and 0, three
+ * as 0, 1 and 3, and an NSA leg starts at 7 or 8 (after LTE's carriers). B887 names the channel beside the number. */
 struct nr_cell {
     int known, pci;
     uint32_t ssb_channel, dl_channel, ul_channel;
@@ -406,6 +410,7 @@ struct sim_state {
     int nr_rrc;                       /* the NR RRC state the last B825 named (NR_RRC_WORDS); 0: none known */
     int nr_mode;                      /* its connectivity mode: 1 NSA, 2 SA; 0: none known */
     long nr_heard_at;                 /* when the last log of a serving NR carrier came (nr_serving_log); 0: none yet */
+    long nr_mac_at;                   /* when the last log of its NR MAC came (nr_mac_log); 0: none yet */
     int nr_prach_tenths;              /* the last NR preamble's power, tenths of a dBm (B884's or B8D2's PRACH block) */
     long nr_prach_at;                 /* when it came; 0: none yet */
     /* B823's PCell (its channel is the carrier's), its band and DL width (0: unknown), when it came. */
@@ -445,26 +450,13 @@ static const struct nr_cell *nr_config_of(struct cell cell) {
     return NULL;
 }
 
-/* The carrier a configured cell is: its place counted from the lowest number of the cells configured beside it. In NSA
- * an X53 numbers its NR leg 8 (after LTE's carriers) where its L1 logs call it carrier 0; where the lowest is 0 the
- * place is the cell's own number. NR-DC's secondary group keeps its slot. */
-static int nr_cfg_carrier(const struct nr_cell *c) {
-    int slot = (int)(c - S->nr_cfg);
-    if (c->scg) return slot;
-    int base = c->cc;
-    for (const struct nr_cell *o = S->nr_cfg; o < S->nr_cfg + NR_SLOTS; o++)
-        if (o->known && !o->scg && o->cc < base) base = o->cc;
-    int place = c->cc - base;
-    return place >= 0 && place < NR_SLOTS ? place : slot;
-}
-
-/* The carrier a cell is: the one last measured as it, else the configured cell's ([nr_cfg_carrier]); -1: neither. */
+/* The carrier a cell is: the one last measured as it, else the configured cell's; -1: neither. */
 static int nr_carrier_of(struct cell cell) {
     long now = now_ms();
     for (int i = 0; i < NR_SLOTS; i++)
         if (fresh(S->nr[i].seen.at, now, LIVE_MS) && same_cell(S->nr[i].seen.cell, cell)) return i;
     const struct nr_cell *c = nr_config_of(cell);
-    return c ? nr_cfg_carrier(c) : -1;
+    return c ? (int)(c - S->nr_cfg) : -1;
 }
 
 #endif

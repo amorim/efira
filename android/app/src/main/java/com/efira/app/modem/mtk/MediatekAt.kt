@@ -13,8 +13,8 @@ import java.io.IOException
  *   UMTS band n = bit n−1; LTE and NR as 32-bit words with band n = bit n−1, each word eight digits, word 1 first,
  *   trailing empty words dropped down to three (a Pixel 11 uses whole words). Older modems (no `+EPBSEH=?`) take
  *   `+EPBSE=<gsm>,<umts>,<lte 1–32>,<lte 33–64>` in decimal.
- * - `+EMMCHLCK=1,<act>,0,<channel>,<pci>,<mode>` locks to a cell (act 7 LTE, 11 NR), <pci> −1 for the whole channel;
- *   `+EMMCHLCK=0` releases. <mode> says when the lock holds: 0 idle only, 3 idle and connected; omitted, as the modem
+ * - `+EMMCHLCK=1,<act>,0,<channel>,<pci>,<mode>` locks to a cell (act 7 LTE, 11 NR), <pci> −1 for the whole channel,
+ *   which a modem may read back as 0; `+EMMCHLCK=0` releases. <mode> says when the lock holds: 0 idle only, 3 idle and connected; omitted, as the modem
  *   last had it. The mode is always written, whatever `+EMMCHLCK=?` lists: a Helio A22 (MT6761, LR12A modem)
  *   answers "(0-1),(0,2,7),(0,1),(0-46589),(0-511)", an MT6899 "(0-3),(0,2,7,11),(0,1),(0-2279165),(0-1007)",
  *   five fields both. Locked without the mode, the MT6899 held B8 3749/29 in idle but a handover in a connection took

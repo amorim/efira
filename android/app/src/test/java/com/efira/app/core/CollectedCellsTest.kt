@@ -39,6 +39,15 @@ class CollectedCellsTest {
     }
 
     @Test
+    fun allRoundIsWrittenAsAWord() {
+        val round = cell(CellTech.LTE, 513).aimed(FileCell.ALL_ROUND)
+        val text = StringBuilder().also { out -> CollectedCells.write(out, listOf(round), joins = true) { "new" } }.toString()
+        assertTrue(";omni;" in text)
+        assertTrue(CollectedCells.read(text.lineSequence()).single().saysAs(round))
+        assertEquals(FileCell.ALL_ROUND, CellFileParser.parse(text).sites.single().cells.single().azimuth)
+    }
+
+    @Test
     fun aRowThatIsNotWholeIsLeftOut() {
         val text = StringBuilder().also { out -> CollectedCells.write(out, listOf(cell(CellTech.LTE, 513))) { "new" } }.toString()
         assertEquals(1, CollectedCells.read((text + "LTE;262;02;;X;;1.0\n\n").lineSequence()).size)
@@ -178,7 +187,7 @@ class CollectedCellsTest {
         val kept = mapOf(filed.key to CollectedCell(filed.tech, "262", "02", 7, filed.id, 24, 5, 1300, 120, "", "Mill", null, null, 51.0, 6.0, day, day))
         val met = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", tac = 7, cellId = filed.id, pci = 5, arfcn = 1300)
         assertTrue(CollectedCells.after(kept, met, day, FileCellIndex.Lacking.Nothing, 24).isEmpty())
-        assertEquals(-1, CollectedCells.after(kept, met, day, FileCellIndex.Lacking.Cell(filed), 24).values.single().azimuth)
+        assertEquals(-1, CollectedCells.after(kept, met, day, FileCellIndex.Lacking.Cell(filed, known = true), 24).values.single().azimuth)
     }
 
     @Test

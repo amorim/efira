@@ -8,6 +8,7 @@ import com.efira.app.modem.SourceKind
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
+import com.efira.app.modem.qc.WcdmaCellMeas
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -214,6 +215,29 @@ class SdmDecodeTest {
         assertNull(scell.ulEarfcn)
         val off = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(after)), sdm) as Reading.Cells).snapshot.sims.single().diag!!
         assertEquals(false, off.ulCa)
+    }
+
+    @Test
+    fun anScellOnThePrimaryCellsChannelIsNotShown() {
+        // As right after a handover: the first SCell still on the PCell's channel, once with its PCI, once with another.
+        fun listed(first: Int, second: Int): ByteArray {
+            val o = Out().u8(0).u8(2).u32(0).u32(0)
+            o.u16(99).u32(1300).u8(5).u8(3).u32(19300).u8(5).u8(3).u8(4).u16(-98).u16(-6).u16(-70).u16(18).u8(2).u8(11).u32(0).u32(0)
+            for ((channel, pci) in listOf(first to 99, second to 55)) {
+                o.u8(1).u8(1).u16(pci).u32(channel).u8(3).u8(20).u32(0).u8(0).u8(0).u8(0).u16(-104).u16(-10).u16(-78).u16(6).u8(2).u8(7).u32(0).u32(0).u8(0)
+            }
+            return o.bytes()
+        }
+        fun sim(ca: ByteArray) = (SdmDecode.reading(raw(0x17, SdmRaw.key(0x02, 0x19) to item(ca)), sdm) as Reading.Cells).snapshot.sims.single()
+        for (ca in listOf(listed(1300, 6400), listed(6400, 1300))) sim(ca).let {
+            assertEquals(listOf(6400), it.secondary.map { cell -> cell.arfcn })
+            assertEquals(listOf(1300L, 6400L), it.diag!!.carriers.map { carrier -> carrier.earfcn })
+        }
+        // With nothing else activated there is no aggregation.
+        sim(listed(1300, 1300)).let {
+            assertEquals(NetworkMode.LTE, it.mode)
+            assertTrue(it.secondary.isEmpty())
+        }
     }
 
     @Test
@@ -1661,6 +1685,16 @@ class SdmDecodeTest {
     }
 
     @Test
+    fun nrPrecoderOfTheLastReport() {
+        // v74 adds the last CSI report whole. On n78: rank 1, CQI 15, resource 0, i1 5 · 3 · 0, i2 1.
+        fun power(word: String) = SdmDecode.nrPower(packed("e8030000" + "00".repeat(48) + word))
+        assertEquals(com.efira.app.modem.NrPmi(1, 0, null, 1, listOf(5, 3, 0)), power("f0500c01")!!.pmi)
+        // CQI 0 is out of range: its precoder stands for nothing.
+        assertNull(power("00500c01"))
+        assertNull(SdmDecode.nrPower(packed("e803000009000000c30000001500000009000000d00000001800000009000000d800000018000000"))!!.pmi)
+    }
+
+    @Test
     fun lteRateByCodeword() {
         fun word(index: Int, mcs: Int, order: Int) = SdmDecode.Codeword(index, mcs, order)
         assertNull(SdmDecode.codewordShares(emptyList(), 1))
@@ -1800,8 +1834,15 @@ class SdmDecodeTest {
             (SdmDecode.reading(SdmRaw(2_000L, 900, listOf(SdmSimRaw(0, 1, "lifecell", true, mapOf(*items)))), sdm) as Reading.Cells).snapshot.sims.single()
 
         assertEquals(10564, SdmDecode.umtsCarrier(mapOf(basic)))
-        // DC-HSDPA in a call (SIM 2): the middle of 10712 and 10737; the uplink's 9787 pairs with 10737.
-        assertEquals(10737, SdmDecode.umtsCarrier(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("120301a093d87fe0c6553a0000000000ffffffffffffff")))))
+        // DC-HSDPA: the middle of 10712 and 10737, the uplink word paired with the secondary carrier (9787 with 10737,
+        // 9762 with 10712); the RF item names the primary. Without it (the other SIM's turn) the result is the same.
+        fun carriers(basic: String, rf: Int? = null) = SdmDecode.umtsCarriers(listOfNotNull(
+            SdmRaw.key(0x01, 0x00) to item(hex(basic)), rf?.let { SdmRaw.key(0x04, 0x10) to item(Out().u16(it).u16(300).u8(25).u8(32).u8(33).u8(60).bytes()) },
+        ).toMap())!!.let { it.primary to it.secondary }
+        for (rf in listOf(null, 10564, 10712)) assertEquals(10712 to 10737, carriers("120301a093d87fe0c6553a0000000000ffffffffffffff", rf))
+        for (rf in listOf(null, 10564, 10737)) assertEquals(10737 to 10712, carriers("120301a093d87f40a12f3a0000000000ffffffffffffff", rf))
+        // One carrier, whichever the RF item names.
+        for (rf in listOf(null, 10564, 10737)) assertEquals(10737 to null, carriers("12030140b9fe7fe0c6553a0000000000ffffffffffffff", rf))
         // Not 3G, or stale: none.
         assertNull(SdmDecode.umtsCarrier(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("170003a0c7827e209c2f73")))))
         assertNull(SdmDecode.umtsCarrier(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("12020100c5ee7dc0cc4d39"), age = 10_000))))
@@ -1813,7 +1854,7 @@ class SdmDecodeTest {
         // An RRC connection says so too (the state at 1: 3 or 4), in a DC-HSDPA call as well.
         val call = read(SdmRaw.key(0x01, 0x00) to item(hex("120401a093d87fe0c6553a")))
         assertEquals(NetworkMode.WCDMA, call.mode)
-        assertEquals(10737, call.primary!!.arfcn)
+        assertEquals(10712, call.primary!!.arfcn)
         assertTrue(SdmDecode.umtsConnected(mapOf(SdmRaw.key(0x01, 0x00) to item(hex("120401a093d87fe0c6553a")))))
         assertTrue(!SdmDecode.umtsConnected(mapOf(basic)))
         // RRC's network item naming the carrier says it does (uplink 9614, downlink 10564).
@@ -1973,6 +2014,19 @@ class SdmDecodeTest {
         assertTrue(down.carriers.isEmpty())
         assertNull(read(idle, network, rf, hsdpa).diag?.wcdma?.hsdpa)
 
+        // The basic info may call a dedicated channel idle: CELL_DCH counts while the SIM's power control (0x13) is fresh.
+        // CELL_DCH left from a connection that ended does not, nor with a random access's transmit power (0x2A), nor power
+        // control still fresh after the release.
+        fun state(rrc: String) = key(0x20) to item(hex(rrc), age = 30_000)
+        fun commands(age: Int) = key(0x13) to item(hex("ff7f01000000010075777737"), age = age)
+        val transmit = key(0x2A) to item(Out().u32(15).u32(15).bytes())
+        val sending = read(idle, network, rf, hsdpa, state("0102010101"), commands(200)).diag!!.wcdma!!
+        assertEquals("CELL_DCH", sending.rrcState)
+        assertEquals(12.5, sending.hsdpa!!.bler!!, 1e-9)
+        for (ended in listOf(listOf(state("0102010101")), listOf(state("0102010101"), transmit), listOf(state("0102010101"), commands(900)), listOf(state("0302"), commands(200)), listOf(commands(200)))) {
+            assertNull(read(idle, network, rf, hsdpa, *ended.toTypedArray()).diag?.wcdma?.hsdpa)
+        }
+
         // DC-HSDPA: two carriers, each with its block sizes after it; 84 bytes split by their bits (136 and 792).
         val dual = key(0x15) to item(hex(
             "5400000002ffffff010000000000640001" + "00".repeat(95) + "01001c000000000047" + "00".repeat(85) +
@@ -1986,6 +2040,15 @@ class SdmDecodeTest {
         assertEquals(listOf(100.0, 25.0), two.carriers.map { it.bler })
         assertEquals(84 * 8 * 792.0 / 928 / 200 / 1000, two.carriers[1].mbps!!, 1e-9)
         assertEquals(792 / 200.0 / 1000, two.carriers[1].mbpsScheduled!!, 1e-9)
+        // Their cells: the serving one with its levels, the secondary by its channel alone. None with one carrier.
+        val dc = SdmRaw.key(0x01, 0x00) to item(hex("120301a093d87f40a12f3a0000000000ffffffffffffff"))
+        val named = read(dc, key(0x10) to item(hex("f1292c011920213c")), dual)
+        assertEquals(
+            listOf(WcdmaCellMeas(10737, 300, -83.0, -8.5, 0), WcdmaCellMeas(10712, null, null, null, 1)),
+            named.diag!!.wcdma!!.cells,
+        )
+        assertEquals(10737, named.primary!!.arfcn)
+        assertTrue(read(connected, network, rf, hsdpa).diag!!.wcdma!!.cells.isEmpty())
 
         // HSUPA over a second: 1686 bytes, 18 blocks ACKed and 9 NACKed, every one of 500 TTIs happy, E-TFCI per block.
         val hsupa = key(0x35) to item(hex("e803000096060000120009000000000000000000000000000000000001000000000000000000000000000000b701f40100001b001b0000000a0a0a0a0a0a0a0a0a0a0a1f0a0a3d3d3d1f3d3d3d1f3d3d3d1f1f"))

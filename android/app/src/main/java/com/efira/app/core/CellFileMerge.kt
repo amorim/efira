@@ -152,7 +152,7 @@ internal object CellFileMerge {
             key = CellKey(network, tech, (layout.node shl if (tech == CellTech.NR) 36 - bits else 8) or layout.cell)
             channel = fields.long(channelColumn).toInt()
             cid = fields.long(cidColumn)
-            azimuth = CellFileParser.azimuthOf(fields.double(azimuthColumn, layout.decimalComma))
+            azimuth = CellFileParser.azimuthOf(fields, azimuthColumn, layout.decimalComma)
         }
     }
 
@@ -186,7 +186,7 @@ internal object CellFileMerge {
          */
         fun change(cell: CollectedCell, channel: Int, azimuth: Int, bandOf: (CellTech, Int) -> String?) {
             radio(cell, bandOf, carrier = !CollectedCells.sameCarrier(cell.tech, channel, cell.channel))
-            if (azimuth < 0 && cell.turned) set(CellField.AZIMUTH, cell.azimuth.toString())
+            if (azimuth < 0 && cell.turned) set(CellField.AZIMUTH, CellFileParser.azimuthText(cell.azimuth))
         }
 
         fun detail(of: CellDetails) {
@@ -198,7 +198,7 @@ internal object CellFileMerge {
         fun turnInto(cell: CollectedCell, more: CellDetails?, row: Row, bandOf: (CellTech, Int) -> String?): String {
             val known = layout.index.values
             for (at in fields.indices) if (at < layout.headers.size && at !in known) fields[at] = ""
-            set(CellField.AZIMUTH, if (cell.turned) cell.azimuth.toString() else "")
+            set(CellField.AZIMUTH, if (cell.turned) CellFileParser.azimuthText(cell.azimuth) else "")
             set(CellField.NAME, "")
             set(CellField.BANDWIDTH, "")
             set(CellField.PORTS, "")
@@ -228,7 +228,7 @@ internal object CellFileMerge {
             set(CellField.CELL, number.toString())
             set(CellField.CID, (if (cidIsCell) number else cell.id).toString())
             if (cell.tech == CellTech.NR) set(CellField.GNB_BITS, bits.toString())
-            if (cell.turned) set(CellField.AZIMUTH, cell.azimuth.toString())
+            if (cell.turned) set(CellField.AZIMUTH, CellFileParser.azimuthText(cell.azimuth))
             radio(cell, bandOf, carrier = true)
             more?.let(::detail)
             return text()

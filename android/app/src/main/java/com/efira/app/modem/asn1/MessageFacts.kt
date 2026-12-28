@@ -16,6 +16,7 @@ import com.efira.app.modem.qc.lteBandForEarfcn
 import com.efira.app.modem.qc.nrBandLabelForArfcn
 import com.efira.app.modem.qc.nrMaxResourceBlocks
 import com.efira.app.modem.qc.wcdmaBandForUarfcn
+import kotlin.math.abs
 
 /** A fact's tone: good news, a problem, a limitation or detour, or plain information. */
 enum class FactTone { GOOD, BAD, WARN, PLAIN }
@@ -65,7 +66,7 @@ enum class FactKind(val tone: FactTone) {
     REPORT_ASKED_HISTORY(FactTone.WARN), REPORT_WAITING_DROP(FactTone.PLAIN), REPORT_WAITING_CONNECT(FactTone.PLAIN), REPORT_WAITING_LOGGED(FactTone.PLAIN),
     LTE_LINK(FactTone.PLAIN), NR_LINK(FactTone.PLAIN), SCELL_LINK(FactTone.PLAIN), NR_RANK(FactTone.PLAIN), NR_DSS(FactTone.PLAIN), NR_SRS_SWITCHING(FactTone.PLAIN),
     NR_BWPS(FactTone.PLAIN), NR_BWPS_FIRST(FactTone.PLAIN), TDD_PATTERN(FactTone.PLAIN), REFERENCE_POWER(FactTone.PLAIN), PDSCH_RATIO(FactTone.PLAIN),
-    CELL_POWER(FactTone.PLAIN), CELL_POWER_PORT(FactTone.PLAIN), REDCAP(FactTone.PLAIN),
+    CELL_POWER(FactTone.PLAIN), CELL_POWER_PORT(FactTone.PLAIN), CELL_POWER_BAND(FactTone.PLAIN), CELL_POWER_PORT_BAND(FactTone.PLAIN), REDCAP(FactTone.PLAIN),
     SSB_BEAMS(FactTone.PLAIN), NSA_ONLY(FactTone.WARN), NSA_ONLY_FOR(FactTone.WARN),
     OWN_PRIORITY(FactTone.PLAIN), PRIORITIES_FOR(FactTone.PLAIN),
     CAMP_LEVEL(FactTone.PLAIN), IDLE_SEARCH(FactTone.PLAIN), IDLE_LEAVE(FactTone.PLAIN), CELL_UPLINK_POWER(FactTone.PLAIN), LTE_M(FactTone.PLAIN), HIGH_SPEED(FactTone.PLAIN), CLOSED_CELL(FactTone.WARN),
@@ -238,6 +239,11 @@ class MessageFacts {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Int?>>?): Boolean = size > 32
     }
 
+    /** The last LTE cells' band as their SIB1 names it and that SIB1's time, by the same key. */
+    private val lteBands = object : LinkedHashMap<String, Pair<Int, Long>>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Int, Long>>?): Boolean = size > 32
+    }
+
     /** The last cells' own reselection priorities from SIB3, by the same key. */
     private val priorities = object : LinkedHashMap<String, Double>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?): Boolean = size > 32
@@ -252,6 +258,17 @@ class MessageFacts {
     /** Per SIM: measurement configuration on LTE and NR (SA, or the NSA leg). */
     private val lteMeasurements = HashMap<Int, Measurements>()
     private val nrMeasurements = HashMap<Int, Measurements>()
+
+    /**
+     * Per SIM: what the last NR configurations did to the measurements and to the SCells. Beside LTE a modem can log one
+     * twice, inside the LTE message and on its own (MediaTek up to 17 ms apart, either first). The second copy has the
+     * first one's facts: what it removes is gone by then, and has no name.
+     */
+    private val nrMeasured = HashMap<Int, ArrayDeque<Applied>>()
+    private val nrAggregated = HashMap<Int, ArrayDeque<Applied>>()
+
+    /** [parts] of a configuration and the facts of them; [carried]: inside an LTE message. */
+    private class Applied(val parts: List<AsnNode>, val carried: Boolean, val at: Long, val facts: List<MessageFact>)
 
     /** Per SIM: last DRX and power limit of the connection, so a repeated setting produces no fact. */
     private val lteDrx = HashMap<Int, String>()
@@ -277,6 +294,7 @@ class MessageFacts {
 
     /** SIM and channel of the current message, for helpers that don't take them as parameters. */
     private var nowSim = 0
+    private var nowAt = 0L
     private var nowChannel: Int? = null
 
     /** Per SIM: the NR cell's last reported TDD pattern. */
@@ -296,6 +314,7 @@ class MessageFacts {
     fun of(message: L3Message, decode: (L3Message) -> AsnNode?): List<MessageFact> {
         val out = ArrayList<MessageFact>()
         nowSim = message.sim
+        nowAt = message.at
         nowChannel = message.arfcn
         when (message.layer) {
             // Facts implied by the message name alone need no decoding.
@@ -445,9 +464,17 @@ class MessageFacts {
             "RRC Connection Reconfiguration" -> lteReconfiguration(message, tree, out)
             "Mobility From EUTRA Command" -> {
                 if (tree.find("cs-FallbackIndicator")?.value == "true") out += MessageFact(FactKind.CSFB)
-                val target = tree.find("handover")?.child("targetRAT-Type")?.value
+                val handover = tree.find("handover")
+                val target = handover?.child("targetRAT-Type")?.value
                     ?: tree.find("cellChangeOrder")?.child("targetRAT-Type")?.children?.firstOrNull()?.name
-                ratName(target)?.let { out += MessageFact(FactKind.HANDOVER, it) }
+                // The carried NR or 3G message names the cell; without it, only the RAT.
+                val sync = handover?.find("masterCellGroup")?.find("reconfigurationWithSync")
+                val links = handover?.find("dl-InformationPerRL-List")?.children.orEmpty()
+                when {
+                    sync != null -> nrSync(FactKind.HANDOVER, sync, message.sim, out)
+                    links.isNotEmpty() -> out += umtsTarget(links, handover?.find("frequencyInfo")?.find("uarfcn-DL")?.value?.toIntOrNull())
+                    else -> ratName(target)?.let { out += MessageFact(FactKind.HANDOVER, it) }
+                }
             }
             "SCG Failure Information NR" -> {
                 (tree.find("failureType-r15") ?: tree.find("failureType-v1610"))?.value?.let { scgFailure(it, out) }
@@ -463,6 +490,7 @@ class MessageFacts {
         plmns[message.sim] = networks
         // 64 stands for a band past it, in a later field; that field's name is also in the list of further bands.
         val band = sib1.number("freqBandIndicator").let { if (it == 64) sib1.find("freqBandIndicator-v9e0")?.value?.toIntOrNull() else it }
+        if (band != null) lteBands[cellKey(message)] = band to message.at else lteBands.remove(cellKey(message))
         val identity = access.child("cellIdentity")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 28 }?.first
         val tac = access.child("trackingAreaCode")?.value?.let(ReadableTree::bits)?.first
         cell(
@@ -577,13 +605,16 @@ class MessageFacts {
         val key = cellKey(message)
         val known = grids[key]?.second?.takeIf { message.arfcn != null && message.pci != null }
         grids[key] = blocks to (ports ?: known)
+        // Without a channel and PCI all cells share a key: this may be a new cell, whose SIB1 is yet to name its band. A
+        // cell's stored blocks come at once in any order, so a SIB1 just before is of the same cell.
+        if (message.arfcn == null || message.pci == null) lteBands[key]?.let { (_, at) -> if (message.at - at > ONE_READING_MS) lteBands.remove(key) }
     }
 
     /**
      * An LTE cell's power at full load, from its reference signal's power per subcarrier and P_B (36.213 5.2). A symbol
      * without CRS sends 12 subcarriers per block at ρA of that power. The power is taken as equal in symbols with CRS,
      * where P_B sets the data's level (table 5.2-1): then ρA is 1 / (1 + P_B), for 1, 2 and 4 ports alike. A phone's own
-     * p-a often differs, so the fact names the one assumed.
+     * p-a often differs, so the fact names the one assumed. The band is SIB1's, else the channel's; unknown, it is left out.
      */
     private fun cellPower(message: L3Message, shared: AsnNode, out: MutableList<MessageFact>) {
         val ratio = shared.number("p-b") ?: return
@@ -596,7 +627,13 @@ class MessageFacts {
         }
         val (blocks, ports) = grid
         val port = watts(12 * blocks * Math.pow(10.0, reference / 10.0) / (1 + ratio))
-        out += if (ports != null) MessageFact(FactKind.CELL_POWER, "$ports×$port", "$ratio", offset) else MessageFact(FactKind.CELL_POWER_PORT, port, "$ratio", offset)
+        val power = if (ports != null) "$ports×$port" else port
+        val band = lteBands[cellKey(message)]?.first ?: message.arfcn?.let(::lteBandForEarfcn)
+        out += if (band != null) {
+            MessageFact(if (ports != null) FactKind.CELL_POWER_BAND else FactKind.CELL_POWER_PORT_BAND, power, "$ratio", offset, "B$band")
+        } else {
+            MessageFact(if (ports != null) FactKind.CELL_POWER else FactKind.CELL_POWER_PORT, power, "$ratio", offset)
+        }
     }
 
     private fun watts(milliwatts: Double): String = when {
@@ -763,7 +800,7 @@ class MessageFacts {
             },
             out,
         )
-        nr?.let { nrAggregation(it, message.sim, out) }
+        nr?.let { nrAggregation(it, message.sim, carried = true, out) }
         nr?.takeIf { it.child("release") == null }?.let { nrServing(it, message.sim, out) }
         // Measurements: LTE's own, then the NR leg's (its reports also come over LTE).
         conditional(tree, out)
@@ -775,7 +812,7 @@ class MessageFacts {
         out += measures
         // Located by its fixed path in the carried NR reconfiguration: a search would walk the whole tree.
         tree.find("nr-SecondaryCellGroupConfig-r15")?.let { carried -> (carried.child("criticalExtensions")?.child("rrcReconfiguration") ?: carried).child("measConfig") }
-            ?.let { measuring(nrMeasurements.getOrPut(message.sim) { Measurements() }, it, nr = true, out) }
+            ?.let { nrMeasuring(it, message.sim, carried = true, out) }
         drx(lteDrx, message.sim, own?.child("radioResourceConfigDedicated")?.child("mac-MainConfig")?.find("drx-Config"), out)
     }
 
@@ -894,6 +931,30 @@ class MessageFacts {
             else -> MessageFact(FactKind.MEAS, listOfNotNull(event, here.ifEmpty { null }, found).joinToString(" · "), cells = cells)
         }
     }
+
+    /** [measuring] on NR; [carried]: the configuration is inside an LTE message. */
+    private fun nrMeasuring(config: AsnNode, sim: Int, carried: Boolean, out: MutableList<MessageFact>) =
+        once(nrMeasured, listOf(config), sim, carried, out) { measuring(nrMeasurements.getOrPut(sim) { Measurements() }, config, nr = true, it) }
+
+    /** Adds the facts [apply] gives, or, for the other copy of [parts] ([Applied]), those they gave. */
+    private fun once(
+        done: HashMap<Int, ArrayDeque<Applied>>, parts: List<AsnNode>, sim: Int, carried: Boolean, out: MutableList<MessageFact>, apply: (MutableList<MessageFact>) -> Unit,
+    ) {
+        val last = done.getOrPut(sim) { ArrayDeque() }
+        val copy = last.firstOrNull { it.carried != carried && abs(nowAt - it.at) <= COPY_MS && it.parts.size == parts.size && parts.indices.all { k -> parts[k].same(it.parts[k]) } }
+        if (copy != null) {
+            last.remove(copy)
+            out += copy.facts
+            return
+        }
+        val facts = ArrayList<MessageFact>().also(apply)
+        last += Applied(parts, carried, nowAt, facts)
+        if (last.size > 4) last.removeFirst()
+        out += facts
+    }
+
+    private fun AsnNode.same(other: AsnNode): Boolean =
+        name == other.name && value == other.value && children.size == other.children.size && children.indices.all { children[it].same(other.children[it]) }
 
     /**
      * Applies a measConfig to [state] and reports what it adds as [Trigger.listed] writes it, what it removes in the same
@@ -1511,11 +1572,11 @@ class MessageFacts {
         if (tree.find("masterCellGroup") == null && tree.find("secondaryCellGroup") == null) {
             tree.find("reconfigurationWithSync")?.let { nrSync(FactKind.NR_CELL, it, sim, out) }
         }
-        nrAggregation(tree, sim, out)
+        nrAggregation(tree, sim, carried = false, out)
         nrServing(tree, sim, out)
         userPlane(tree.find("radioBearerConfig"), out)
         locationAsked(tree, out)
-        tree.find("measConfig")?.let { measuring(nrMeasurements.getOrPut(sim) { Measurements() }, it, nr = true, out) }
+        tree.find("measConfig")?.let { nrMeasuring(it, sim, carried = false, out) }
         val group = tree.find("masterCellGroup")
         drx(nrDrx, sim, group?.child("mac-CellGroupConfig")?.child("drx-Config"), out)
         changed(nrPower, sim, group?.child("physicalCellGroupConfig")?.child("p-NR-FR1")?.value)?.let { out += MessageFact(FactKind.POWER_NR, it) }
@@ -2453,6 +2514,22 @@ class MessageFacts {
         target?.let { out += MessageFact(FactKind.REDIRECT, it) }
     }
 
+    /**
+     * The cell a HANDOVER TO UTRAN COMMAND sends the phone to: that of the first radio link, with its cell ID where the
+     * link gives it; cells of the links beside it (soft handover from the start) follow as in an active set update.
+     */
+    private fun umtsTarget(links: List<AsnNode>, channel: Int?): MessageFact {
+        val codes = links.mapNotNull { it.find("primaryScramblingCode")?.value }
+        val id = links.first().find("cell-id")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 28 }?.first
+        val band = channel?.let(::wcdmaBandForUarfcn)
+        val text = listOfNotNull(if (band != null) "3G B$band" else "3G", codes.firstOrNull()?.let { "PSC $it" }, id?.let(::umtsCell)) + codes.drop(1).map { "+PSC $it" }
+        val cells = codes.mapIndexedNotNull { index, code -> code.toIntOrNull()?.let { NamedCell(Rat.WCDMA, channel ?: -1, it, id = if (index == 0) id ?: -1 else -1) } }
+        return MessageFact(FactKind.HANDOVER, text.joinToString(" · "), cells = cells)
+    }
+
+    /** A UC-Id, 28 bits: the RNC and the cell. */
+    private fun umtsCell(id: Long): String = "RNC ${id ushr 16} · CID ${id and 0xFFFF}"
+
     private fun umtsState(tree: AsnNode, out: MutableList<MessageFact>) {
         val state = tree.find("rrc-StateIndicator")?.value ?: return
         out += MessageFact(FactKind.RRC_STATE, state.uppercase().replace('-', '_'))
@@ -2478,7 +2555,7 @@ class MessageFacts {
     /** SIB3: cell ID (RNC and CID of its 28 bits), barring, the level to camp on and the power allowed. */
     private fun umtsSib3(sib: AsnNode, out: MutableList<MessageFact>) {
         sib.find("cellIdentity")?.value?.let(ReadableTree::bits)?.takeIf { it.second == 28 }?.first?.let { id ->
-            out += MessageFact(FactKind.CELL, "RNC ${id ushr 16} · CID ${id and 0xFFFF}", cells = listOf(NamedCell(Rat.WCDMA, nowChannel ?: -1, id = id)))
+            out += MessageFact(FactKind.CELL, umtsCell(id), cells = listOf(NamedCell(Rat.WCDMA, nowChannel ?: -1, id = id)))
         }
         if (sib.find("cellBarred")?.children?.firstOrNull()?.name == "barred") out += MessageFact(FactKind.CELL_BARRED)
         // Qrxlevmin in 2 dBm steps from the odd values (25.304 5.2.6.1).
@@ -2682,8 +2759,11 @@ class MessageFacts {
         return MessageFact(FactKind.CODEC_HD, listOfNotNull(name, band).joinToString(" "))
     }
 
-    /** "+4915112345678" from "<sip:+4915112345678@ims…>" or "<tel:+49…>"; null if anonymous. */
-    private fun number(header: String?): String? = header?.let { Regex("(?:sip:|tel:)(\\+?\\d{3,})").find(it)?.groupValues?.get(1) }
+    /**
+     * "+4915112345678" from "<sip:+4915112345678@ims…>" or "<tel:+49…>", "17" from "<tel:17;phone-context=…>"; null if
+     * anonymous. The digits must be the whole user part: an IP address or an identifier may begin with some too.
+     */
+    private fun number(header: String?): String? = header?.let { PARTY_NUMBER.find(it)?.groupValues?.get(1) }
 
     /** A BYE's Reason (RFC 3326): its text, else the Q.850 cause. */
     private fun reason(header: String?): String? {
@@ -2846,6 +2926,11 @@ class MessageFacts {
     }
 
     /** NR CA in a cell group: added cells (with band) and released ones. */
+    private fun nrAggregation(tree: AsnNode, sim: Int, carried: Boolean, out: MutableList<MessageFact>) {
+        val parts = listOfNotNull(tree.find("sCellToReleaseList"), tree.find("sCellToAddModList"))
+        if (parts.isNotEmpty()) once(nrAggregated, parts, sim, carried, out) { nrAggregation(tree, sim, it) }
+    }
+
     private fun nrAggregation(tree: AsnNode, sim: Int, out: MutableList<MessageFact>) {
         val cells = nrSecondaries.getOrPut(sim) { HashMap() }
         val released = tree.find("sCellToReleaseList")?.children.orEmpty().map { item -> item.value?.toIntOrNull()?.let { index -> cells.remove(index) } }
@@ -3141,6 +3226,9 @@ class MessageFacts {
     private fun AsnNode.number(name: String): Int? = child(name)?.value?.toIntOrNull()
 
     companion object {
+        /** How far apart the two copies of one NR configuration are logged at most ([Applied]). */
+        private const val COPY_MS = 100L
+
         private val LTE_RRC = setOf(
             "System Information Block Type 1", "System Information", "RRC Connection Request", "RRC Connection Resume Request", "RRC Connection Reject",
             "RRC Connection Setup", "RRC Connection Reestablishment Request", "Security Mode Command", "RRC Connection Release", "RRC Connection Reconfiguration",
@@ -3176,6 +3264,7 @@ class MessageFacts {
             "Measurement Report", "Immediate Assignment",
             "Physical Information", "Paging Request Type 1", "Paging Request Type 2", "Paging Request Type 3", "Handover Failure", "Assignment Failure",
         )
+        private val PARTY_NUMBER = Regex("(?:sip:|tel:)(\\+?\\d+)(?=[@;>?,\\s]|$)")
         private val EVS_BAND = Regex("[ ;]bw(?:-recv)?=([a-z-]+)", RegexOption.IGNORE_CASE)
         private val GML_POINT = Regex("<(?:\\w+:)?pos>\\s*(-?\\d+(?:\\.\\d+)?)\\s+(-?\\d+(?:\\.\\d+)?)")
 
@@ -3246,6 +3335,9 @@ class MessageFacts {
 
         /** The p-a, dB, that keeps the power equal in all symbols, by P_B: 1, 1/2, 1/3 and 1/4 (36.331 p-a). */
         private val MATCHED_P_A = listOf("0", "−3", "−4.77", "−6")
+
+        /** How far apart one cell's SIB1 and MIB come from one reading: up to 49 ms in logs, about a second when read anew. */
+        private const val ONE_READING_MS = 100
 
         /** PDU session type names (24.501 §9.11.4.11). */
         private val SESSION_TYPES = mapOf(1 to "IPv4", 2 to "IPv6", 3 to "IPv4v6", 4 to "Unstructured", 5 to "Ethernet")

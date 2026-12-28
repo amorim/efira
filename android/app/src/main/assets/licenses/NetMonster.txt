@@ -1,0 +1,5 @@
+gNB ID lengths of mobile networks (com.efira.app.modem.GnbLengths, and the same lists in Efira Viewer)
+
+Source: the operators page of NetMonster, https://netmonster.app/operators, read on 2026-12-28.
+Changed: rewritten as lists in the code, the confirmed ones apart from the others; the lengths of 23, 27 and 30 bits left out;
+262-23, which the page has no length for, added.

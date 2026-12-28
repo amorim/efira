@@ -67,7 +67,7 @@ internal class MessageStations(private val session: ModemSession, private val sl
     fun wordsOf(message: L3Message): String {
         if (message.facts.all { it.cells.isEmpty() }) return ""
         return words.getOrPut(message) {
-            message.facts.flatMap { of(it, message.at) }.filterNotNull().joinToString(" ") { "${stationLabel(it)} ${it.site.name}" }
+            message.facts.flatMap { of(it, message.at) }.filterNotNull().joinToString(" ") { "${stationLabel(it)} ${it.title}" }
         }
     }
 
@@ -96,8 +96,8 @@ internal fun rememberMessageStations(services: EfiraApp.Services, session: Modem
     }
 }
 
-/** A file's cell by its node and number, "eNB 13321/1"; the site's name where the file has no node. "?" as in the cell table. */
-internal fun stationLabel(match: FileMatch): String = (nodeLabel(match) ?: match.site.name) + if (match.ambiguous) " ?" else ""
+/** A file's cell by its node and number, "eNB 13321/1"; its name where the file has no node. "?" as in the cell table. */
+internal fun stationLabel(match: FileMatch): String = (nodeLabel(match) ?: match.title) + if (match.ambiguous) " ?" else ""
 
 internal fun nodeLabel(match: FileMatch): String? {
     val cell = match.cell

@@ -294,7 +294,7 @@ private enum class CustomizeSection(@StringRes val title: Int, val tile: Dp, val
                 pciFormat, nrCellIdFormat, gnbLength, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat,
             )
             CA -> listOf(modemCaLayout, modemCaColumns, modemSccInk)
-            PAGES -> listOf(modemNamesSide, modemDensePages, modemTitleVoice, modemChartLine, modemChartFill)
+            PAGES -> listOf(modemNamesSide, modemDensePages, modemTitleVoice, modemTitleGps, modemChartLine, modemChartFill)
             COLOURS -> listOf(modemHighlights, modemLegends) + HighlightPlace.entries.map { highlightPlace(it) }
             LISTS -> listOf(modemListOrder, modemMessagePane, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow)
         }
@@ -512,6 +512,8 @@ private fun PagesSection(settings: Settings, scope: Int?, look: ModemCustom, onD
     SwitchRow(R.string.modem_dense_pages, settings.modemDensePages.inScope(scope))
     RowLine()
     SwitchRow(R.string.modem_title_voice, settings.modemTitleVoice.inScope(scope), R.string.modem_title_voice_hint)
+    RowLine()
+    SwitchRow(R.string.modem_title_gps, settings.modemTitleGps.inScope(scope), R.string.modem_title_gps_hint)
     RowLine()
     val line = settings.modemChartLine.inScope(scope)
     ChoiceRow(

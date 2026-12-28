@@ -7,9 +7,6 @@ import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.ShellLinks
-import com.efira.app.R
-import com.efira.app.ui.modem.SaSessionItem
-import com.efira.app.ui.modem.saSessionItems
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -157,11 +154,9 @@ class NrRadioSessionsTest {
         later += 1_000
         assertTrue(tracker.on(rrc("Measurement Report", log = L3.NR_RRC)))
         assertTrue(tracker.of(0)!!.nasSilent)
-        assertEquals(listOf(R.string.modem_sessions_nas_silent), saSessionItems(tracker.of(0)).map { (it as SaSessionItem.Note).text })
         // One 5G NAS log from any SIM: the modem does log it.
         assertTrue(tracker.on(rrc("Registration Complete", hex("7e0043"), L3Layer.NR_MM)))
         assertFalse(tracker.of(0)!!.nasSilent)
-        assertEquals(listOf(R.string.modem_sessions_none), saSessionItems(tracker.of(0)).map { (it as SaSessionItem.Note).text })
     }
 
     @Test
@@ -180,10 +175,12 @@ class NrRadioSessionsTest {
 
         tracker.on(ShellLinks(1, 1, 1, named))
         on("RRC Reconfiguration", reconfiguration(listOf(drb(1, 1, listOf(5)))))
-        assertEquals(listOf("link-rmnet_data0", "link-rmnet_data6", "radio-1:1", "note-${R.string.modem_sessions_partial}"), saSessionItems(tracker.of(0)).map { it.id })
-        // Leaving for idle keeps the list's shape.
-        on("RRC Release", node("message"))
-        assertEquals("radio-1:1", saSessionItems(tracker.of(0))[2].id)
+        // RRC's session 1 is one of the two, and nothing tells which.
+        val sessions = tracker.of(0)!!
+        assertEquals(listOf(null, null), sessions.saCards().map { it.identity })
+        assertEquals(listOf("9", null), sessions.saCards().map { it.qosClass })
+        assertEquals(listOf(1), sessions.radioSessions.map { it.identity })
+        assertEquals(listOf("2001:db8::53"), sessions.proxies(emptyList()))
     }
 
     @Test

@@ -1,5 +1,48 @@
 # What's new in Efira for Android
 
+## v1.95-beta (1943) · 2026-12-28
+
+- Xiaomi with Snapdragon without root (Shizuku): the modem's own log, live — carriers, speeds, MCS, power, RACH, sessions, calls, Signalling and Events. On Android 14 and later the phone's logger starts by itself, on older phones (Mi 8 … Xiaomi 12) Efira starts it through the dialer.
+- Motorola without root (Shizuku): the modem's own log, live, on Snapdragon and MediaTek — carriers, speeds, sessions, calls and Signalling. Some Snapdragon models need «Enable verbose vendor logging» in Developer options.
+- Google Pixel 6–10 without root (Shizuku): RRC and NAS messages in Signalling, and Sessions, 11–25s late; LTE connections and radio link failures in Events within about a second.
+- Without root: the phone's logger no longer keeps recording and draining the battery after Shizuku is killed or the phone restarts (Samsung, MediaTek).
+- Without root: if Shizuku is not running, the modem page says so and opens it.
+- Without root: Sessions on LTE shows QCI at once, without airplane mode.
+- Without root, 5G NSA: the 5G leg no longer stays a row of dashes, an LTE SCell no longer takes the PCell's channel; on Honor the LTE PCI is no longer shown as the 5G one.
+- Without root, Snapdragon: SCell bandwidths are no longer mixed up when all carriers have the same PCI.
+- Without root, Samsung with Snapdragon: Events shows LTE cell changes and the cause of a radio link failure; *#0011# adds 5G BLER, LTE PUSCH power and the codec of a 2G call.
+- Info → CA without root: on Snapdragon «Refresh» asks the modem again until the lists are complete; combinations on vivo and on Galaxy with Exynos are fixed.
+- MediaTek: the third LTE carrier is no longer missing on Dimensity 8400; a neighbour is no longer taken for a second 5G carrier; LTE RSSI is of the whole channel; Power headroom no longer jumps with two uplink carriers.
+- 5G: Beamforming section — SSB beams with their levels, CSI-RS choice and the PMI grid.
+- Sessions: one card per session before and after airplane mode, dashes are filled in place.
+- Cell Configurations with root: «5G & Calls» (EN-DC, DCNR, VoPS, IMS Voice, CS Fallback), roaming and manual network selection.
+- 5G: the gNB ID length is known in advance for 121 networks, so «Auto» no longer shows 24+12 where it is 22+14 or 28+8.
+- 3G on Snapdragon: a new cell is P at once; right CQI, HICH and iBLER; no noise among the neighbours.
+- 3G on Exynos: UARFCN and PSC of both DC-HSDPA carriers, RSCP and EcNo of the main one; HSDPA figures no longer vanish in the middle of a connection.
+- 5G on Exynos: uplink RB, BLER and modulation on more phones; a dash instead of 0.00 where the uplink PHY rate can't be counted.
+- 5G on Snapdragon: grants and uplink are shown on the right carrier with many mmWave carriers, no more false third uplink carrier on n257; SINR and PUSCH, PUCCH and SRS power also when 5G is on SIM 2.
+- Qualcomm, LTE TDD: Timing Advance is checked against RACH, so the distance no longer comes out 3 km too long.
+- Modem crash: the pages stay with the last data instead of «No SIM card».
+- Logs and history: Beamforming, BWP and bandwidth no longer disappear in the seconds without a network.
+- Forcing without root, Snapdragon: a refused lock no longer leaves the phone without LTE, 3G and 2G; band locks on the newest modems (X85, X105).
+- Forcing without root, MediaTek: a lock to a whole channel no longer ends with «List is empty», templates with it work.
+- Forcing, Galaxy with Exynos and root: the modem's menu opens on phones that ask for a SIM first.
+- Map, collected sites: a new azimuth editor by sectors; «Omni» for antennas that look everywhere; «Split» for one eNB / gNB in several places; eNB and gNB under the site's name.
+- Map: a line or a beam to the site (Line / Beam); sectors are easier to see (Faint / Clear / Bold); estimated azimuths are rounded to tens.
+- Cell files: where a site has no name, the cell is shown by its own name.
+- Signalling: LTE handovers to 5G and 3G are decoded field by field, with the target cell in the hint; cell power from SIB2 names its band; MIB shows the cell's own EARFCN; highlighted bands are coloured in UE Capability.
+- Calls: Loss Rate and RoHC Rate as bars; numbers of one or two digits in SIP.
+- Settings: Units — feet, miles and mph.
+- Customize → Pages: a mark in the title after 10s without a GPS fix (off by default).
+- Refresh interval: Efira says when the phone gives new data less often than chosen.
+- Requirements: root, Shizuku, the modem log and permissions in their own rows, with a button where something is missing.
+- Logs: an exported file can be saved to the phone, not only shared.
+- Pixel and Exynos with root: turning Raw DIAG off no longer writes messages to the log twice.
+- Root: if root is gone (temporary root), Shizuku and service mode work again; scripts no longer ask for root at every call.
+- Info → SIM: empty entries of the operator's network list are no longer shown as «000 000».
+- 5G: a larger Timing Advance number in the header.
+- Other fixes.
+
 ## v1.9-beta (1826) · 2026-12-26
 
 - Modem log without root (Shizuku), MediaTek: carriers, neighbours, speeds, RACH, sessions, calls and Signalling from the phone's own logger, on Dimensity and Helio (Xiaomi/Samsung/vivo); also Info → Modem and NVRAM (Xiaomi).

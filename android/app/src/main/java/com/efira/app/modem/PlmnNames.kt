@@ -35,7 +35,8 @@ class PlmnNames private constructor(private val countries: Map<String, String>, 
         private fun read(context: Context): PlmnNames =
             runCatching { context.assets.open("plmn.tsv").bufferedReader().useLines(::parse) }.getOrElse { parse(emptySequence()) }
 
-        internal fun parse(lines: Sequence<String>): PlmnNames {
+        /** The table from its [lines], as the asset has them. */
+        fun parse(lines: Sequence<String>): PlmnNames {
             val countries = HashMap<String, String>(256)
             val networks = HashMap<String, String>(4096)
             for (line in lines) {

@@ -55,7 +55,7 @@ internal class AndroidExtras(private val context: Context) {
     /** Service state by subscription, from the listener: MIUI returns none through the getter. */
     private val states = ConcurrentHashMap<Int, ServiceState>()
     private val listening = HashMap<Int, Any>()
-    private val configs = HashMap<Int, Pair<Long, CarrierFacts?>>()
+    private val configs = ConcurrentHashMap<Int, Pair<Long, CarrierFacts?>>()
 
     private val networkShown = HashMap<Int, AndroidNetwork>()
     private val ratesShown = HashMap<Int, AndroidRates>()
@@ -113,6 +113,23 @@ internal class AndroidExtras(private val context: Context) {
         return out
     }
 
+    /**
+     * Each SIM's network by slot, for a source that reads the modem itself; nothing is logged. Goes by what Android
+     * last sent to the listeners, so asking often is cheap. Without the carriers' widths and the anchor's CA bands: they
+     * lag the modem's own figures.
+     */
+    @SuppressLint("MissingPermission")
+    fun networks(sims: List<Sim>): Map<Int, AndroidNetwork> {
+        val manager = telephony ?: return emptyMap()
+        listen(manager, sims.map { it.subscriptionId }.toSet())
+        return sims.associate { sim ->
+            val own = manager.createForSubscriptionId(sim.subscriptionId)
+            val state = states[sim.subscriptionId] ?: runCatching { own.serviceState }.getOrNull()
+            val network = runCatching { network(own, state, sim, emptyList()) }.getOrDefault(AndroidNetwork())
+            sim.slot to network.copy(caBands = emptyList(), bandwidthsKhz = emptyList())
+        }
+    }
+
     /** A new log began: the next reading logs the state again, changed or not. */
     fun logBegan() {
         again = true
@@ -121,10 +138,12 @@ internal class AndroidExtras(private val context: Context) {
     /** Unregisters the listeners and forgets what was logged, so the next reading logs everything again. */
     fun stop() {
         val manager = telephony
-        if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            for (callback in listening.values) runCatching { manager.unregisterTelephonyCallback(callback as TelephonyCallback) }
+        synchronized(listening) {
+            if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                for (callback in listening.values) runCatching { manager.unregisterTelephonyCallback(callback as TelephonyCallback) }
+            }
+            listening.clear()
         }
-        listening.clear()
         icons.clear()
         states.clear()
         networkShown.clear()
@@ -198,7 +217,7 @@ internal class AndroidExtras(private val context: Context) {
     }
 
     /** Carrier config facts, re-read every [CONFIG_MS]: they change with the SIM or an update. */
-    private fun config(subscriptionId: Int): CarrierFacts? {
+    fun config(subscriptionId: Int): CarrierFacts? {
         val now = SystemClock.elapsedRealtime()
         configs[subscriptionId]?.let { (at, facts) -> if (now - at < CONFIG_MS) return facts }
         val bundle = runCatching { carrierConfig?.getConfigForSubId(subscriptionId) }.getOrNull()
@@ -230,7 +249,7 @@ internal class AndroidExtras(private val context: Context) {
     }
 
     /** Listens to each SIM's service state and status bar icon (Android 12+); the icon is not available otherwise. */
-    private fun listen(manager: TelephonyManager, subscriptions: Set<Int>) {
+    private fun listen(manager: TelephonyManager, subscriptions: Set<Int>): Unit = synchronized(listening) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
         for (gone in listening.keys - subscriptions) {
             runCatching { manager.unregisterTelephonyCallback(listening.remove(gone) as TelephonyCallback) }

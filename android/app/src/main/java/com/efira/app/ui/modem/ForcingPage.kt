@@ -2767,7 +2767,7 @@ private fun ShizukuSetup(modem: ModemMonitor, status: ShizukuForcing.Status) {
                     when (phase) {
                         ShizukuForcing.Phase.NOT_INSTALLED -> {
                             AppButton(stringResource(R.string.shizuku_check_again), { modem.shizuku.probe() }, kind = ButtonKind.GHOST, height = 32.dp)
-                            AppButton(stringResource(R.string.shizuku_install), { openStore(context) }, height = 32.dp)
+                            AppButton(stringResource(R.string.shizuku_install), { openShizukuStore(context) }, height = 32.dp)
                         }
                         ShizukuForcing.Phase.NOT_RUNNING -> {
                             AppButton(stringResource(R.string.shizuku_check_again), { modem.shizuku.probe() }, kind = ButtonKind.GHOST, height = 32.dp)
@@ -2795,7 +2795,7 @@ private fun ShizukuSetup(modem: ModemMonitor, status: ShizukuForcing.Status) {
 }
 
 /** Opens Shizuku in the app store, or its website if there is no store app. */
-private fun openStore(context: android.content.Context) {
+internal fun openShizukuStore(context: android.content.Context) {
     val id = com.efira.app.modem.shizuku.ShizukuAccess.PACKAGE
     val market = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("market://details?id=$id"))
     val web = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse("https://shizuku.rikka.app/download/"))

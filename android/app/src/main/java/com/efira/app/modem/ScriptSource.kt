@@ -23,8 +23,9 @@ import java.io.File
  *   {"rat": "LTE", "role": "PRIMARY", "mcc": "262", "mnc": "02", "cellId": 28595743, "pci": 97, "arfcn": 1500, "band": 3,
  *    "bandwidthKhz": 20000, "rsrp": -95, "rsrq": -11, "rssi": -67, "sinr": 12.5, "cqi": 11, "timingAdvance": 7}]}]}]}`
  *
- * A SIM may carry `"diag"` with the root helper's statistics as sent (DiagStats.parse). Diagnostics-fed data appears
- * only for root sources, so a top-level `"as": "SHANNON"` (or "QUALCOMM") marks the readings as coming from one.
+ * A frame without SIMs is read as a restarting modem ([Blocked.NO_SIM]). A SIM may carry `"diag"` with the root helper's
+ * statistics as sent (DiagStats.parse). Diagnostics-fed data appears only for root sources, so a top-level
+ * `"as": "SHANNON"` (or "QUALCOMM") marks the readings as coming from one.
  */
 class ScriptSource(private val file: File) {
     fun readings(): Flow<Reading> = flow {
@@ -38,7 +39,8 @@ class ScriptSource(private val file: File) {
         val kind = root?.text("as")?.let { name -> SourceKind.entries.firstOrNull { it.name == name } } ?: SourceKind.SCRIPT
         var at = 0
         while (true) {
-            emit(Reading.Cells(RadioSnapshot(kind, System.currentTimeMillis(), frames[at % frames.size].sims())))
+            val sims = frames[at % frames.size].sims()
+            emit(if (sims.isEmpty()) Reading.Stopped(Blocked.NO_SIM) else Reading.Cells(RadioSnapshot(kind, System.currentTimeMillis(), sims)))
             at++
             delay(interval)
         }

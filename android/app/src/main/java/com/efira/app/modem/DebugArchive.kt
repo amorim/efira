@@ -20,6 +20,12 @@ import androidx.core.content.ContextCompat
 import com.efira.app.BuildConfig
 import com.efira.app.modem.qc.RootAccess
 import com.efira.app.modem.qc.RootShell
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -45,6 +51,39 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
     class Result(val file: File, val name: String, val size: Long, val root: Boolean)
 
     private val dir get() = File(context.cacheDir, DIR)
+
+    /**
+     * The archive being collected and the last one made, one for the whole app: the work goes on when its page is left, and
+     * a second one would begin in the same folder.
+     */
+    object Now {
+        private val _making = MutableStateFlow<String?>(null)
+        private val _made = MutableStateFlow<Result?>(null)
+        private val _failure = MutableStateFlow<Throwable?>(null)
+
+        /** The step being collected; null when idle. */
+        val making = _making.asStateFlow()
+        val made = _made.asStateFlow()
+        val failure = _failure.asStateFlow()
+
+        /** Starts one unless one is being collected. */
+        fun collect(scope: CoroutineScope, archive: DebugArchive) {
+            if (!_making.compareAndSet(null, "")) return
+            _made.value = null
+            _failure.value = null
+            scope.launch(Dispatchers.IO) {
+                try {
+                    _made.value = archive.build { _making.value = it }
+                } catch (stopped: CancellationException) {
+                    throw stopped
+                } catch (failure: Throwable) {
+                    _failure.value = failure
+                } finally {
+                    _making.value = null
+                }
+            }
+        }
+    }
 
     /** Collects everything and zips it; blocks a few seconds (up to a minute with root). [progress] gets each step. */
     fun build(progress: (String) -> Unit): Result {
@@ -80,7 +119,10 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         var root = false
         step("root") { root = RootShell.ask() == RootAccess.GRANTED }
 
-        step("journal") { write("journal.txt", journal()) }
+        step("journal") {
+            write("journal.txt", journal())
+            ModemJournal.before(File(context.filesDir, "journal"))?.let { write("journal-before.txt", it) }
+        }
         step("telephony") { write("telephony.txt", telephony()) }
         step("settings") { write("settings.txt", settings()) }
         step("crashes") { for (crash in CrashLog.records(context)) crash.record?.let { it.copyTo(File(work, "crashes/${it.name}")) } }
@@ -91,17 +133,22 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         // UNISOC without root: which services, sockets and log daemons the shell sees (for the AT bridge).
         if (com.efira.app.modem.unisoc.UnisocSource.likely()) step("unisoc probe") { unisocProbe(work) }
         // Motorola's own telephony extension: what its read-only calls answer as the shell user (Shizuku).
-        if (Build.MANUFACTURER.equals("motorola", ignoreCase = true)) step("motorola") { write("modem-log/motorola.txt", motorola()) }
+        if (Build.MANUFACTURER.equals("motorola", ignoreCase = true)) step("motorola") { modem.motoReport()?.let { write("modem-log/motorola.txt", it) } }
         // Samsung's *#0011# without root: the last screen the reader saw and what it read of it.
         step("servicemode") { com.efira.app.modem.shizuku.ServiceModeTrace.text()?.let { write("modem-log/samsung-servicemode.txt", it) } }
         // Samsung's own modem log without root: how its start went.
         if (modem.samsungLogHere && com.efira.app.modem.shizuku.ShizukuAccess.allowed()) step("samsung log") {
-            write("modem-log/samsung-log.txt", com.efira.app.modem.shizuku.SamsungSilentLog.report(modem.samsungLogState.value))
+            if (modem.pixelLogHere) write("modem-log/pixel-log.txt", modem.pixelReport().orEmpty())
+            else if (modem.motoRecorderHere) write("modem-log/moto-recorder.txt", com.efira.app.modem.moto.MotoRecorder.report(modem.samsungLogState.value) + "\n\n" + modem.loggerPace())
+            else if (modem.xiaomiLogHere) write("modem-log/xiaomi-log.txt", com.efira.app.modem.shizuku.XiaomiLog.report(context, modem.samsungLogState.value) + "\n\n" + modem.loggerPace())
+            else write("modem-log/samsung-log.txt", com.efira.app.modem.shizuku.SamsungSilentLog.report(modem.samsungLogState.value))
         }
         step("modem log") { modemLog(work) }
         step("crash log") { crashLog(work) }
         // Qualcomm: the newest raw payload of each log code (versions differ between modems).
         step("diag raw") { modem.diagRaws()?.let { write("modem-log/diag-raw.json", it) } }
+        // Shannon: physical-layer records of a length the helper does not know (a newer interface), a few of each.
+        step("shannon records") { modem.shannonOddRecords()?.let { write("modem-log/shannon-records.json", it) } }
         // MediaTek (untested): the last 4 MB of the phone logger's modem log, raw material for decoders, and the
         // helper's view of the logger and the AT channel.
         step("mediatek") {
@@ -220,30 +267,6 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         }
     }
 
-    /** Motorola telephony extension as the shell user (Shizuku) sees it; read-only calls plus the refused ones. */
-    private fun motorola(): String = buildString {
-        if (!com.efira.app.modem.shizuku.ShizukuAccess.allowed()) {
-            appendLine("Shizuku is not running or has not allowed this app; the Motorola service is read as the shell user through it.")
-            return@buildString
-        }
-        appendLine(com.efira.app.modem.shizuku.ShizukuAccess.summary(context))
-        val manager = context.getSystemService(SubscriptionManager::class.java)
-        val subs = (0..1).mapNotNull { SimSlots.subscription(manager, it) }.distinct()
-            .filter { it >= 0 }.ifEmpty { listOf(SubscriptionManager.getDefaultSubscriptionId()) }
-        val service = com.efira.app.modem.shizuku.MotorolaService(com.efira.app.modem.shizuku.ShizukuGate)
-        // One budget for all SIMs: each echolocate index is a query of the modem.
-        val until = System.currentTimeMillis() + MOTOROLA_MS
-        try {
-            for (subId in subs) {
-                appendLine(service.probe(subId, totalMs = (until - System.currentTimeMillis()).coerceAtLeast(1_000L)))
-                appendLine()
-            }
-        } finally {
-            service.close()
-        }
-        modem.motoReport()?.let(::append)
-    }
-
     // ---- what the app knows ----
 
     private fun summary(started: Long, root: Boolean, modemText: String, timings: String, problems: String): String = buildString {
@@ -355,7 +378,7 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         for (sim in state.sims) {
             append('\n')
             line("SIM ${sim.sim.slot + 1}", "${sim.sim.carrier}, ${sim.sim.mode.label}, operator ${sim.operator?.title ?: "—"}" + if (sim.sim.limited) ", LIMITED SERVICE" else "")
-            sim.primary?.let { line("  Serving site", it.file?.let { file -> "${file.site.name} (${file.fileName})" } ?: "not named") }
+            sim.primary?.let { line("  Serving site", it.file?.let { file -> "${file.title} (${file.fileName})" } ?: "not named") }
             for (cell in sim.sim.cells) append("    ").append(cell).append('\n')
             sim.sim.diag?.let { append("    diag: ").append(it).append('\n') }
         }
@@ -707,7 +730,6 @@ class DebugArchive(private val context: Context, private val modem: ModemMonitor
         const val DIR = "debug"
 
         /** What Motorola's telephony service may take of the archive's time, all SIMs together. */
-        private const val MOTOROLA_MS = 25_000L
 
         /** Larger modem logs are left out (too big to send through a messenger). */
         private const val LOG_MAX = 40L shl 20

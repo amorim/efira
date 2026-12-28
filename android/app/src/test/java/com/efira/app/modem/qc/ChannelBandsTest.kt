@@ -135,11 +135,24 @@ class ChannelBandsTest {
         assertEquals(3012, wcdmaDownlinkForUplink(2787))
         assertEquals(9800, wcdmaDownlinkForUplink(9400))
         assertNull(wcdmaDownlinkForUplink(20000))
-        // Every general channel's frequency maps back to a channel on that frequency.
+        // Every general channel's frequency maps back to a channel on that frequency; an additional one's, 100 kHz off
+        // the raster, to a neighbour of it.
+        var additional = 0
         for (uarfcn in 0..16383) {
             val mhz = wcdmaDownlinkMhz(uarfcn) ?: continue
-            assertEquals("$uarfcn", mhz, wcdmaDownlinkMhz(wcdmaUarfcnForMhz(mhz)!!)!!, 1e-9)
+            val off = Math.abs(mhz - wcdmaDownlinkMhz(wcdmaUarfcnForMhz(mhz)!!)!!)
+            if (off > 1e-6) { assertEquals("$uarfcn", 0.1, off, 1e-6); additional++ }
         }
+        // TS 25.101, table 5.2: 12 of band 2, 9 of 4, 6 of 5, 14 of 7, 12 of 10, 5 of 12, 2 of 13, 2 of 14, 3 of 19, 13 of 25, 11 of 26.
+        assertEquals(89, additional)
+        assertEquals(4, wcdmaBandForUarfcn(1887))
+        assertEquals(2112.5, wcdmaDownlinkMhz(1887)!!, 1e-9)
+        assertEquals(1662, wcdmaUplinkForDownlink(1887))
+        assertEquals(1932.5, wcdmaDownlinkMhz(412)!!, 1e-9)
+        assertEquals(12, wcdmaUplinkForDownlink(412))
+        assertEquals(1992.5, wcdmaDownlinkMhz(6592)!!, 1e-9)
+        assertEquals(listOf(5, 6), wcdmaBandsForUarfcn(1037))
+        assertNull(wcdmaBandForUarfcn(1888))
 
         assertEquals(900, gsmBandForArfcn(37))
         assertEquals(900, gsmBandForArfcn(1000))

@@ -121,10 +121,15 @@ private fun json(c: DiagNrCarrier, code: (Rat, Int) -> Int): JSONObject = JSONOb
     .text("ul_tx_mode", c.ulTxMode).number("ul_pwr", c.ulPower).number("ul_pucch", c.ulPucch).number("ul_bler", c.ulBler)
     .counts("mods", c.mods).counts("ul_mods", c.ulMods).long("ul_arfcn", c.ulArfcn).number("ul_srs", c.ulSrs)
     .apply { c.ulConfigured?.let { put("ul_conf", it) }; c.activated?.let { put("act", it) } }
-    .number("dl_gr", c.dlGrants).number("ul_gr", c.ulGrants).int("ssb", c.ssb).number("csi_rsrp", c.csiRsrp)
+    .number("dl_gr", c.dlGrants).number("dl_slots", c.dlSlots).number("ul_gr", c.ulGrants).int("ssb", c.ssb).number("csi_rsrp", c.csiRsrp)
     .counts("al", c.dciLevels?.map(Int::toLong)).counts("dci", c.dciFormats?.map(Int::toLong))
     .number("ul_mac", c.ulMacMbps).number("ul_phy", c.ulPhyMbps).number("dl_phy", c.dlPhyMbps).number("mbps", c.dlMacMbps).number("ul_phr", c.ulHeadroom)
     .apply { if (c.scg) put("scg", true); if (c.pscell) put("pscell", true) }
+    .apply { c.pmi?.let { put("pmi", json(it)) } }
+
+/** As [DiagStats] reads it back. */
+internal fun json(p: com.efira.app.modem.NrPmi): JSONArray =
+    JSONArray().also { list -> (listOf(p.rank, p.cri ?: -1, p.report ?: -1, p.i2) + p.i1 + listOfNotNull(p.i11Bits)).forEach { list.put(it) } }
 
 private fun json(r: RtpStream): JSONArray = JSONArray().put(r.spanMs).put(r.packets).put(r.bytes ?: JSONObject.NULL).put(r.lost).put(r.payloadBytes).put(r.payloadType)
     .put(round(r.jitterMs)).put(r.clockHz).put(r.total ?: JSONObject.NULL).put(r.totalLost).put(r.modemDropped ?: JSONObject.NULL).put(r.modemLate ?: JSONObject.NULL)
@@ -144,6 +149,7 @@ private fun json(g: DiagGprs): JSONObject = JSONObject().put("dl_ts", g.dlTimesl
 
 private fun json(g: DiagGsm): JSONObject = JSONObject().number("ci", g.ci).int("tx", g.txDbm).int("ta", g.timingAdvance)
     .int("dsc", g.dsc).int("bcch_arfcn", g.bcchArfcn).int("ba", g.baCount).int("surround", g.surroundCount).apply {
+    g.codec?.let { put("codec", it) }
     g.dedicated?.let { d ->
         val channel = JSONObject().int("type", d.type).int("sub", d.subchannel).int("tn", d.timeslot).int("hop", d.hopping?.let { if (it) 1 else 0 })
             .int("maio", d.maio).int("hsn", d.hsn).int("arfcn", d.arfcn).int("freqs", d.frequencies).int("cipher", d.cipher).int("mode", d.mode)
@@ -176,7 +182,7 @@ private fun json(w: DiagWcdma, code: (Rat, Int) -> Int): JSONObject = JSONObject
         // cell (0x4127 cellId/LAC/RAC) is omitted here: RadioCell carries the masked serving identity.
         if (w.cells.isNotEmpty()) {
             put("cells", JSONArray().also { list ->
-                for (c in w.cells) list.put(JSONArray().put(c.uarfcn).put(code(Rat.WCDMA, c.psc)).put(orNull(c.rscp)).put(orNull(c.ecio)).put(c.set))
+                for (c in w.cells) list.put(JSONArray().put(c.uarfcn).put(c.psc?.let { code(Rat.WCDMA, it) } ?: JSONObject.NULL).put(orNull(c.rscp)).put(orNull(c.ecio)).put(c.set))
             })
         }
         w.hsdpa?.let { h ->

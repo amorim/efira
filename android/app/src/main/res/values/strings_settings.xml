@@ -15,6 +15,9 @@
     <string name="set_theme_light">Light</string>
     <string name="set_theme_dark">Dark</string>
     <string name="set_theme_system">System</string>
+    <string name="set_lengths">Units</string>
+    <string name="set_lengths_metric">Metric</string>
+    <string name="set_lengths_imperial">Imperial</string>
     <string name="set_glass">Glass panels</string>
     <string name="set_glass_hint">Turn off if the app feels slow.</string>
     <string name="set_splash">Launch animation</string>
@@ -60,7 +63,7 @@
     <string name="set_raw_diag_all_size_unisoc">On a connection the modem writes 5–10 MB a second: the log grows by up to 3 GB an hour.</string>
     <string name="set_raw_diag_all_size_mtk">The modem sends about 6 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
     <string name="set_raw_diag_all_size">On a connection the modem sends up to 8 MB a second: the log grows by about 2 MB a second, some 7 GB an hour.</string>
-    <string name="set_raw_diag_all_restart">Samsung\'s logger starts over for it: the pages stand still for up to 10 seconds, now and when you switch back.</string>
+    <string name="set_raw_diag_all_restart">The phone\'s logger starts over for it: the pages stand still for up to 10 seconds, now and when you switch back.</string>
     <string name="set_raw_diag_all_drops">At hundreds of Mbit/s the modem can\'t send it all and skips some logs: the pages then show less than the real speed.</string>
     <string name="set_raw_diag_all_dci">Over DCI some modems restart during fast downloads: if yours does, set DIAG reading to Memory device.</string>
     <string name="set_raw_diag_all_phone">The phone works harder, heats up and drains the battery faster.</string>

@@ -77,12 +77,21 @@ class FileCell internal constructor(private val table: CellTable, internal val s
     companion object {
         /** NR: how many of the NCI's 36 bits are the gNB ID, if the file does not say. */
         const val DEFAULT_GNB_BITS = 24
+
+        /** The [azimuth] of an antenna that looks everywhere, «omni» in a file. */
+        const val ALL_ROUND = 400
+
+        /** «120°», or «omni». */
+        fun directionText(azimuth: Int): String = if (azimuth == ALL_ROUND) CellFileParser.OMNI else "$azimuth°"
     }
 }
 
 /** A site from the file: its cells, positioned at their centroid. A view of its [table], equal to any other view of it. */
 class FileSite internal constructor(internal val table: CellTable, private val at: Int) {
     val name: String get() = table.name(at)
+
+    /** The file names it, not only its cells. */
+    val isNamed: Boolean get() = table.isNamed(at)
     val mcc: Int get() = table.mcc(at)
     val mnc: Int get() = table.mnc(at)
     val lat: Double get() = table.lat(at)
@@ -470,7 +479,7 @@ object CellFileParser {
                     area = fields.long(areaColumn).toInt(), node = layout.node, cell = layout.cell,
                     code = fields.long(codeColumn).toInt(), channel = channel,
                     band = if (fields.find(bandColumn)) table.band(fields.chars, fields.from, fields.to) else bands.of(tech, channel),
-                    azimuth = azimuthOf(fields.double(azimuthColumn, layout.decimalComma)), gnbBits = layout.gnbBits,
+                    azimuth = azimuthOf(fields, azimuthColumn, layout.decimalComma), gnbBits = layout.gnbBits,
                     name = fields.text(nameColumn),
                     address = if (fields.find(addressColumn)) table.addresses.idOf(fields.chars, fields.from, fields.to) else -1,
                     description = if (fields.find(descriptionColumn)) table.descriptions.idOf(fields.chars, fields.from, fields.to) else -1,
@@ -489,6 +498,23 @@ object CellFileParser {
 
     /** Whole degrees from 0 to 359; −1 for none and for what is no direction (exports write 999 for an unknown one). */
     internal fun azimuthOf(degrees: Double): Int = if (degrees in -360.0..360.0) ((degrees.toInt() % 360) + 360) % 360 else -1
+
+    /** The same of a file's column, or [FileCell.ALL_ROUND]. */
+    internal fun azimuthOf(fields: CellFileFields, column: Int, decimalComma: Boolean): Int {
+        val degrees = azimuthOf(fields.double(column, decimalComma))
+        return if (degrees < 0 && fields.find(column) && isOmni(fields.chars, fields.from, fields.to)) FileCell.ALL_ROUND else degrees
+    }
+
+    internal fun azimuthOf(text: String): Int = if (isOmni(text.toCharArray(), 0, text.length)) FileCell.ALL_ROUND else text.toIntOrNull() ?: -1
+
+    /** As a file has it; empty for none. */
+    internal fun azimuthText(azimuth: Int): String = if (azimuth == FileCell.ALL_ROUND) OMNI else if (azimuth >= 0) azimuth.toString() else ""
+
+    /** «omni», «Omnidirectional». */
+    private fun isOmni(chars: CharArray, from: Int, to: Int): Boolean = to - from >= OMNI.length && OMNI.indices.all { chars[from + it].lowercaseChar() == OMNI[it] }
+
+    /** An antenna that looks everywhere, in the column of the azimuth. */
+    const val OMNI = "omni"
 
     /** kHz of a width in MHz, or in kHz as some exports have it; −1 for none. */
     private fun widthOf(width: Double): Int = if (width.isNaN()) -1 else CellDetails.widthOf((if (width < KILOHERTZ_FROM) width * 1000 else width).toInt()) ?: -1

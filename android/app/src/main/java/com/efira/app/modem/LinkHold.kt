@@ -35,6 +35,9 @@ enum class HeldFigure(val zero: Boolean = false) {
     CW_MCS, CW_MODULATION, DL_TP_PRB,
     DL_BLER(true), DL_RBS(true), DL_MODS(true), DL_RANKS(true),
     PDCP_DOWN(true), PDCP_UP(true), RLC_DOWN(true), RLC_UP(true), MAC_DOWN(true), MAC_UP(true),
+
+    /** Of the group ([HeldCarrier.NR_LAYERS]): its uplink's blocks are not counted ([com.efira.app.modem.qc.DiagStats.nrUpUncounted]). */
+    UP_UNCOUNTED,
 }
 
 /** A carrier's figures by kind: the window's own, or the last held. */
@@ -129,6 +132,9 @@ private fun lteCounted(diag: com.efira.app.modem.qc.DiagStats): Figures = buildM
  * Where the source says its scheduler was read ([com.efira.app.modem.qc.DiagStats.lteDownCounted] …, Shannon LTE), an
  * LTE carrier with nothing reported reads 0 from the session's first second, so a connection that starts quiet does
  * not wait for a first grant. Uplink zeros go to the primary cell and SCells with uplink.
+ *
+ * NR grants in [UNCOUNTED_READINGS] readings without one block sent on them: this modem's blocks are not read, so its
+ * PHY rate is unknown, not 0, in quiet windows and on the next cells too, until a first block is counted.
  */
 class LinkHold internal constructor(private val pool: ValuePool) {
     constructor() : this(ValuePool())
@@ -139,7 +145,22 @@ class LinkHold internal constructor(private val pool: ValuePool) {
     private val primary = HashMap<Int, HeldCarrier>()
     /** Per SIM and technology (NR = true): the amounts any of its carriers last had, i.e. what the modem counts. */
     private val counted = HashMap<Int, HashMap<Boolean, Figures>>()
+    /** Per SIM: NR readings with uplink grants and no block sent; [BLOCKS_COUNTED] from the first block on. */
+    private val blockless = HashMap<Int, Int>()
     private var told = LinkHeld.NONE
+
+    /** Whether the SIM's NR uplink is granted but its blocks are not counted, with [diag] taken in. */
+    private fun uncounted(slot: Int, diag: com.efira.app.modem.qc.DiagStats): Boolean {
+        val before = blockless[slot] ?: 0
+        val now = when {
+            before == BLOCKS_COUNTED || !diag.ratesMeasured -> before
+            diag.nrPhyUp != null -> BLOCKS_COUNTED
+            diag.nr.any { (it.ulGrants ?: 0.0) > 0 } -> minOf(before + 1, UNCOUNTED_READINGS)
+            else -> before
+        }
+        blockless[slot] = now
+        return now == UNCOUNTED_READINGS
+    }
 
     /** Takes in [snapshot]; returns what its carriers lack and last had, or null when unchanged. */
     fun on(snapshot: RadioSnapshot): LinkHeld? {
@@ -188,6 +209,8 @@ class LinkHold internal constructor(private val pool: ValuePool) {
                 val lack = (zero + before.orEmpty()).filterKeys { it !in figures && it !in unknown }
                 if (lack.isNotEmpty()) lacking[carrier] = lack
             }
+            if (uncounted(sim.slot, diag) && diag.nr.isNotEmpty())
+                lacking[HeldCarrier.NR_LAYERS] = lacking[HeldCarrier.NR_LAYERS].orEmpty() + (HeldFigure.UP_UNCOUNTED to true)
             if (lacking.isNotEmpty()) missing[sim.slot] = lacking
         }
         if (LinkHeld(missing) == told) return null
@@ -211,6 +234,12 @@ class LinkHold internal constructor(private val pool: ValuePool) {
         }
         return LinkHeld(ArrayMap(keys, sims))
     }
+
+    private companion object {
+        /** One reading may end between a first grant and its transmission. */
+        const val UNCOUNTED_READINGS = 2
+        const val BLOCKS_COUNTED = -1
+    }
 }
 
 /**
@@ -221,11 +250,12 @@ class LinkHold internal constructor(private val pool: ValuePool) {
 fun ResolvedSim.withHeld(held: LinkHeld?): ResolvedSim {
     val diag = sim.diag ?: return this
     val fills = held?.bySim?.get(sim.slot)?.takeIf { it.isNotEmpty() } ?: return this
-    val nr = diag.nr.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it, diag.ratesMeasured) } ?: c }
+    val uncounted = fills[HeldCarrier.NR_LAYERS]?.containsKey(HeldFigure.UP_UNCOUNTED) == true
+    val nr = diag.nr.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it, diag.ratesMeasured, uncounted) } ?: c }
     val lte = diag.carriers.map { c -> fills[HeldCarrier.of(c)]?.let { c.filledWith(it, diag.ratesMeasured) } ?: c }
     val layers = fills[HeldCarrier.NR_LAYERS]?.let { diag.nrLayers.filledWith(it) } ?: diag.nrLayers
-    if (nr.indices.all { nr[it] === diag.nr[it] } && lte.indices.all { lte[it] === diag.carriers[it] } && layers === diag.nrLayers) return this
-    return ResolvedSim(sim.copy(diag = diag.copy(nr = nr, carriers = lte, nrLayers = layers)), operator, primary, secondary, neighbours)
+    if (nr.indices.all { nr[it] === diag.nr[it] } && lte.indices.all { lte[it] === diag.carriers[it] } && layers === diag.nrLayers && !uncounted) return this
+    return ResolvedSim(sim.copy(diag = diag.copy(nr = nr, carriers = lte, nrLayers = layers, nrUpUncounted = uncounted)), operator, primary, secondary, neighbours)
 }
 
 /** The held value, or 0 of its kind where [HeldFigure.zero] (each modulation count 0). */
@@ -240,7 +270,7 @@ private inline fun <reified T> Figures.held(figure: HeldFigure): T? {
     } as? T
 }
 
-private fun DiagNrCarrier.filledWith(f: Figures, rates: Boolean): DiagNrCarrier {
+private fun DiagNrCarrier.filledWith(f: Figures, rates: Boolean, uncounted: Boolean): DiagNrCarrier {
     // Sent or received before, nothing now: rates and grants are 0 (SRS alone does not count as sending), where the
     // source counts them ([rates]).
     val sent = rates && (HeldFigure.UL_RBS in f || HeldFigure.UL_POWER in f)
@@ -252,7 +282,7 @@ private fun DiagNrCarrier.filledWith(f: Figures, rates: Boolean): DiagNrCarrier 
         ulHeadroom = ulHeadroom ?: f.held(HeldFigure.UL_HEADROOM), heldUlTpPrb = f.held(HeldFigure.UL_TP_PRB),
         ulBler = ulBler ?: f.held(HeldFigure.UL_BLER), ulRbs = ulRbs ?: f.held(HeldFigure.UL_RBS), ulMods = ulMods ?: f.held(HeldFigure.UL_MODS),
         // ulMbps also stands in for MAC throughput where the modem reports none.
-        ulMbps = ulMbps ?: 0.0.takeIf { sent }, ulPhyMbps = ulPhyMbps ?: 0.0.takeIf { sent }, ulGrants = ulGrants ?: 0.0.takeIf { sent },
+        ulMbps = ulMbps ?: 0.0.takeIf { sent }, ulPhyMbps = ulPhyMbps ?: 0.0.takeIf { sent && !uncounted }, ulGrants = ulGrants ?: 0.0.takeIf { sent },
         rxAntennas = rxAntennas ?: f.held(HeldFigure.RX_ANTENNAS), mcs = mcs ?: f.held(HeldFigure.DL_MCS),
         modulation = modulation ?: f.held(HeldFigure.DL_MODULATION), layers = layers ?: f.held(HeldFigure.DL_LAYERS),
         ri = ri ?: f.held(HeldFigure.DL_RANK), cqi = cqi ?: f.held(HeldFigure.CQI), heldDlTpPrb = f.held(HeldFigure.DL_TP_PRB),

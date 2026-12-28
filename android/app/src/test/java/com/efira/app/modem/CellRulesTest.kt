@@ -56,6 +56,17 @@ class CellRulesTest {
     private fun lteCell(id: Long, mnc: String = "02") = RadioCell(Rat.LTE, CellRole.PRIMARY, "262", mnc, 1, id, pci = 179, arfcn = 100)
     private fun of(cell: RadioCell): CellRules? = tracker.snapshot()[CellRulesTracker.keyOf(cell)!!]
 
+    /** SIB2 has an entry per network of SIB1, in its order. */
+    @Test
+    fun anLteCellOffersNrToEachNetworkApart() {
+        on(L3Layer.LTE_RRC, "System Information Block Type 1", lteSib1(7))
+        assertNull(of(lteCell(7))!!.endc)
+        val offers = node("plmn-InfoList-r15", node("[0]"), node("[1]", leaf("upperLayerIndication-r15", "true")))
+        assertTrue(on(L3Layer.LTE_RRC, "System Information", node("m", node("sib2", offers)), at = 100))
+        assertEquals(listOf(false, true), listOf("02", "42").map { of(lteCell(7, it))!!.endc })
+        assertFalse(on(L3Layer.LTE_RRC, "System Information", node("m", node("sib2", offers)), at = 200))
+    }
+
     @Test
     fun lteBroadcastsGiveLevelsPowersAndThresholds() {
         assertTrue(on(L3Layer.LTE_RRC, "System Information Block Type 1", lteSib1(53500691, leaf("p-Max", "23"), node("x", leaf("q-QualMin-r9", "-18")))))
@@ -65,7 +76,7 @@ class CellRulesTest {
         assertTrue(on(L3Layer.LTE_RRC, "System Information", node("m", sib3), at = 400))
         val rules = of(lteCell(53500691))!!
         // The cell's own minimum, not the one SIB3 has for its neighbours.
-        assertEquals(CellRules(true, -128, -18, 23, 15, true, 58, 10, listOf(MessageFact(FactKind.BARRING_DATA, "50")), listOf("262-02", "262-42")), rules)
+        assertEquals(CellRules(true, -128, -18, 23, 15, true, 58, 10, listOf(MessageFact(FactKind.BARRING_DATA, "50")), listOf("262-02", "262-42"), endc = false), rules)
         assertEquals(-70, rules.searchOwnBelow)
         assertEquals(-118, rules.searchOthersBelow)
         assertEquals(50.0, rules.margin(-78.0)!!, 0.0)

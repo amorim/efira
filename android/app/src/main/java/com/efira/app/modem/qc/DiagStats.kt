@@ -183,6 +183,11 @@ data class DiagNrCarrier(
      * records (B887, B883).
      */
     val dlGrants: Double? = null, val ulGrants: Double? = null,
+    /**
+     * The share of the last second's slots with a DL grant, %, of all its slots, a TDD cell's uplink ones too: from a source
+     * without [dlGrants] (Samsung's service mode).
+     */
+    val dlSlots: Double? = null,
     /** SSB index of the serving beam (Qualcomm B97F). */
     val ssb: Int? = null,
     /**
@@ -236,6 +241,14 @@ data class DiagNrCarrier(
      * SCells itself reports it; null where neither tells. Written to logs as `ul_conf` when set.
      */
     val ulConfigured: Boolean? = null,
+    /** The precoder of the phone's last CSI report in the window. Written to logs as `pmi`. */
+    val pmi: com.efira.app.modem.NrPmi? = null,
+    /**
+     * The carrier's CSI reports and SRS switching ([com.efira.app.modem.withPorts]) and the SSB beams its cell sends
+     * ([com.efira.app.modem.withNrBeams]), from decoded RRC. Not written to the readings' JSON.
+     */
+    val beamSetup: com.efira.app.modem.NrBeamSetup? = null,
+    val ssbBeams: com.efira.app.modem.SsbBeams? = null,
 ) {
     val hasUplink: Boolean get() = listOf(ulMbps, ulRbs, ulPower, ulPucch, ulSrs).any { it != null }
 
@@ -405,10 +418,11 @@ data class GsmTimeslotChannel(val arfcn: Int, val timeslot: Int, val rxDbm: Doub
  */
 data class GsmSpeech(val channel: Int, val dlMode: Int?, val ulIndex: Int?, val acsDl: Int?, val acsUl: Int?, val quality: Int?)
 
-/** A WCDMA cell measured by the modem (0x4179 PN search, 0x4005 reselection, 0x41AC active set). */
+/** A WCDMA cell measured by the modem (0x4179 PN search, 0x4005 reselection, 0x41AC active set; Shannon with DC-HSDPA). */
 data class WcdmaCellMeas(
     val uarfcn: Int,
-    val psc: Int,
+    /** Null where the modem names only the channel (Shannon's secondary carrier). */
+    val psc: Int?,
     val rscp: Double?,
     val ecio: Double?,
     /** 0 active set (primary), 1 active set (DC-HSDPA secondary), 2 monitored/reselection, 3 detected. */
@@ -554,6 +568,8 @@ data class DiagGsm(
     val around: List<GsmAroundCell> = emptyList(),
     /** The serving cell's selection parameters where the modem gives them itself (MediaTek). */
     val selection: GsmSelection? = null,
+    /** A call's codec both ways, from a source that has its name alone (Samsung's service mode): "AMR-WB 12.65". */
+    val codec: String? = null,
 )
 
 /** A GSM cell's ARFCN, BSIC (null when not decoded), network, LAC, CI and band (900, 1800, 1900, 850, 450; null unknown). */
@@ -677,6 +693,10 @@ data class SourceTotals(
  */
 internal val DiagStats.slight: Boolean
     get() = !ratesMeasured && carriers.isEmpty() && nr.isEmpty() && totals.let { it == null || it == SourceTotals(lteTxPower = it.lteTxPower, nrTxPower = it.nrTxPower) }
+
+/** The one LTE transmit power, dBm, a source without a modem's log has: of no named channel ([totals]), or the PCell's PUSCH. */
+internal val DiagStats.lteTxPower: Double?
+    get() = totals?.lteTxPower ?: carriers.firstOrNull { it.slot == 0 }?.ulPower?.takeUnless { ratesMeasured || sparse }
 
 /** Null for totals that say nothing. */
 internal fun SourceTotals.orNone(): SourceTotals? = takeIf { it != SourceTotals() }
@@ -845,6 +865,11 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
      */
     val nrUpByCarrier: Boolean = nrRatesByCarrier,
     /**
+     * The NR uplink's grants are read but the blocks sent on them are not: [nrPhyUp] is unknown, not 0. Told from the
+     * session's readings ([com.efira.app.modem.LinkHold]), not written to logs.
+     */
+    val nrUpUncounted: Boolean = false,
+    /**
      * The MAC's rates of NR cells it counts by a serving-cell index no carrier in [nr] has: NR-DC's secondary group from
      * Shannon helpers before v47, whose cells RRC names ([com.efira.app.modem.withPscell]), or a cell released since.
      * Not written to logs.
@@ -916,6 +941,9 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
      */
     val nrPhyUp: Double?
         get() = (if (nrRatesByCarrier) nr.mapNotNull { it.ulMbps } else nr.mapNotNull { it.ulPhyMbps }).takeIf { it.isNotEmpty() }?.sum()
+
+    /** [nrPhyUp] to show: 0 while nothing is sent, null only where it is unknown. */
+    val nrPhyUpShown: Double? get() = nrPhyUp ?: 0.0.takeUnless { stalled || nrUpUncounted }
 
     /**
      * NSA: DL PDCP rate over each leg, Mbit/s; null where the legs can't be told apart. The modem counts a split bearer's
@@ -1010,7 +1038,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 debug = line.json.optJSONObject("dbg")?.let(ModemDebug::parse), drx = o.optJSONObject("drx")?.let(DebugDrx::parse),
                 gprs = o.optJSONObject("gprs")?.let(::gprs),
                 gsm = o.optJSONObject("gsm")?.let(::gsm),
-                wcdma = o.optJSONObject("wcdma")?.let(::wcdma),
+                wcdma = o.optJSONObject("wcdma")?.let { wcdma(it, helperBefore(o, 149)) },
                 nbiot = o.optJSONObject("nbiot")?.let(::nbiot),
                 cdma = o.optJSONObject("cdma")?.let(::cdma),
                 evdo = o.optJSONObject("evdo")?.let(::evdo),
@@ -1134,6 +1162,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 // Grants per second: the carrier's DL assignments and UL grants to the phone's own RNTIs in the window,
                 // retransmissions included, one DCI each (a helper's line may already have them per second).
                 dlGrants = c.number("dl_gr") ?: if (exact) null else c.aSecond("tb", line),
+                dlSlots = c.number("dl_slots"),
                 ulGrants = c.number("ul_gr") ?: if (exact) null else c.aSecond("ul_tb", line),
                 ssb = c.whole("ssb"), csiRsrp = c.csiRsrp(),
                 dciLevels = c.counts("al")?.map(Long::toInt), dciFormats = c.counts("dci")?.map(Long::toInt),
@@ -1144,6 +1173,19 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 dlPhyMbps = if (exact) c.number("dl_phy") else c.scheduled().takeIf { c.json.has("tb") },
                 dlMacMbps = if (exact || c.json.has("mbps_sched")) c.number("mbps") else null,
                 ulHeadroom = c.number("ul_phr"), scg = c.json.optBoolean("scg"), pscell = c.json.optBoolean("pscell"),
+                pmi = c.counts("pmi")?.let(::pmi),
+            )
+        }
+
+        /**
+         * "pmi": rank, CSI-RS resource and report number (−1: not named), i2, then i1: one packed number, or i1,1, i1,2 and
+         * i1,3, after which may come the bits the source has for i1,1.
+         */
+        private fun pmi(list: List<Long>): com.efira.app.modem.NrPmi? {
+            if (list.size != 5 && list.size !in 7..8) return null
+            val all = list.map(Long::toInt)
+            return com.efira.app.modem.NrPmi(
+                all[0], all[1].takeIf { it >= 0 }, all[2].takeIf { it >= 0 }, all[3], all.subList(4, if (all.size == 5) 5 else 7), all.getOrNull(7),
             )
         }
 
@@ -1164,7 +1206,17 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
             speechBytes = a.optInt(13).takeIf { it > 0 },
         )
 
-        private fun wcdma(w: JSONObject): DiagWcdma {
+        /** Whether the line is the Qualcomm helper's own and older than [number]; a log's line ([toJson]) names no helper. */
+        private fun helperBefore(o: JSONObject, number: Int): Boolean =
+            o.optString("version").removePrefix("efira-").takeIf { it != o.optString("version") }?.toIntOrNull()?.let { it < number } == true
+
+        /**
+         * [dated]: from a helper before efira-149, whose CQI was the modem's own estimate and first-transmission BLER a
+         * share of the wrong blocks wherever they came with a code count, and whose E-HICH shares counted TTIs with nothing
+         * sent; none is shown. It also held a connection's last figures for 5 s in idle. Other modems' lines keep theirs:
+         * their state and statistics come apart.
+         */
+        private fun wcdma(w: JSONObject, dated: Boolean): DiagWcdma {
             fun number(o: JSONObject, k: String) = if (o.has(k) && !o.isNull(k)) o.optDouble(k).takeIf { !it.isNaN() } else null
             fun int(o: JSONObject, k: String) = if (o.has(k) && !o.isNull(k)) o.optInt(k) else null
             fun long(o: JSONObject, k: String) = if (o.has(k) && !o.isNull(k)) o.optLong(k) else null
@@ -1182,47 +1234,50 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
             val cells = w.optJSONArray("cells")?.let { a ->
                 (0 until a.length()).mapNotNull { k ->
                     a.optJSONArray(k)?.takeIf { it.length() >= 5 }?.let { r ->
-                        WcdmaCellMeas(r.getInt(0), r.getInt(1), r.numberAt(2), r.numberAt(3), r.getInt(4))
+                        WcdmaCellMeas(r.getInt(0), if (r.isNull(1)) null else r.getInt(1), r.numberAt(2), r.numberAt(3), r.getInt(4))
                     }
                 }
             }.orEmpty()
-            val hsdpa = w.optJSONObject("hsdpa")?.let { h ->
+            val idle = dated && text(w, "rrc") == "IDLE"
+            fun held(k: String) = if (idle) null else number(w, k)
+            fun late(o: JSONObject, k: String) = number(o, k).takeUnless { dated && o.has("codes") }
+            val hsdpa = w.optJSONObject("hsdpa")?.takeUnless { idle }?.let { h ->
                 val carriers = h.optJSONArray("cc").objects().map { cc ->
                     WcdmaHsdpaCarrier(
                         index = cc.optInt("i"), transportBlocks = cc.optInt("tb"),
                         mbps = number(cc, "mbps"), mbpsScheduled = number(cc, "mbps_sched") ?: number(cc, "mbps"),
-                        bler = number(cc, "bler"), cqi = number(cc, "cqi"), codes = number(cc, "codes"),
+                        bler = number(cc, "bler"), cqi = late(cc, "cqi"), codes = number(cc, "codes"),
                         modulation = text(cc, "mod"), mods = counts(cc, "mods"),
                     )
                 }
                 WcdmaHsdpa(
                     mbps = number(h, "mbps"), mbpsScheduled = number(h, "mbps_sched") ?: number(h, "mbps"),
-                    bler = number(h, "bler"), initialBler = number(h, "ibler"), cqi = number(h, "cqi"), codes = number(h, "codes"),
+                    bler = number(h, "bler"), initialBler = late(h, "ibler"), cqi = late(h, "cqi"), codes = number(h, "codes"),
                     modulation = text(h, "mod"), mods = counts(h, "mods"),
                     category = int(h, "cat"), qam64 = h.optBoolean("qam64"), dualCarrier = h.optBoolean("dc"),
                     ack = number(h, "ack"), nack = number(h, "nack"), dtx = number(h, "dtx"),
                     carriers = carriers,
                 )
             }
-            val hsupa = w.optJSONObject("hsupa")?.let { u ->
+            val hsupa = w.optJSONObject("hsupa")?.takeUnless { idle }?.let { u ->
                 WcdmaHsupa(
                     mbps = number(u, "mbps"), mbpsPhy = number(u, "mbps_phy"), ttiMs = int(u, "tti"),
                     retx = number(u, "retx"), dtx = number(u, "dtx"), etfci = number(u, "etfci"),
                     servingGrant = number(u, "sg"), happy = number(u, "happy"), dpcchPower = number(u, "dpcch"),
-                    ack = number(u, "ack"), nack = number(u, "nack"),
+                    ack = number(u, "ack").takeUnless { dated }, nack = number(u, "nack").takeUnless { dated },
                     spreadingFactor = text(u, "sf"), modulation = text(u, "mod"),
                 )
             }
             return DiagWcdma(
-                txPower = number(w, "tx"), sir = number(w, "sir"), bler = number(w, "bler"), tpcDown = number(w, "tpc_dl"),
+                txPower = held("tx"), sir = held("sir"), bler = held("bler"), tpcDown = held("tpc_dl"),
                 rachMaxPreambles = int(w, "rach_max"), rachPowerOffset = int(w, "rach_offset"),
                 rachTxPower = number(w, "rach_tx"), rachMaxTxPower = int(w, "rach_max_tx"),
-                rrcState = text(w, "rrc"), powerControlAlgorithm = int(w, "pca"), tpcStepDb = int(w, "tpc_step"), tpcUp = number(w, "tpc_ul"),
+                rrcState = text(w, "rrc"), powerControlAlgorithm = int(w, "pca"), tpcStepDb = int(w, "tpc_step"), tpcUp = held("tpc_ul"),
                 rssi = number(w, "rssi"), rssiRx = rssiRx, rssiSecondary = number(w, "rssi_c1"),
                 rachPreambles = int(w, "rach_preambles"), rachMessageLength = int(w, "rach_len"), rachAichStatus = int(w, "rach_aich"),
                 cell = cell, cells = cells, hsdpa = hsdpa, hsupa = hsupa,
-                rlcDownMbps = number(w, "rlc_dl"), rlcDownError = number(w, "rlc_dl_err"),
-                rlcUpMbps = number(w, "rlc_ul"), rlcUpRetx = number(w, "rlc_ul_retx"),
+                rlcDownMbps = held("rlc_dl"), rlcDownError = held("rlc_dl_err"),
+                rlcUpMbps = held("rlc_ul"), rlcUpRetx = held("rlc_ul_retx"),
             )
         }
 
@@ -1287,6 +1342,7 @@ data class DiagStats(val windowMs: Long, val carriers: List<DiagCarrier>, val nr
                 selection = g.optJSONArray("select")?.takeIf { it.length() == 4 }?.let {
                     GsmSelection(it.getInt(0), it.getInt(1), if (it.isNull(2)) null else it.getInt(2) != 0, if (it.isNull(3)) null else it.getInt(3))
                 },
+                codec = g.optString("codec").ifEmpty { null },
             )
         }
 

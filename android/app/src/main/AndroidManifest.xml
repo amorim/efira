@@ -32,6 +32,12 @@
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- Motorola's feedback log service is guarded by DUMP; granted once with `pm grant` as the shell user (Shizuku). -->
+    <uses-permission android:name="android.permission.DUMP" />
+    <!-- MediaTek's logger takes commands from holders of this (of DUMP before Android 10); granted the same way, so that a recording can be ended without Shizuku. -->
+    <uses-permission android:name="android.permission.SET_DEBUG_APP" />
+    <!-- For recordings alone: the phone's restart does not end them. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Forcing without root: Shizuku, and Samsung's band menu (service mode app; hidden settings on newer One UI). -->
     <queries>
@@ -47,6 +53,12 @@
         <package android:name="com.mediatek.mtklogger" />
         <!-- The shell user, whom some makers keep from commanding that logger. -->
         <package android:name="com.android.shell" />
+        <!-- Xiaomi's modem test app: has the phone's own modem logger started and stopped. -->
+        <package android:name="com.xiaomi.mtb" />
+        <!-- ... on older firmware, its logging app. -->
+        <package android:name="com.bsp.catchlog" />
+        <!-- Motorola's feedback service: records the modem log for Moto phones without root. -->
+        <package android:name="com.motorola.help.extlog" />
         <!-- Android's band mode page: com.android.phone on Android 11–13, Settings before. -->
         <package android:name="com.android.phone" />
         <package android:name="com.android.settings" />
@@ -250,6 +262,40 @@
             android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <!-- Ends a Motorola's modem log recording left by a killed process; called by the helper as the shell user. -->
+        <receiver
+            android:name=".modem.moto.MotoLogEnd"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <!-- Ends a Motorola's modem recording that has gone on through a restart of the phone or an update; on only while one runs. -->
+        <receiver
+            android:name=".modem.moto.MotoRecorder$Restarted"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <!-- Stop MediaTek's logger, which goes on with a recording of this app's after the phone's restart; the first is on only while one runs. -->
+        <receiver
+            android:name=".modem.mtk.LoggerAlone$Restarted"
+            android:enabled="false"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+        <service
+            android:name=".modem.mtk.LoggerAlone$Stop"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <!-- Receives a Motorola modem log archive through a one-time URI. -->
+        <provider
+            android:name=".modem.moto.MotoLogProvider"
+            android:authorities="${applicationId}.motolog"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

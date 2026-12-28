@@ -22,7 +22,49 @@ class GnbLengthsTest {
         val guess = NciSplit.guess(listOf(0x68140d3, 0x68140dd, 0x56300de, 0x86e4440d4, 0x8757080d4))!!
         assertEquals(22, guess.bits)
         assertEquals(4, guess.gnbs)
-        assertTrue(guess.sure)
+        assertFalse("four gNBs are too few", guess.sure)
+    }
+
+    @Test
+    fun aKnownNetworkIsSplitFromItsFirstCell() {
+        assertEquals(28, GnbLengths.bits("262", "01", emptyMap()))
+        assertEquals("an MNC without its zero", 28, GnbLengths.bits("262", "1", emptyMap()))
+        assertEquals(22, GnbLengths.bits("262", "03", emptyMap()))
+        assertEquals(26, GnbLengths.bits("310", "410", emptyMap()))
+        assertEquals(24, GnbLengths.bits("310", "260", emptyMap()))
+        assertEquals(NciSplit.DEFAULT, GnbLengths.bits("001", "01", emptyMap()))
+        assertEquals(NciSplit.DEFAULT, GnbLengths.bits(null, null, emptyMap()))
+        assertNull(GnbLengths.known("001", "01"))
+    }
+
+    @Test
+    fun theBroadcastLengthComesFirstThenTheKnownThenASureGuess() {
+        fun learned(broadcast: Int?, bits: Int, gnbs: Int) = GnbLengthInfo(broadcast, GnbGuess(bits, gnbs), gnbs)
+        val sure = NciSplit.ENOUGH_GNBS
+        val known = "262-01"
+        assertEquals(30, GnbLengths.bits("262", "01", mapOf(known to learned(30, 22, sure))))
+        assertEquals(28, GnbLengths.bits("262", "01", mapOf(known to learned(null, 22, sure))))
+        val other = "001-01"
+        assertEquals(30, GnbLengths.bits("001", "01", mapOf(other to learned(30, 22, sure))))
+        assertEquals(22, GnbLengths.bits("001", "01", mapOf(other to learned(null, 22, sure))))
+        assertEquals(NciSplit.DEFAULT, GnbLengths.bits("001", "01", mapOf(other to learned(null, 22, sure - 1))))
+    }
+
+    @Test
+    fun anUnconfirmedLengthGivesWayToASureGuess() {
+        assertNull(GnbLengths.known("260", "06"))
+        assertEquals(28, GnbLengths.likely("260", "06"))
+        assertEquals(28, GnbLengths.bits("260", "06", emptyMap()))
+        assertEquals(28, GnbLengths.bits("260", "06", null, GnbGuess(22, NciSplit.ENOUGH_GNBS - 1)))
+        assertEquals(22, GnbLengths.bits("260", "06", null, GnbGuess(22, NciSplit.ENOUGH_GNBS)))
+        assertEquals(24, GnbLengths.bits("405", "861", emptyMap()))
+    }
+
+    @Test
+    fun cellNumbersThatReachTheTopNeverShowTheLength() {
+        // 22-bit gNBs with the cells 5101–5103: bit 12 is always set, only bit 13 is clear, whatever number of gNBs.
+        val ncis = (0 until 100).flatMap { gnb -> (5101L..5103L).map { cell -> ((1_390_000L + gnb * 37) shl 14) or cell } }
+        assertNull(NciSplit.guess(ncis))
     }
 
     @Test

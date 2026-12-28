@@ -80,4 +80,49 @@ class LteSessionsTest {
         assertEquals("4.295 Tbps", NasLte.rate(4_294_967_295))
         assertEquals("256000 Tbps", NasLte.rate(256e12))
     }
+
+    private fun links(vararg links: DataLink) = com.efira.app.modem.qc.ShellLinks(1, 1, 1, links.toList())
+
+    /** Each card as "identity class name", "–" for a dash. */
+    private fun shown(tracker: SessionTracker) = tracker.of(0)!!.eutraCards().map { "${it.identity ?: "–"} ${it.qosClass ?: "–"} ${it.name ?: "–"}" }
+
+    @Test
+    fun androidsConnectionsStandInForBearersSetUpBeforeListening() {
+        val internet = DataLink(1, "CONNECTED", "internet", "Internet", listOf("default"), "LTE", "ccmni0", ipv4 = "10.0.0.9", qci = "6")
+        val ims = DataLink(2, "CONNECTED", "IMS", "IMS", listOf("ims"), "LTE", "ccmni1", ipv6 = "2001:db8::1:2:3:4", qci = "5")
+        val tracker = SessionTracker()
+        tracker.on(links(ims, internet, DataLink(3, "DISCONNECTED", "mms", null, listOf("mms"), failCause = "MISSING_UNKNOWN_APN")))
+        assertEquals(listOf("– 5 IMS", "– 6 internet"), shown(tracker))
+        assertEquals("1:2:3:4", tracker.of(0)!!.eutraCards()[0].ipv6)
+        // NAS names one of them, by its APN: it stays in its place, with the network's values.
+        tracker.on(activate("5e 06 fe fe fa fa 0f 00"))
+        assertEquals(listOf("– 5 IMS", "5 8 internet"), shown(tracker))
+        assertEquals(listOf(false, true), tracker.of(0)!!.eutraCards().map { it.agreed })
+        assertEquals("4096 Mbps", tracker.of(0)!!.eutraCards()[1].ambrDown)
+        // The network's APN with its operator identifier: "ims.mnc001.mcc262.gprs". All named: the network's order.
+        tracker.on(esm("62 01 c1  01 05  17 03696d73 066d6e63303031 066d6363323632 0467707273  05 01 0a000002"))
+        assertEquals(listOf("5 8 internet", "6 5 ims.mnc001.mcc262.gprs"), shown(tracker))
+    }
+
+    @Test
+    fun aConnectionWithoutItsApnIsToldByItsUse() {
+        val ims = DataLink(-1, "CONNECTED", null, null, listOf("ims"), "LTE", "ccmni1", ipv6 = "2001:db8::2")
+        val tracker = SessionTracker()
+        tracker.on(links(ims, DataLink(-1, "CONNECTED", null, null, listOf("default"), "LTE", "ccmni0", ipv4 = "10.0.0.9")))
+        // The internet bearer has another address, but is the only one of its kind: Android's list is a step behind.
+        tracker.on(activate(""))
+        assertEquals(listOf("– – –", "5 8 internet"), shown(tracker))
+        // A dedicated bearer says nothing of the connections.
+        val call = SessionTracker()
+        call.on(links(ims))
+        call.on(esm("72 00 c5  06  01 01  00"))
+        assertEquals(listOf("– – –", "7 1 –"), shown(call))
+    }
+
+    @Test
+    fun aConnectionOverWifiIsNoBearer() {
+        val tracker = SessionTracker()
+        tracker.on(links(DataLink(1, "CONNECTED", "ims", "IMS", listOf("ims"), "IWLAN", "ipsec1")))
+        assertEquals(emptyList<String>(), shown(tracker))
+    }
 }

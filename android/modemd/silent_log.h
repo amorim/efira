@@ -266,6 +266,9 @@ static int follow_answer(int fd, const char *line) {
     return answer(fd, line);
 }
 
+/* The logger needs nothing written before its start. */
+static void log_set_up(void) {}
+
 static int follow_main(void) {
     /* Whatever a child prints must not get among the answers. */
     int in = fcntl(0, F_DUPFD_CLOEXEC, 3), out = fcntl(1, F_DUPFD_CLOEXEC, 3), null = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -278,15 +281,10 @@ static int follow_main(void) {
     snprintf(follow_root, sizeof follow_root, "%s", follow_dir);
     char *slash = strrchr(follow_root, '/');
     if (slash && slash != follow_root) *slash = 0;
-    struct stat st;
-    log_folder_was = stat(follow_root, &st) == 0;
-    log_joined = logger_records();
-    follow_since = time(NULL);
 #ifdef __linux__
     follow_events = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
 #endif
-    if (!log_joined) start_guard(follow_since);
-    log_start();
+    log_open();
     static char line[4096];
     int len = 0, over = 0;
     int64_t last_request = real_mono();

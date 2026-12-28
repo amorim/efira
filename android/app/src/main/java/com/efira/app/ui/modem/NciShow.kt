@@ -17,13 +17,13 @@ import com.efira.app.modem.Rat
 
 /**
  * How NR cell identities are written: the chosen format and the gNB ID length to split at, either fixed or, on auto,
- * the network's as learned by [GnbLengths] (24 bits until known).
+ * the network's by [GnbLengths.bits].
  */
 @Immutable
 class NciShow(val format: NrCellIdFormat, private val picked: Int, private val learned: Map<String, GnbLengthInfo>) {
     /** gNB ID length for splitting this network's NCIs. */
     fun bits(mcc: String?, mnc: String?): Int =
-        if (picked != Settings.GNB_LENGTH_AUTO) picked else GnbLengths.key(mcc, mnc)?.let { learned[it]?.bits } ?: NciSplit.DEFAULT
+        if (picked != Settings.GNB_LENGTH_AUTO) picked else GnbLengths.bits(mcc, mnc, learned)
 
     val title: String get() = if (format.split) "gNB / Cell" else "Cell ID"
 

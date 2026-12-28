@@ -12,7 +12,8 @@ import kotlin.math.sin
  * Where a cell's antenna looks, from where the phone was on it: the mean of the directions from the site to those spots.
  * A road by a site shows one edge of a sector as readily as its middle, so it takes spots seen over [LEAST_ARC] at least.
  *
- * Beside known azimuths it is typically 7° off over an arc of 60° and more, and up to 67° off over 30°.
+ * Beside known azimuths the mean is typically 7° off over an arc of 60° and more, and up to 67° off over 30°; it is given
+ * as an azimuth antennas are set to ([usual]).
  */
 object AntennaDirection {
     /** Degrees the spots have to be spread over, seen from the site. */
@@ -36,7 +37,7 @@ object AntennaDirection {
     private const val PER_ACCURACY = 3.0
     private const val METRES_PER_DEGREE = 111_195.0
 
-    /** Degrees, 0–359; null if the [spots] do not tell. The site stands at [lat], [lon], or up to [accuracyM] away. */
+    /** Degrees, 0–359, a [usual] azimuth; null if the [spots] do not tell. The site stands at [lat], [lon], or up to [accuracyM] away. */
     fun of(spots: List<LatLon>, lat: Double, lon: Double, accuracyM: Int): Int? {
         val least = maxOf(NEAR_M, accuracyM * PER_ACCURACY)
         val narrow = cos(Math.toRadians(lat))
@@ -49,8 +50,15 @@ object AntennaDirection {
         val east = directions.sumOf { sin(it) }
         val north = directions.sumOf { cos(it) }
         if (hypot(east, north) < LEAST_AGREED * directions.size) return null
-        return Math.floorMod(Math.toDegrees(atan2(east, north)).roundToInt(), 360)
+        return usual(Math.floorMod(Math.toDegrees(atan2(east, north)).roundToInt(), 360))
     }
+
+    /**
+     * The azimuth that [degrees] (0–359), an estimate, stands for. Of known sectors 90–97 % are set to a whole ten and nearly
+     * all others to a five. An estimate is too coarse to tell a five from the tens beside it, so it is the nearest ten; a
+     * five is left only where both are as near.
+     */
+    fun usual(degrees: Int): Int = if (degrees % 10 == 5) degrees else (degrees + 5) / 10 * 10 % 360
 
     /** The narrowest arc, degrees, that holds all [directions] (radians) but the [STRAY]. */
     internal fun arc(directions: List<Double>): Double {

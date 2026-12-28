@@ -57,6 +57,7 @@ import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.qc.CaCombo
 import com.efira.app.modem.qc.CaComboSet
+import com.efira.app.modem.qc.fillGaps
 import com.efira.app.modem.qc.ComboQuery
 import com.efira.app.modem.qc.ComboRate
 import com.efira.app.modem.qc.ComboSort
@@ -170,7 +171,8 @@ internal enum class ComboKind { LTE, ENDC, NRCA, NRDC, BANDS }
  * Pixel Shannon (root): combinations come from the modem's .binarypb files (modem/sec/ShannonCombos) and are edited
  * through the root module (CapsUeCapEdit); NV writes keep the old values (CapsShannonNv). Nothing here is per SIM, but
  * where the files can't give this phone's lists — none at all (Exynos 5123), or files of the whole phone series (Exynos
- * 5300): there CA shows the SIM's last UE Capability Information (CapsSent).
+ * 5300): there CA shows the SIM's last UE Capability Information (CapsSent), and Refresh registers the SIM again. The
+ * same on other phones with a Shannon modem, read with or without root.
  *
  * MediaTek: combinations are caught in the modem's log (modem/mtk/MtkComboLists, CapsMediatekCombos); Refresh registers the
  * SIM again.
@@ -184,7 +186,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     val logWanted by services.settings.modemMtkLog.state.collectAsStateWithLifecycle()
     val logState by modem.mediatekLogState.collectAsStateWithLifecycle()
     val access by modem.rootAccess.collectAsStateWithLifecycle()
-    val logHere = logWanted && modem.mediatekLogHere
+    val logHere = logWanted && (modem.mediatekLogHere || modem.motoLogHere)
     // The source outlives the log's state by a reading when the log starts over: a phone without root is not taken for a
     // rooted one then.
     val withoutRoot = source == SourceKind.MEDIATEK &&
@@ -233,7 +235,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     var noLog by remember { mutableStateOf(false) }
     // No combination files on this phone at all, or only those of its whole series ([seriesFiles]): reading again
     // won't change that. CA then shows the SIM's last UE Capability Information (SentCombos), which is per SIM.
-    var noFiles by remember { mutableStateOf(false) }
+    var noFiles by remember { mutableStateOf(!ShannonNv.pixel) }
     var seriesFiles by remember { mutableStateOf(false) }
     var sent by remember { mutableStateOf<SentCapability?>(null) }
     // Without files of its own: LTE CA the modem keeps in NV, from its carrier configuration (Exynos 5123, 5300).
@@ -249,6 +251,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     // Bumped by the title bar's refresh to reread Shannon's modem part.
     var modemRefresh by remember { mutableStateOf(0) }
     var fishing by remember { mutableStateOf(false) }
+    // The lists came short of parts, and the modem is asked for them again.
+    var filling by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     // The share sheet and the list it shares, as filtered (reported by ComboTabs).
     var sharing by remember { mutableStateOf(false) }
@@ -345,7 +349,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     // Shannon files aren't per SIM, so a SIM change doesn't reread them.
     LaunchedEffect(visible, slot.takeUnless { shannon }, activeRemoteId, remoteStatus.connected) {
         if (visible && shannon) {
-            readFiles()
+            // The files are the Pixel firmware's.
+            if (ShannonNv.pixel) readFiles()
         } else if (visible && slot != null && !mediatek) {
             details = null
             unisocDetails = null
@@ -374,32 +379,33 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                 if (nr == null && modem.nrCycle(slot) == null) {
                     came = withTimeoutOrNull(NR_CYCLE_WAIT_MS) { modem.combos.first { (it[slot]?.nrAt ?: 0L) >= since - EARLY_MS } } ?: came
                 }
-                // A flagship's lists span hundreds of packets and some get lost on the way. Toggling NR makes the modem
-                // log them again, the copies fill each other's gaps, and a round that brings nothing new ends it.
-                for (round in 0 until FILL_ROUNDS) {
-                    settled(modem, slot)
-                    val short = modem.combos.value[slot]?.takeIf { it.partial.isNotEmpty() } ?: break
-                    if (modem.nrCycle(slot) != null) break
-                    withTimeoutOrNull(NR_CYCLE_WAIT_MS) { modem.combos.first { (it[slot]?.nrAt ?: 0L) > short.nrAt } } ?: break
-                    settled(modem, slot)
-                    if ((modem.combos.value[slot]?.partial?.sumOf { it.missing } ?: 0) >= short.partial.sumOf { it.missing }) break
+                fillGaps(modem.combos, slot, NR_CYCLE_WAIT_MS) {
+                    filling = true
+                    modem.nrCycle(slot) == null
                 }
             }
+            filling = false
             fishing = false
             if (came == null) error = context.getString(R.string.modem_caps_none_came)
         }
     }
 
-    // MediaTek: the modem writes its LTE lists whenever the network asks for the SIM's capabilities, which it does as the
-    // SIM registers.
+    // MediaTek, Qualcomm without root, and Shannon without files of this phone's: the modem writes its lists, or the
+    // phone sends its UE Capability Information, whenever the network asks for the SIM's capabilities, which it does as
+    // the SIM registers.
     fun fishMediatek() {
         if (slot == null || fishing) return
+        val control = com.efira.app.modem.SimControl(context.applicationContext)
+        // Registering takes the radio down, and a call with it.
+        if (control.inCall()) {
+            error = context.getString(R.string.modem_sim_in_call)
+            return
+        }
         fishing = true
         error = null
         val since = System.currentTimeMillis()
         scope.launch {
-            val failure = try {
-                val control = com.efira.app.modem.SimControl(context.applicationContext)
+            suspend fun register(): String? = try {
                 val own = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { control.read().firstOrNull { it.slot == slot && it.enabled } } ?: throw java.io.IOException("SIM ${slot + 1} is not on")
                 control.reregister(own)
                 null
@@ -408,10 +414,17 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
             } catch (failed: Exception) {
                 context.getString(R.string.modem_sim_failed, failed.message ?: failed.javaClass.simpleName)
             }
+            val failure = register()
             // Either answers: the modem's lists, or what the phone tells the network (all there is without CA).
             val came = if (failure != null) null else withTimeoutOrNull(WAIT_MS) {
-                while ((modem.combos.value[slot]?.at ?: 0L) < since && bandsSent < since) kotlinx.coroutines.delay(500)
+                while ((modem.combos.value[slot]?.at ?: 0L) < since && bandsSent < since && (sent?.message?.at ?: 0L) < since) kotlinx.coroutines.delay(500)
             }
+            if (came != null && qualcommLog) fillGaps(modem.combos, slot, WAIT_MS) {
+                if (control.inCall()) return@fillGaps false
+                filling = true
+                register() == null
+            }
+            filling = false
             fishing = false
             error = failure ?: if (came == null) context.getString(R.string.modem_caps_none_came) else null
         }
@@ -621,8 +634,14 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                 if (shannon) {
                     if (shannonShown == CapsPart.CA && (if (sentMode) sent != null || modemLte != null else set != null && !set.empty)) HeaderIcon(R.drawable.ic_share, stringResource(R.string.modem_caps_share)) { sharing = true }
                     if (shannonShown == CapsPart.CA && files != null && files?.series == null && !editing) HeaderIcon(R.drawable.ic_edit, stringResource(R.string.uecap_edit)) { editing = true }
-                    // Without files there is nothing to reread: the lists follow the session by themselves.
-                    if (shannonShown == CapsPart.CA && !sentMode) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { readFiles() }
+                    // Without files there is nothing to reread: the lists follow the session, and registering the SIM
+                    // again brings new ones.
+                    if (shannonShown == CapsPart.CA) {
+                        HeaderIcon(
+                            R.drawable.ic_refresh, stringResource(if (sentMode) R.string.modem_caps_refresh else R.string.modem_caps_reread),
+                            colors.mutedForeground.takeIf { sentMode && (fishing || slot == null) },
+                        ) { if (sentMode) fishMediatek() else readFiles() }
+                    }
                     if (shannonShown == CapsPart.MODEM) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { modemRefresh++ }
                     if (shannonShown == CapsPart.SIM && !reading) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { simAsked++ }
                 } else when {
@@ -671,7 +690,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                 } else if (shownPart == CapsPart.NV) {
                     Column(Modifier.weight(1f)) { MediatekNvramPart(modem, visible, nvramLock) }
                 } else {
-                    Column(Modifier.weight(1f)) { MediatekModemPart(modem) }
+                    Column(Modifier.weight(1f)) { MediatekModemPart(modem, slot) }
                 }
                 }
             } else if (shell) {
@@ -695,7 +714,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                         if (unisocHere) {
                             UnisocModemPart(modem, slot ?: 0, unisocDetails, reading)
                         } else {
-                            MediatekModemPart(modem, withoutRoot = true)
+                            MediatekModemPart(modem, slot, withoutRoot = true)
                         }
                     } else if (shownPart == CapsPart.CA) {
                         if (unisocHere) {
@@ -737,7 +756,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                         CapsPart.NV -> ShannonNvPart(modem, visible)
                         CapsPart.MODEM -> if (shannon) ShannonModemPart(modem, visible, modemRefresh) else Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                             readError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
-                            ModemPart(details, reading, set, modem.hardwareBands, activeRemote, remoteStatus) { efsPlace.open(com.efira.app.modem.qc.RfFrontEnds.REPORT); part = CapsPart.EFS }
+                            ModemPart(details, reading, set, modem, slot, activeRemote, remoteStatus) { efsPlace.open(com.efira.app.modem.qc.RfFrontEnds.REPORT); part = CapsPart.EFS }
                         }
                         CapsPart.SIM -> {
                             val simScroll = rememberScrollState()
@@ -752,9 +771,16 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                         if (editorShown) {
                             files?.let { read -> UeCapEditor(modem, read, { editing = false }) { readFiles() } }
                         } else {
-                            error?.let { Problem(it) }
                             if (shannon) filesError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
-                            if (fishing) Text(stringResource(R.string.modem_caps_waiting), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                            androidx.compose.animation.AnimatedVisibility(
+                                fishing || error != null,
+                                enter = androidx.compose.animation.expandVertically(androidx.compose.animation.core.tween(220)) + androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)),
+                                exit = androidx.compose.animation.shrinkVertically(androidx.compose.animation.core.tween(220)) + androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150)),
+                            ) {
+                                val failed = error
+                                if (failed != null) Problem(failed)
+                                else Text(stringResource(R.string.modem_caps_waiting), style = AppType.xs, color = colors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                            }
                             if (shannon && (set == null || set.empty)) {
                                 // No files of this phone: the combinations come from the SIM's UE Capability Information.
                                 androidx.compose.animation.AnimatedContent(
@@ -766,7 +792,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                                     label = "shannonNoFiles",
                                 ) { without ->
                                     if (without) {
-                                        Column(Modifier.fillMaxSize()) { SentCombos(modem, slot, seriesFiles, files?.series, modemLte, { sent = it }, { variant = it }) { shown = it } }
+                                        Column(Modifier.fillMaxSize()) { SentCombos(modem, slot, seriesFiles, files?.series, modemLte, fishing, { fishMediatek() }, { sent = it }, { variant = it }) { shown = it } }
                                     } else {
                                         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                                             Spacer(Modifier.height(8.dp))
@@ -807,9 +833,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                                         FilesLine(read) { name -> lteChoice = name; readFiles(name) }
                                         UeCapSources(modem, read)
                                     }
-                                    // Lists missing lost packets; the next log fills them in. Refresh retries a few times
-                                    // itself, so this shows only after it's done.
-                                    if (!fishing) for (short in set.partial) Problem(stringResource(R.string.modem_caps_partial, short.name, short.got, short.total))
+                                    ShortLists(set.partial, fishing, filling)
                                 }
                                 ComboTabs(set.lte, set.endc, set.nrca, set.nrdc, fold) { shown = it }
                             }
@@ -848,6 +872,33 @@ private val HEADER_OUT = androidx.compose.animation.shrinkHorizontally(androidx.
 private fun HeaderIcon(icon: Int, description: String, tint: Color? = null, onClick: () -> Unit) {
     Box(Modifier.size(40.dp).pressable(onClick, shape = CircleShape, pressedScale = 0.9f), contentAlignment = Alignment.Center) {
         AppIcon(icon, tint = tint ?: appColors.foreground, size = 20.dp, description = description)
+    }
+}
+
+/** The lists [short] of lost packets, which the modem's next log fills in ([filling]: it is being asked for that). */
+@Composable
+private fun ShortLists(short: List<CaComboSet.Partial>, fishing: Boolean, filling: Boolean) {
+    val line = when {
+        short.isEmpty() || fishing && !filling -> null
+        filling -> R.string.modem_caps_filling
+        else -> R.string.modem_caps_partial
+    }
+    androidx.compose.animation.AnimatedContent(
+        line to short,
+        transitionSpec = {
+            androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220, delayMillis = 40)) togetherWith
+                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(150))
+        },
+        contentKey = { it.first },
+        label = "shortLists",
+    ) { (text, lists) ->
+        Column(Modifier.fillMaxWidth()) {
+            if (text != null) for (list in lists) {
+                val said = stringResource(text, list.name, list.got, list.total)
+                if (text == R.string.modem_caps_partial) Problem(said)
+                else Text(said, style = AppType.xs, color = appColors.mutedForeground, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            }
+        }
     }
 }
 
@@ -1233,23 +1284,3 @@ private const val NR_WAIT_MS = 8_000L
 private const val NR_CYCLE_WAIT_MS = 15_000L
 /** How long before the request a list may be dated and still count. */
 private const val EARLY_MS = 2_000L
-
-/** Extra rounds to request when a list arrives incomplete. */
-private const val FILL_ROUNDS = 3
-
-/** The lists arrive one helper round at a time; they're complete once this long passes with nothing new. */
-private const val SETTLE_MS = 3_000L
-private const val SETTLE_MAX_MS = 30_000L
-
-/** Waits until the lists of the SIM in [slot] stop coming. */
-private suspend fun settled(modem: ModemMonitor, slot: Int) {
-    withTimeoutOrNull(SETTLE_MAX_MS) {
-        var last = modem.combos.value[slot]?.at
-        while (true) {
-            kotlinx.coroutines.delay(SETTLE_MS)
-            val now = modem.combos.value[slot]?.at
-            if (now == last) break
-            last = now
-        }
-    }
-}

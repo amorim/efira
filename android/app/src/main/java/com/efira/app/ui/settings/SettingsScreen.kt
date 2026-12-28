@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.core.CellFiles
+import com.efira.app.core.LengthUnits
 import com.efira.app.core.ThemeMode
 import com.efira.app.ui.components.clearOfSides
 import com.efira.app.ui.modem.readingWidth
@@ -62,6 +63,7 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     val splashOn by settings.splashAnimation.state.collectAsStateWithLifecycle()
     val locationAlways by settings.locationAlways.state.collectAsStateWithLifecycle()
     val barButtonRight by settings.barButtonRight.state.collectAsStateWithLifecycle()
+    val lengthUnits by settings.lengthUnits.state.collectAsStateWithLifecycle()
     val keepScreenOn by settings.keepScreenOn.state.collectAsStateWithLifecycle()
     val shotButton by settings.screenshotButton.state.collectAsStateWithLifecycle()
     val shotCaption by settings.screenshotCaption.state.collectAsStateWithLifecycle()
@@ -88,9 +90,9 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
     // A Samsung phone's modem that root does not read: its own logger comes through Shizuku.
     val samsungLogOffered = (shannon || qualcomm) && services.modem.samsungLogHere && (modemState.source?.rooted != true || services.modem.readsWithoutRoot)
     // A MediaTek modem root does not read: its log comes through Shizuku.
-    val mediatekLogOffered = mediatekModem && services.modem.mediatekLogHere && (modemState.source?.rooted != true || services.modem.readsWithoutRoot)
+    val mediatekLogOffered = mediatekModem && (services.modem.mediatekLogHere || services.modem.motoLogHere) && (modemState.source?.rooted != true || services.modem.readsWithoutRoot)
     // Raw diagnostics: on a Qualcomm or a Shannon by root, or out of Samsung's logger.
-    val rawOffered = rooted || samsungLogOffered || !qualcomm && !shannon
+    val rawOffered = rooted || samsungLogOffered && !services.modem.pixelLogHere || !qualcomm && !shannon
     val themeFade = LocalThemeFade.current
     val activity = LocalActivity.current
     // Room for the floating bar.
@@ -132,6 +134,12 @@ fun SettingsScreen(services: EfiraApp.Services, onShowFile: (CellFiles.Entry) ->
                                 if (themeFade != null && picked != theme) themeFade.change(activity?.window) { settings.setTheme(picked) }
                                 else settings.setTheme(picked)
                             },
+                        )
+                    }
+                    StackedRow(stringResource(R.string.set_lengths)) {
+                        Segmented(
+                            listOf(Segment(LengthUnits.METRIC, stringResource(R.string.set_lengths_metric)), Segment(LengthUnits.IMPERIAL, stringResource(R.string.set_lengths_imperial))),
+                            lengthUnits, settings.lengthUnits::set,
                         )
                     }
                     if (GlassState.supported) {

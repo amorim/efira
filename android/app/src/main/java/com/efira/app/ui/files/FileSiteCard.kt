@@ -93,13 +93,16 @@ class OpenFileSite(val entry: CellFiles.Entry, val index: Int, val site: FileSit
 /**
  * [collected]: what the phone has found of the mast's cells, [details]: what it knows of any cell besides. [onPlace] puts the site in its place by hand, null for a file's.
  * [near]: the masts that it may be one with, which [onJoin] makes them; [onApart] undoes that, null where there is nothing to.
+ * [onSplit] puts some of its collected cells on a mast of their own, null where there are no two of one eNB or gNB, and
+ * [onWhole] takes those back to where the rest of their eNB or gNB is, null for one that is not a part.
  * [onName] calls the mast something, null for a file's, and [onAim] is for saying where its cells look, null where the files do.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FileSiteCard(
     open: OpenFileSite, collected: List<CollectedOnSite>, details: Map<CellKey, CellDetails>, near: List<MastJoin.Near>, onLook: (SiteNetwork, SiteLook?) -> Unit, onPlace: (() -> Unit)?,
-    onJoin: (MastJoin.Near) -> Unit, onApart: (() -> Unit)?, onName: ((String) -> Unit)?, onAim: (() -> Unit)?, onClose: () -> Unit,
+    onJoin: (MastJoin.Near) -> Unit, onApart: (() -> Unit)?, onSplit: ((Set<CellKey>) -> Unit)?, onWhole: (() -> Unit)?, onName: ((String) -> Unit)?, onAim: (() -> Unit)?,
+    onClose: () -> Unit,
 ) {
     val colors = appColors
     val mast = open.mast
@@ -108,6 +111,7 @@ fun FileSiteCard(
     var choosing by remember { mutableStateOf(false) }
     // The same site is opened anew each time its place is worked out.
     var joining by remember(open.entry.id, first.name) { mutableStateOf(false) }
+    var splitting by remember(open.entry.id, first.name) { mutableStateOf(false) }
     // By a cell of it: with a new name the site is another one.
     var naming by remember(open.entry.id, first.cells.first().id) { mutableStateOf(false) }
     // Scroll to the first highlighted cell if the card overflows.
@@ -169,10 +173,28 @@ fun FileSiteCard(
                         }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Swept(onApart) { apart -> SetButton(stringResource(R.string.file_site_apart), apart, size = BtnSize.SM, icon = R.drawable.ic_split) }
                     Swept(near.ifEmpty { null }) {
-                        SetButton(stringResource(R.string.file_site_merge), { joining = !joining }, size = BtnSize.SM, icon = R.drawable.ic_merge, selected = joining)
+                        SetButton(
+                            stringResource(R.string.file_site_merge),
+                            {
+                                joining = !joining
+                                splitting = false
+                            },
+                            size = BtnSize.SM, icon = R.drawable.ic_merge, selected = joining,
+                        )
+                    }
+                    Swept(onWhole) { whole -> SetButton(stringResource(R.string.file_site_whole), whole, size = BtnSize.SM, icon = R.drawable.ic_undo) }
+                    Swept(onSplit) {
+                        SetButton(
+                            stringResource(R.string.file_site_split),
+                            {
+                                splitting = !splitting
+                                joining = false
+                            },
+                            size = BtnSize.SM, icon = R.drawable.ic_scissors, selected = splitting,
+                        )
                     }
                     Swept(onAim) { aim -> SetButton(stringResource(R.string.file_site_azimuth), aim, size = BtnSize.SM, icon = R.drawable.ic_compass) }
                 }
@@ -184,6 +206,7 @@ fun FileSiteCard(
                     onJoin(it)
                 }
             }
+            Unfolded(onSplit?.takeIf { splitting }) { split -> SplitCells(remember(collected) { collected.filter { it.was == null } }, split) }
             Column(Modifier.padding(top = 10.dp)) {
                 Unfolded(mast.firstNotNullOfOrNull { it.address }) { CopyRow(R.drawable.ic_building, it, stringResource(R.string.file_site_copy_address)) }
                 Unfolded(mast.mapNotNull { it.description }.distinct().joinToString("\n").ifEmpty { null }) {
@@ -191,7 +214,7 @@ fun FileSiteCard(
                 }
                 CopyRow(R.drawable.ic_location, String.format(Locale.ROOT, "%.5f, %.5f", first.lat, first.lon), stringResource(R.string.file_site_copy), onEdit = onPlace) {
                     Unfolded(first.accuracyM.takeIf { first.approximate }) {
-                        Text(stringResource(R.string.file_site_accuracy, it), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground)
+                        Text(stringResource(R.string.file_site_accuracy, distanceText(it.toDouble())), style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground)
                     }
                 }
             }

@@ -96,6 +96,7 @@ class ModemService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Install a downloaded update now; the launcher kills the process shortly.
         (application as EfiraApp).services.updater.taskRemoved()
+        (application as EfiraApp).services.modem.leaveDialedLogger(null)
         end()
         super.onTaskRemoved(rootIntent)
     }
@@ -300,9 +301,13 @@ class ModemService : Service() {
          * the app closes.
          */
         fun exit(context: Context) {
-            (context.applicationContext as EfiraApp).services.modem.halt()
-            runCatching { context.stopService(Intent(context, ModemService::class.java)) }
-            runCatching { context.getSystemService(ActivityManager::class.java)?.appTasks?.forEach { it.finishAndRemoveTask() } }
+            val app = context.applicationContext
+            val modem = (app as EfiraApp).services.modem
+            modem.leaveDialedLogger {
+                modem.halt()
+                runCatching { app.stopService(Intent(app, ModemService::class.java)) }
+                runCatching { app.getSystemService(ActivityManager::class.java)?.appTasks?.forEach { it.finishAndRemoveTask() } }
+            }
         }
 
         /**

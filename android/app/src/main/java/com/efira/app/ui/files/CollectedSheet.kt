@@ -56,6 +56,7 @@ import com.efira.app.core.CellKey
 import com.efira.app.core.CellTech
 import com.efira.app.core.CollectedCell
 import com.efira.app.core.CollectedCells
+import com.efira.app.core.FileCell
 import com.efira.app.core.FileSite
 import com.efira.app.core.SiteNetwork
 import com.efira.app.modem.CollectedOnSite
@@ -333,7 +334,7 @@ private fun PlaceRow(place: CollectedPlace, onSites: Map<CellKey, CollectedOnSit
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(site?.name ?: first.site, style = AppType.smSemibold, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                val where = if (site == null) stringResource(R.string.files_collected_nowhere) else if (site.approximate) stringResource(R.string.files_collected_about, site.accuracyM) else null
+                val where = if (site == null) stringResource(R.string.files_collected_nowhere) else if (site.approximate) stringResource(R.string.files_collected_about, distanceText(site.accuracyM.toDouble())) else null
                 // By a name of the person's or a file's, several nodes of a mast are called the same.
                 val number = CollectedCell.nameOf(first.nodeKey).takeIf { it != (site?.name ?: first.site) && place.cells.all { cell -> cell.nodeKey == first.nodeKey } }
                 listOfNotNull(number, where).joinToString(" · ").ifEmpty { null }?.let { Text(it, style = AppType.xs.copy(fontFeatureSettings = "tnum"), color = colors.mutedForeground, maxLines = 1) }
@@ -377,7 +378,7 @@ internal fun changes(on: CollectedOnSite, azimuth: String? = null): List<Triple<
         if (was.code != cell.code) add(Triple("PCI", was.code.shown(), cell.code.shown()))
         if (!CollectedCells.sameCarrier(cell.tech, was.channel, cell.channel)) add(Triple(if (cell.tech == CellTech.NR) "ARFCN" else "EARFCN", was.channel.shown(), cell.channel.shown()))
         if (cell.area >= 0 && was.area != cell.area) add(Triple("TAC", was.area.shown(), cell.area.shown()))
-        if (azimuth != null && was.azimuth < 0 && cell.turned) add(Triple(azimuth, "–", "${cell.azimuth}°"))
+        if (azimuth != null && was.azimuth < 0 && cell.turned) add(Triple(azimuth, "–", FileCell.directionText(cell.azimuth)))
     }
 }
 

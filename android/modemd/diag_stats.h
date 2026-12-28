@@ -410,9 +410,9 @@ static int nr_pcell_row(const struct nr_row *row) {
     return S->nr_mode == 1 ? -1 : named;
 }
 
-/* The carriers to report, by the modem's carrier number, and which is the PCell (-1: not known). B825
- * numbers its cells its own way, and the number changes when an SCell is replaced while the carrier stays: its cells
- * are matched to measured carriers by identity, and one no measured carrier matches stands under its own number. */
+/* The carriers to report, by the modem's carrier number, and which is the PCell (-1: not known). A cell's place in
+ * B825's list changes when an SCell before it is released, and its measurements follow a moment later: the cells are
+ * matched to measured carriers by identity, and one no measured carrier matches stands at its own place. */
 static int nr_rows(struct nr_row *row, long now) {
     memset(row, 0, NR_SLOTS * sizeof *row);
     if (nr_leg_lost(now) || nr_leg_silent()) return -1;
@@ -512,6 +512,7 @@ static void put_nr_carrier(struct out *o, int i, const struct nr_row *row, int p
     int ssb = nr_serving_ssb(cell, now);
     if (ssb >= 0) put(o, ",\"ssb\":%d", ssb);
     if (w->have_csf) put(o, ",\"cqi\":%d,\"ri\":%d", w->cqi, w->ri);
+    if (w->pmi.known) put(o, ",\"pmi\":[%d,%d,%d,%u,%u]", w->pmi.rank, w->pmi.cri, w->pmi.report, w->pmi.x2, w->pmi.x1);
 
     put(o, ",\"tb\":%ld,\"mbps\":%.3f,\"mbps_sched\":%.3f", w->blocks, mbps(w->bytes_passed, ms), mbps(w->bytes, ms));
     if (w->ul_blocks > 0) put(o, ",\"ul_mbps\":%.3f,\"ul_tb\":%ld", mbps(w->ul_bytes, ms), w->ul_blocks);

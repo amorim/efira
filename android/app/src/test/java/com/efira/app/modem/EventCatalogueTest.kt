@@ -506,7 +506,7 @@ class EventCatalogueTest {
         RadioSnapshot(SourceKind.QUALCOMM, at, listOf(SimRadio(1, 0, "", mode, listOf(RadioCell(rat = rat, role = CellRole.PRIMARY, pci = pci, arfcn = arfcn))))),
     ).map { it.title }
 
-    private fun reported(vararg logs: ModemLog) = logs.flatMap { processor.onLogs(listOf(it)).events }.map { it.title }
+    private fun reported(vararg logs: ModemLog) = logs.flatMap { processor.onLogs(listOf(it)).single().events }.map { it.title }
 
     /** LTE_RRC_NEW_CELL_IND _EXT (2568): kind, EARFCN 1850, PCI. */
     private fun newCell(at: Long, kind: Int, pci: Int) = DiagEvents.parse(++number, at, 1, bytes(0x08, 0x0A, kind, 0x3A, 0x07, 0x00, 0x00, pci, 0x00))!!

@@ -60,6 +60,12 @@ class SiteLabelsTest {
     }
 
     @Test
+    fun theNumbersGoUnderAName() {
+        assertEquals("eNB 12345\ngNB 123456", SiteLabels.under(listOf("eNB 12345", "gNB 123456")))
+        assertEquals("eNB 1\neNB 2\n+2", SiteLabels.under(listOf("eNB 1", "eNB 2", "gNB 3", "gNB 4")))
+    }
+
+    @Test
     fun anyNameFits() {
         val signs = "ab 1_-/.Ü東😀"
         val random = java.util.Random(4)

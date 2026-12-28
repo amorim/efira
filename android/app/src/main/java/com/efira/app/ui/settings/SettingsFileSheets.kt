@@ -476,7 +476,7 @@ private val CUSTOMIZATION_AREAS: List<Pair<Int, Set<String>>> = listOf(
         "pciFormat", "nrCellIdFormat", "gnbLength", "tacFormat", "lteCellIdFormat", "wcdmaLacFormat", "wcdmaCellIdFormat", "gsmLacFormat", "gsmCellIdFormat",
     ),
     R.string.customize_ca to setOf("modemCaLayout", "modemCaColumns", "modemSccInk"),
-    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice", "modemChartLine", "modemChartFill", "modemChartSpan"),
+    R.string.customize_pages to setOf("modemNamesSide", "modemDensePages", "modemTitleVoice", "modemTitleGps", "modemChartLine", "modemChartFill", "modemChartSpan"),
     R.string.customize_colours to setOf("modemHighlights", "modemLegends") + HighlightPlace.entries.map { it.key },
     R.string.customize_lists to setOf("modemListOrder", "modemSignallingHints", "modemSignallingHeaders", "modemSignallingFollow", "modemMessagePane", "modemMessageBytes", "modemSignallingHidden", "modemSignallingTemplates"),
     R.string.page_order_title to setOf("modemPageOrder"),
@@ -485,9 +485,9 @@ private val CUSTOMIZATION_AREAS: List<Pair<Int, Set<String>>> = listOf(
 
 /** Settings by where they are, by their keys. */
 private val SETTINGS_AREAS: List<Pair<Int, Set<String>>> = listOf(
-    R.string.set_group_display to setOf("theme", "glass", "splashAnimation", "barButtonRight", "keepScreenOn"),
+    R.string.set_group_display to setOf("theme", "glass", "splashAnimation", "barButtonRight", "keepScreenOn", "lengthUnits"),
     R.string.nav_modem_map to setOf(
-        "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
+        "mapStyle", "mapVariant", "mapSatelliteLabels", "modemOnMap", "modemMapLink", "modemMapHandovers", "modemMapSpeedDown", "modemMapSpeedUp",
         "modemMapValues", "modemMapMotion", "modemMapNsaLeg", "modemMapNrOnly", "modemMapMetric", "indoorPins", CellFiles.LOOKS,
     ),
     R.string.settings_file_area_reading to setOf("modemRate", "modemTaStep", "modemDiagMemoryDevice", "modemMtkLog", "modemSamsungLog", "modemRawDiagLevel", "shannonMenuOverPort"),

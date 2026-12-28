@@ -47,6 +47,32 @@ class RootHelperTest {
         assertSame(none, asRootFailure(none))
     }
 
+    /** A helper left from when root was given still answers: without root now, it isn't even asked. */
+    @Test
+    fun aRunningHelperIsNotUsedWithoutRoot() {
+        for ((access, said) in mapOf(RootAccess.DENIED to "root denied", RootAccess.UNKNOWN to "root denied", RootAccess.NO_SU to "su not found")) {
+            val steps = ArrayList<String>()
+            try {
+                reachRunning({ access }, { steps += "busy" }, { steps += "connect"; true })
+                fail("$access: the helper was used")
+            } catch (failure: RootFailure) {
+                assertEquals(RootFailure.Reason.NO_ROOT, failure.reason)
+                assertEquals(said, failure.message)
+            }
+            assertEquals("$access", emptyList<String>(), steps)
+        }
+    }
+
+    /** With root, another app's helper is looked for before the name is contacted. */
+    @Test
+    fun aRunningHelperIsReachedWithRoot() {
+        for (answers in listOf(true, false)) {
+            val steps = ArrayList<String>()
+            assertEquals(answers, reachRunning({ steps += "ask"; RootAccess.GRANTED }, { steps += "busy" }, { steps += "connect"; answers }))
+            assertEquals(listOf("ask", "busy", "connect"), steps)
+        }
+    }
+
     /** A bug isn't a lost helper: it propagates unchanged (and the crash record captures it). */
     @Test
     fun anythingElseIsLetThrough() {

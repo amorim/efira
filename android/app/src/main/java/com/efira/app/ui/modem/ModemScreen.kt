@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import com.efira.app.core.Lengths
 import com.efira.app.modem.qc.slight
 import com.efira.app.modem.log.Cursor
 import com.efira.app.modem.log.ModemPlayer
@@ -54,18 +55,9 @@ import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.taStepM
 import com.efira.app.modem.inCall
 import com.efira.app.modem.ownsRtp
-import com.efira.app.modem.withAccessTa
+import com.efira.app.modem.filledIn
 import com.efira.app.modem.withCallOf
 import com.efira.app.modem.withoutCell
-import com.efira.app.modem.withHeld
-import com.efira.app.modem.withLteBands
-import com.efira.app.modem.withNrUplinks
-import com.efira.app.modem.withNrWidths
-import com.efira.app.modem.withNrBands
-import com.efira.app.modem.withNrMaxPower
-import com.efira.app.modem.withNrPowerLimit
-import com.efira.app.modem.withPorts
-import com.efira.app.modem.withPscell
 import com.efira.app.modem.CellLock
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -171,6 +163,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.FirstBaseline
+import androidx.compose.ui.unit.TextUnit
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.EfiraApp
@@ -200,6 +194,7 @@ import com.efira.app.modem.nrGscn
 import com.efira.app.modem.nrTaMetres
 import com.efira.app.modem.qc.CarrierGap
 import com.efira.app.modem.qc.lteDownlinkMhz
+import com.efira.app.modem.qc.lteTxPower
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.FingerOn
 import com.efira.app.ui.components.GlassModalSheet
@@ -361,8 +356,6 @@ private fun ModemPage(
     val rate by services.settings.modemRate.state.collectAsStateWithLifecycle()
     val pushesCells by services.modem.pushesCells.collectAsStateWithLifecycle()
     val taStep by services.settings.modemTaStep.state.collectAsStateWithLifecycle()
-    val shownSource = state.source.shownAs
-    val taStepM = state.source.taStepM(taStep)
     // Of the phone that wrote the open log, else of this one.
     val logMeta = cursor?.session?.meta
     val taInSteps = remember(logMeta, state.source) { if (logMeta != null) MediatekSource.likely(logMeta.chip, logMeta.baseband) else MediatekSource.likely() }
@@ -442,28 +435,26 @@ private fun ModemPage(
         if (!accessPage) com.efira.app.modem.ModemService.start(context)
     }
 
-    // The decoded session fills what the modem doesn't report: CSI-RS ports from RRC (Shannon),
+    // The decoded session fills in what the modem doesn't report.
     val configured = view?.csiPorts
     val readAt = view?.readingAt
-    // LTE timing advance from the last random access,
     val accessed = view?.rach
-    // bands for channels two bands share, LTE carrier widths (from RRC, a serving cell or the country), SCell uplinks and
-    // the network's power limits from RRC,
     val framed = view?.frames
-    // the phone's maximum power by NR band from its UE Capability, for the power headroom,
     val capable = view?.bands
-    // and, in windows without a grant, zero amounts with the link state held as last seen.
     val linkHeld = view?.linkHeld
-    val sims = remember(state.sims, configured, readAt, accessed, framed, linkHeld, capable) {
-        state.sims.map { sim ->
-            val frame = framed?.get(sim.sim.slot)
-            sim.withHeld(linkHeld).withPorts(configured, readAt).withAccessTa(accessed).withNrBands(frame).withPscell(frame).withLteBands(frame).withNrWidths(frame)
-                .withNrUplinks(frame).withNrMaxPower(capable?.get(sim.sim.slot)).withNrPowerLimit(frame)
-        }
+    val readSims = remember(state.sims, configured, readAt, accessed, framed, linkHeld, capable) {
+        state.sims.map { it.filledIn(linkHeld, configured, readAt, accessed, framed, capable) }
     }
+    val lastReadings = remember { LastReadings() }
+    // A restarting modem names no SIM: those of the last reading stand in, without cells, as without service.
+    val gone = if (state.blocked != Blocked.NO_SIM) null else if (frame != null) frame.gone else lastReadings.gone
+    val sims = gone?.sims ?: readSims
+    val blocked = state.blocked.takeIf { gone == null }
+    // How the live modem was read before it restarted.
+    val liveSource = liveState.source ?: lastReadings.gone?.source.takeIf { liveState.blocked == Blocked.NO_SIM }
     val lastFigures = remember { LastFigures() }
     // The picked SIM, or the other while it's missing from the reading (the pick is kept for its return).
-    val sim = (sims.firstOrNull { it.sim.slot == simSlot } ?: sims.firstOrNull())?.let { if (shownSource == SourceKind.SHIZUKU) lastFigures.fill(it, state.takenAt) else it }
+    val sim = (sims.firstOrNull { it.sim.slot == simSlot } ?: sims.firstOrNull())?.let { if (state.source.shownAs == SourceKind.SHIZUKU) lastFigures.fill(it, state.takenAt) else it }
     // Samsung's service mode reads one SIM: the one shown here, unless the user chose.
     val serviceMode by services.modem.samsungWindow.state.collectAsStateWithLifecycle()
     val serviceModeHere = remember { services.modem.samsungWindow.available() }
@@ -474,15 +465,25 @@ private fun ModemPage(
     // Per-SIM customization overrides the all-SIM choices.
     val custom = rememberModemCustom(services, sim?.sim?.slot)
     val newestLast = custom.listOrder == ListOrder.NEWEST_AT_BOTTOM
-    // Last reading with a serving cell per SIM, kept for when service is lost (held or in a log, the player has it).
-    val served = remember { HashMap<Int, Pair<ResolvedSim, Long>>() }
-    if (!holding && sim?.primary != null) served[sim.sim.slot] = sim to System.currentTimeMillis()
-    val stale = sim?.takeIf { it.primary == null && !state.waiting && state.blocked == null }?.let {
-        if (holding) frame?.served?.get(it.sim.slot) else served[it.sim.slot]
+    // Last reading with a serving cell per SIM, kept for when service is lost (held or in a log, the player has it). Live
+    // ones are taken while held too, for the return to live without service.
+    if (holding) {
+        val unseen = remember(liveState.sims, liveSession) { liveState.sims.map { liveSession?.filledIn(it) ?: it } }
+        lastReadings.take(unseen, liveState.source, liveState.takenAt)
+    } else {
+        lastReadings.take(readSims, state.source, state.takenAt, sim)
     }
+    val stale = sim?.takeIf { it.primary == null && !state.waiting && blocked == null }?.let {
+        if (frame != null) frame.served[it.sim.slot] else lastReadings.served(it.sim.slot)
+    }
+    // A kept reading goes with its own source: after a restart Android's readings come before the helper's, and have
+    // fewer pages.
+    val pagesSource = stale?.source?.takeIf { it.rooted || state.source?.rooted != true } ?: state.source ?: gone?.source
+    val shownSource = pagesSource.shownAs
+    val taStepM = pagesSource.taStepM(taStep)
     // No serving cell and none kept (no service since the app started or the log began): the pages that need no cell
     // still show, for signalling over Wi-Fi in flight mode.
-    val unserved = sim != null && sim.primary == null && stale == null && !state.waiting && state.blocked == null
+    val unserved = sim != null && sim.primary == null && stale == null && !state.waiting && blocked == null
     // 0 = live, 1 = the kept reading.
     val staleness = androidx.compose.animation.core.animateFloatAsState(
         if (stale != null) 1f else 0f, androidx.compose.animation.core.tween(STALE_FADE_MS), label = "stale",
@@ -497,7 +498,7 @@ private fun ModemPage(
     val remoteDevices by services.settings.remoteDevices.state.collectAsStateWithLifecycle()
     val activeRemoteId by services.settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
     val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
-    val viaShizuku = liveState.source != null && !services.modem.forcibleWithRoot(liveState.source)
+    val viaShizuku = liveSource != null && !services.modem.forcibleWithRoot(liveSource)
     val shizukuReady = viaShizuku && shizuku.phase == com.efira.app.modem.shizuku.ShizukuForcing.Phase.READY
     // Access given or taken in Shizuku's own app reaches no listener here.
     androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { services.modem.shizuku.probe() }
@@ -506,12 +507,12 @@ private fun ModemPage(
         if (viaShizuku && shizuku.phase == com.efira.app.modem.shizuku.ShizukuForcing.Phase.IDLE) services.modem.shizuku.connect()
     }
     // force(slot) without a command reads the SIM's current locks; possible once root or Shizuku is available.
-    LaunchedEffect(liveState.source, sim?.sim?.slot, shizukuReady, activeRemoteId, remoteStatus.connected) {
+    LaunchedEffect(liveSource, sim?.sim?.slot, shizukuReady, activeRemoteId, remoteStatus.connected) {
         val slot = sim?.sim?.slot ?: return@LaunchedEffect
-        if ((services.modem.forcibleWithRoot(liveState.source) || shizukuReady) && slot >= 0 && slot !in held) services.modem.force(slot)
+        if ((services.modem.forcibleWithRoot(liveSource) || shizukuReady) && slot >= 0 && slot !in held) services.modem.force(slot)
     }
     // With root the app locks the modem itself (Qualcomm, Shannon, MediaTek); without root, through Shizuku.
-    val rooted = services.modem.forcibleWithRoot(liveState.source)
+    val rooted = services.modem.forcibleWithRoot(liveSource)
     val canForce = rooted || shizukuReady
     // Recomputed only when the locks are re-read, not per reading: it compares each band list with the modem's.
     val heldAny = remember(held) { held.values.any { it.any } }
@@ -792,13 +793,18 @@ private fun ModemPage(
         if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
     }
     val showDeviceSwitcher = cursor?.log == null && remoteDevices.isNotEmpty()
+    // The phone's own state now, so not on a held page or in a log.
+    val gpsLost = rememberGpsLost(services, custom.titleGps && cursor == null)
     val pageTitle: @Composable () -> Unit = {
         TopBar(
             // With no service, the title uses the SIM's last mode.
-            stale?.first ?: sim, state.source, (stale?.first ?: sim)?.let { view?.gsm?.get(it.sim.slot) }, sims, simPicked, ::pickSim,
-            voice = voiceOf(stale?.first ?: sim),
-            satellite = satelliteOf(stale?.first ?: sim),
-            noServiceSince = stale?.second,
+            stale?.sim ?: sim, pagesSource, (stale?.sim ?: sim)?.let { view?.gsm?.get(it.sim.slot) }, sims, simPicked, ::pickSim,
+            // What Android said last of the voice service is of the modem that is gone.
+            voice = if (gone != null) null else voiceOf(stale?.sim ?: sim),
+            satellite = satelliteOf(stale?.sim ?: sim),
+            gpsLost = gpsLost,
+            noServiceSince = stale?.at,
+            noModem = gone != null,
             noServiceAt = if (holding) frame?.cursor?.at else null,
             unserved = unserved,
             onOptions = { options = true },
@@ -842,10 +848,7 @@ private fun ModemPage(
         )
     }
     // The kept reading when there is no service; none while a card explains why (cases below).
-    val pagePanel = (stale?.first ?: sim)?.takeIf {
-        it.primary != null && sim != null && !state.waiting &&
-            state.blocked != Blocked.PERMISSION && state.blocked != Blocked.LOCATION_OFF && state.blocked != Blocked.NO_SIM
-    }
+    val pagePanel = (stale?.sim ?: sim)?.takeIf { it.primary != null && !state.waiting && blocked == null }
     val headPanel = if (mapForm) sim?.takeIf { it.primary != null } else pagePanel
 
     val tabBottom = { origin.y + screenHeight - with(density) { overBar.toPx() } }
@@ -859,6 +862,7 @@ private fun ModemPage(
                 host, services, state, sims, sim, simPicked, ::pickSim,
                 voice = voiceOf(sim),
                 satellite = satelliteOf(sim),
+                gpsLost = gpsLost,
                 session = cursor?.session ?: liveSession,
                 cursor = cursor,
                 overBar = overBar,
@@ -953,7 +957,7 @@ private fun ModemPage(
                     ModemSection.FORCING -> ReadingColumn { ForcingPage(services.modem, forcingSim, forcingSims, simPicked, ::pickSim, rooted, overBar + 16.dp) }
                     // Info sits outside ModemSized; its combination lists show the highlighted bands too.
                     ModemSection.INFO -> CompositionLocalProvider(LocalHighlights provides rememberHighlightInks(custom.highlights, custom.highlightPlaces).at(HighlightPlace.CAPS)) {
-                        ReadingColumn { CapsPage(services, sim, sims, simPicked, ::pickSim, liveState.source, overBar + 8.dp) }
+                        ReadingColumn { CapsPage(services, sim, sims, simPicked, ::pickSim, liveSource, overBar + 8.dp) }
                     }
                     ModemSection.MODEM -> Column(Modifier.fillMaxHeight().contentWidth(columns)) {
                         // Room for the head, which is drawn over the sections.
@@ -963,8 +967,9 @@ private fun ModemPage(
                         // CoversFade
                         Column(Modifier.fillMaxWidth().weight(1f).graphicsLayer { alpha = columns.fade.value }.coversFade { columns.fade.value }.then(simFade.content).staleLook { staleness.value }.roomAbove { if (columns.panelBeside) 0 else head.panelHeight }.emptyTap(pageTap)) {
                             ModemBusyNotice(services.modem, live = !holding)
+                            ShizukuAwayNotice(services.modem, live = !holding)
                             when {
-                                state.blocked == Blocked.PERMISSION -> Notice {
+                                blocked == Blocked.PERMISSION -> Notice {
                                     CardMessage(stringResource(R.string.modem_permission_title), stringResource(R.string.modem_permission_text))
                                     Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         AppButton(stringResource(R.string.modem_permission_button), { permission.launch(AndroidSource.PERMISSIONS) }, height = 36.dp)
@@ -976,7 +981,7 @@ private fun ModemPage(
                                         )
                                     }
                                 }
-                                state.blocked == Blocked.LOCATION_OFF -> Notice {
+                                blocked == Blocked.LOCATION_OFF -> Notice {
                                     CardMessage(stringResource(R.string.modem_location_off_title), stringResource(R.string.modem_location_off_text))
                                     Box(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp)) {
                                         AppButton(
@@ -986,7 +991,7 @@ private fun ModemPage(
                                         )
                                     }
                                 }
-                                state.blocked == Blocked.NO_SIM -> Notice { CardMessage(stringResource(R.string.modem_no_sim_title), stringResource(R.string.modem_no_sim_text)) }
+                                blocked == Blocked.NO_SIM -> Notice { CardMessage(stringResource(R.string.modem_no_sim_title), stringResource(R.string.modem_no_sim_text)) }
                                 state.waiting || sim == null -> Notice {
                                     Row(Modifier.padding(horizontal = 16.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                         Spinner(colors.mutedForeground)
@@ -997,24 +1002,24 @@ private fun ModemPage(
                                     // No service: the SIM's last reading with a serving cell, if there was one.
                                     // Its call is the reading's own: one over Wi-Fi goes on, and begins, without service.
                                     val talk = sim.sim.diag
-                                    val keptSim = stale?.first
+                                    val keptSim = stale?.sim
                                     val sim = remember(keptSim, talk?.rtpDown, talk?.rtpUp, talk?.speech, talk?.callLink) {
                                         keptSim?.let { it.withDiag(it.sim.diag.withCallOf(talk)) }
                                     } ?: sim
                                     val rooted = shownSource?.rooted == true
                                     // Carrier figures may come without root; the SIM then gets the rooted pages, and
                                     // keeps them while Samsung's service mode is on for it, figures or not. On 2G and
-                                    // 3G that has none.
-                                    val serviceModeOn = !holding && serviceMode.covers(sim.sim.slot) && sim.primary?.cell?.rat.let { it == null || it == Rat.LTE || it == Rat.NR }
+                                    // 3G that has none. With root it fills no page: what is missing there has its own reason.
+                                    val serviceModeOn = !holding && !rooted && serviceMode.covers(sim.sim.slot) && sim.primary?.cell?.rat.let { it == null || it == Rat.LTE || it == Rat.NR }
                                     val l1 = shownSource == SourceKind.SHIZUKU && (services.modem.shellL1 || sim.sim.diag?.slight == false || serviceModeOn)
-                                    val signalling = shownSource == SourceKind.SHIZUKU && services.modem.shellSignalling
+                                    val signalling = shownSource == SourceKind.SHIZUKU && services.modem.messagesWithoutRoot
                                     val silent = if (shownSource == SourceKind.SHIZUKU) shownRows.missing(sim, awaited = serviceModeOn && !services.modem.shellL1) else emptySet()
                                     // A modem's log read without root may have random access: its page is then there without a call too.
                                     val accessed = !view?.rach?.get(sim.sim.slot).isNullOrEmpty() || sim.primary?.cell?.rat == Rat.GSM && view?.gsm?.get(sim.sim.slot) != null
                                     val without = if (accessed) silent - ModemPage.RACH else silent
                                     val calls = view?.calls.orEmpty()
                                     val callsAt = if (holding) frame?.cursor?.at ?: System.currentTimeMillis() else System.currentTimeMillis()
-                                    val rtpBySim = state.source != SourceKind.SHANNON
+                                    val rtpBySim = pagesSource != SourceKind.SHANNON
                                     // Without root [ShownRows] tells it, by the codec or the packets.
                                     val calling = if (shownSource == SourceKind.SHIZUKU) ModemPage.RACH !in silent
                                         else inCall(sim.sim.slot, calls, sim.sim.diag, callsAt, rtpBySim)
@@ -1025,7 +1030,7 @@ private fun ModemPage(
                                     val slot = sim.sim.slot
                                     // Only known for the live modem. The setting changes at once, the gap only with the next round.
                                     // A stalled reading says so itself, in a log too.
-                                    val gap = CarrierGap.STALLED.takeIf { sim.sim.diag?.stalled == true } ?: carrierGaps[slot]?.takeIf { !holding && state.source == SourceKind.QUALCOMM && !(memoryDevice && it == CarrierGap.DCI) }
+                                    val gap = CarrierGap.STALLED.takeIf { sim.sim.diag?.stalled == true } ?: carrierGaps[slot]?.takeIf { !holding && pagesSource == SourceKind.QUALCOMM && !(memoryDevice && it == CarrierGap.DCI) }
                                     val diagGap = remember(gap, services) { gap?.let { DiagGap(it) { services.settings.modemDiagMemoryDevice.set(true) } } }
                                     val sessions = view?.sessions.orEmpty()
                                     val accesses = view?.rach.orEmpty()
@@ -1120,6 +1125,14 @@ private fun ModemPage(
                                             .collect { listsNear = it }
                                     }
                                     DisposableEffect(Unit) { onDispose { listsNear = false } }
+                                    if (services.modem.pixelLogHere) {
+                                        LaunchedEffect(pager, left, holding) {
+                                            fun shows(pages: List<ModemPage>, at: Int, span: Int) = (at until at + span).any { pages.getOrNull(it).let { page -> page == ModemPage.SIGNALLING || page == ModemPage.EVENTS } }
+                                            snapshotFlow { !holding && (shows(currentPages, pager.settledPage, columns.columns) || left != null && shows(currentLeft, left.settledPage, 1)) }
+                                                .collect(services.modem::watchSignalling)
+                                        }
+                                        DisposableEffect(Unit) { onDispose { services.modem.watchSignalling(false) } }
+                                    }
                                     // A new set of pages, or columns coming or going: back on the pages shown. Not when the
                                     // left column turns: the pager keeps its page by key.
                                     LaunchedEffect(pages, pinned) {
@@ -1247,14 +1260,14 @@ private fun ModemPage(
                                                                         when (shown.primary?.cell?.rat) {
                                                                             Rat.GSM -> GprsPdpPage(agreed)
                                                                             Rat.WCDMA -> WcdmaSessionsPage(agreed)
-                                                                            else -> SessionsPage(agreed, standalone = sa(shown), ims = shown.sim.diag?.debug?.ims)
+                                                                            else -> SessionsPage(agreed, standalone = sa(shown))
                                                                         }
                                                                     } else {
                                                                         DataLinksPage(agreed, androidSides[shown.sim.slot]?.network?.data?.takeIf { it.registered }?.rat)
                                                                     }
                                                                 shown.primary?.cell?.rat == Rat.GSM -> GprsPdpPage(agreed)
                                                                 shown.primary?.cell?.rat == Rat.WCDMA -> WcdmaSessionsPage(agreed)
-                                                                else -> SessionsPage(agreed, standalone = sa(shown), ims = shown.sim.diag?.debug?.ims)
+                                                                else -> SessionsPage(agreed, standalone = sa(shown))
                                                             }
                                                             ModemPage.MIMO -> MimoPage(shown, past, problem, next)
                                                             ModemPage.CA_UP -> CaUpPage(shown, problem)
@@ -1265,9 +1278,10 @@ private fun ModemPage(
                                                             ModemPage.CONFIG ->
                                                                 if (shown.primary?.cell?.rat == Rat.GSM) GsmConfigPage(
                                                                     shown, gsmCells[shown.sim.slot], signalled = shownSource?.rooted == true, terms = view?.terms?.get(shown.sim.slot),
+                                                                    network = androidSides[shown.sim.slot]?.network,
                                                                 )
                                                                 else ConfigPage(
-                                                                    shown, agreed, androidSides[shown.sim.slot]?.network, capabilityBands[shown.sim.slot],
+                                                                    shown, agreed, androidSides[shown.sim.slot], capabilityBands[shown.sim.slot],
                                                                     signalled = shownSource?.rooted == true,
                                                                     vendor = shown.primary?.cell?.let(com.efira.app.modem.VendorTracker::keyOf)?.let(enbVendors::get),
                                                                     frame = nrFrames[shown.sim.slot],
@@ -1283,9 +1297,9 @@ private fun ModemPage(
                                                                     else if (own) DataMetricsPage(shown, past, problem, next)
                                                                     val counted = diag != null && LocalShownRows.current.of(shown).shows("Counted rates", own && (diag.ratesMeasured || diag.gsm != null))
                                                                     if (!counted) ShellDataPage(shellStats[shown.sim.slot], heading = !own, rates = androidSides[shown.sim.slot]?.rates)
-                                                                    if (services.modem.samsungLogHere && !holding && state.sims.isNotEmpty()) SamsungLogOffer(services.modem, services.settings)
-                                                                    if (services.modem.mediatekLogHere && !holding && state.sims.isNotEmpty()) MediatekLogOffer(services.modem, services.settings)
-                                                                    if (serviceModeHere && !l1 && !holding && state.sims.isNotEmpty()) ServiceModeOffer(services.modem)
+                                                                    if (services.modem.samsungLogHere && !holding) SamsungLogOffer(services.modem, services.settings)
+                                                                    if ((services.modem.mediatekLogHere || services.modem.motoLogHere) && !holding) MediatekLogOffer(services.modem, services.settings)
+                                                                    if (serviceModeHere && !l1 && !holding) ServiceModeOffer(services.modem)
                                                                 }
                                                                 // Mobile traffic and Android's link estimate.
                                                                 shownSource == SourceKind.ANDROID -> ShellDataPage(null, rates = androidSides[shown.sim.slot]?.rates)
@@ -1295,7 +1309,7 @@ private fun ModemPage(
                                                                 shown.primary?.cell?.rat == Rat.EVDO -> EvdoDataPage(shown, problem)
                                                                 else -> {
                                                                     DataMetricsPage(shown, past, problem, next)
-                                                                    if (state.source == SourceKind.MEDIATEK && services.modem.readsWithoutRoot && !holding) MediatekFilterOffer(services.modem)
+                                                                    if (pagesSource == SourceKind.MEDIATEK && services.modem.readsWithoutRoot && !holding) MediatekFilterOffer(services.modem)
                                                                 }
                                                             }
                                                             // The GNSS receiver runs only while its page is on screen.
@@ -1329,7 +1343,7 @@ private fun ModemPage(
                                                                 locked = held[shown.sim.slot]?.lteCells.orEmpty(),
                                                                 nrLocked = held[shown.sim.slot]?.nrCells.orEmpty(),
                                                                 // Whether the live modem can lock NR cells.
-                                                                nrLockable = held[shown.sim.slot].let { if (it == null) liveState.source == SourceKind.SHANNON else it.nrCells != null },
+                                                                nrLockable = held[shown.sim.slot].let { if (it == null) liveSource == SourceKind.SHANNON else it.nrCells != null },
                                                                 // A modem that can't report its LTE lock gets none.
                                                                 lteLockable = held[shown.sim.slot].let { it == null || it.lteCells != null },
                                                                 older = held[shown.sim.slot],
@@ -1484,7 +1498,7 @@ private fun ModemPage(
                 val forcing = held[menu.slot]
                 // Shannon and Qualcomm lock whole channels (Qualcomm SIM 2 via a modem restart); cell-only modems get
                 // the channel's heard cells. NR channels lock as channels everywhere.
-                val wholeChannel = menu.nr || menu.older || (forcing?.pciOptional ?: (liveState.source == SourceKind.SHANNON))
+                val wholeChannel = menu.nr || menu.older || (forcing?.pciOptional ?: (liveSource == SourceKind.SHANNON))
                 val most = forcing?.maxCells ?: 6
                 LockMenuOverlay(
                     menu, origin,
@@ -1593,7 +1607,7 @@ private fun ModemPage(
                         network = sims.firstOrNull { it.sim.slot == menu.slot }?.let(::simLine)?.ifEmpty { null } ?: phone?.name.orEmpty(),
                         esims = if (phone?.embedded == true) phoneSims.esimsOf(menu.slot) else emptyList(),
                         canTurnOff = phone?.embedded == true || phoneSims.physicalOff != false,
-                        canReattach = canReattach(liveState.source?.rooted == true, family, services.modem.forcingViaShizuku || byAndroid),
+                        canReattach = canReattach(liveSource?.rooted == true, family, services.modem.forcingViaShizuku || byAndroid),
                         rejoining = phoneSims.rejoining[menu.slot],
                         onData = {
                             val sim = phone ?: return@SimMenuOverlay
@@ -1676,7 +1690,7 @@ private fun ModemPage(
                     logs = true
                 }
                 // Shannon's service menu driven directly, for phones whose engineering menu shows nothing.
-                if (liveState.source == SourceKind.SHANNON) {
+                if (liveSource == SourceKind.SHANNON) {
                     MenuRow(R.drawable.ic_wrench, stringResource(R.string.eng_title)) {
                         more = false
                         engineering = true
@@ -1730,8 +1744,8 @@ private fun ModemPage(
                 }
                 // An Exynos's files of Samsung's logger are read as it writes them, up to 3 s apart: no interval to choose.
                 val silentLog = if (services.modem.samsungLogHere) services.modem.samsungLogState.collectAsStateWithLifecycle().value else null
-                val writesPace = silentLog == com.efira.app.modem.shizuku.SamsungSilentLog.State.Reading && liveState.source != SourceKind.QUALCOMM
-                AnimatedVisibility(!writesPace && (liveState.source?.rooted == true || logRead || liveState.sims.any { it.sim.slot == sim?.sim?.slot && it.sim.subscriptionId in pushesCells })) {
+                val writesPace = silentLog == com.efira.app.modem.shizuku.SamsungSilentLog.State.Reading && liveSource != SourceKind.QUALCOMM && !services.modem.pixelLogHere
+                AnimatedVisibility(!writesPace && (liveSource?.rooted == true || logRead || liveState.sims.any { it.sim.slot == sim?.sim?.slot && it.sim.subscriptionId in pushesCells })) {
                     Column {
                         Hairline(colors.border.copy(alpha = colors.border.alpha * 0.6f))
                         StackedRow(stringResource(R.string.modem_rate), icon = R.drawable.ic_refresh) {
@@ -1743,6 +1757,17 @@ private fun ModemPage(
                                 ),
                                 rate, services.settings.modemRate::set,
                             )
+                            val step by services.modem.stepMs.collectAsStateWithLifecycle()
+                            val lags = com.efira.app.modem.ReadingPace.lags(step, rate.ms)
+                            // The number stays while the line folds.
+                            val said = remember { mutableStateOf(0L) }
+                            LaunchedEffect(step, lags) { step?.takeIf { lags }?.let { said.value = it } }
+                            AnimatedVisibility(lags) {
+                                Text(
+                                    stringResource(R.string.modem_rate_lags, (step?.takeIf { lags } ?: said.value) / 1000f),
+                                    style = AppType.xs, color = colors.mutedForeground,
+                                )
+                            }
                         }
                     }
                 }
@@ -1775,7 +1800,7 @@ private fun ModemPage(
 
     LeaveSheet(leaving) { leaving = false }
 
-    EngineeringSheet(engineering && liveState.source == SourceKind.SHANNON, { engineering = false }, services.modem)
+    EngineeringSheet(engineering && liveSource == SourceKind.SHANNON, { engineering = false }, services.modem)
     LogsSheet(logs, { logs = false }, services)
     // Only after the access page (or if it never showed).
     LogsHomeNotice(!accessPage, services)
@@ -1985,9 +2010,86 @@ private fun ModemBusyNotice(modem: com.efira.app.modem.ModemMonitor, live: Boole
 
 private const val BUSY_MS = 220
 
+private enum class ShizukuLacks { START, ACCESS, APP }
+
+/** The modem's log without root is on, and what it is read through has to be started or to let the app in. */
+@Composable
+private fun ShizukuAwayNotice(modem: com.efira.app.modem.ModemMonitor, live: Boolean) {
+    val away by modem.shizukuAway.collectAsStateWithLifecycle()
+    val goesOn by modem.loggerGoesOn.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val access = com.efira.app.modem.shizuku.ShizukuAccess
+    // Started meanwhile, it may still have to let the app in.
+    var changes by remember { mutableIntStateOf(0) }
+    DisposableEffect(away) {
+        val unwatch = if (away) access.watch { changes++ } else null
+        onDispose { unwatch?.invoke() }
+    }
+    val lacks = remember(away, changes) {
+        when {
+            !away -> null
+            access.running() -> ShizukuLacks.ACCESS
+            access.managerVersion(context) == null -> ShizukuLacks.APP
+            else -> ShizukuLacks.START
+        }
+    }
+    // The card keeps its words while it folds away.
+    val last = remember { arrayOf(ShizukuLacks.START) }
+    lacks?.let { last[0] = it }
+    val told = last[0]
+    AnimatedVisibility(
+        away && live,
+        enter = fadeIn(tween(BUSY_MS)) + expandVertically(tween(BUSY_MS)),
+        exit = fadeOut(tween(BUSY_MS)) + shrinkVertically(tween(BUSY_MS)),
+    ) {
+        Notice {
+            if (told == ShizukuLacks.ACCESS) CardMessage(stringResource(R.string.modem_shizuku_refuses_title), stringResource(R.string.modem_shizuku_refuses_text))
+            else CardMessage(stringResource(R.string.modem_shizuku_away_title), stringResource(R.string.modem_shizuku_away_text))
+            Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppButton(
+                    stringResource(
+                        when (told) {
+                            ShizukuLacks.ACCESS -> R.string.shizuku_connect
+                            ShizukuLacks.APP -> R.string.shizuku_install
+                            ShizukuLacks.START -> R.string.shizuku_open
+                        },
+                    ),
+                    {
+                        when (told) {
+                            // Once refused for good, Shizuku lets an app in only from its own list.
+                            ShizukuLacks.ACCESS -> scope.launch { if (access.ask()) modem.shizuku.connect() else openShizuku(context) }
+                            ShizukuLacks.APP -> openShizukuStore(context)
+                            ShizukuLacks.START -> openShizuku(context)
+                        }
+                    },
+                    height = 36.dp,
+                )
+                AppButton(stringResource(R.string.modem_access_later), modem::putOffShizuku, kind = ButtonKind.OUTLINE, height = 36.dp)
+            }
+            AnimatedVisibility(
+                goesOn,
+                enter = fadeIn(tween(BUSY_MS)) + expandVertically(tween(BUSY_MS)),
+                exit = fadeOut(tween(BUSY_MS)) + shrinkVertically(tween(BUSY_MS)),
+            ) {
+                LoggerGoesOn(modem, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp))
+            }
+        }
+    }
+}
+
 @Composable
 private fun Notice(content: @Composable () -> Unit) {
     Box(Modifier.padding(horizontal = 12.dp).padding(top = 4.dp)) { Card(content) }
+}
+
+/** [com.efira.app.modem.PhonePlace.skyLost] while [watched]; the receiver's callbacks are off otherwise. */
+@Composable
+private fun rememberGpsLost(services: EfiraApp.Services, watched: Boolean): Boolean {
+    val lost by remember(services, watched) {
+        if (watched) services.modem.phonePlace.skyLost else kotlinx.coroutines.flow.flowOf(false)
+    }.collectAsStateWithLifecycle(false)
+    return lost
 }
 
 @Composable
@@ -2004,12 +2106,16 @@ private fun TopBar(
     voice: String?,
     /** Served from a satellite: a satellite before the network type. */
     satellite: Boolean,
+    /** The GNSS receiver has no fix: a mark after the network. */
+    gpsLost: Boolean,
     /** With no service: when the SIM last had a serving cell. */
     noServiceSince: Long?,
     /** Held or in a log: the moment the age is measured to. Live (null), it counts up to now. */
     noServiceAt: Long?,
     /** No serving cell and none kept, so no age either. */
     unserved: Boolean,
+    /** The modem names no SIM: none is active, or it is restarting. */
+    noModem: Boolean,
     onOptions: () -> Unit,
     onMore: () -> Unit,
     held: String?,
@@ -2023,8 +2129,8 @@ private fun TopBar(
     val title = sim?.let { modeTitle(it, source, gsm) }
     val read = sims.map { it.sim.slot }
     TitleBar(
-        title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, satellite, remember(read) { read }, picked, onSim,
-        noServiceSince, noServiceAt, unserved, onOptions, onMore, held, lock?.held, lock?.onClick, remoteBadge, remoteFallbackLine, modifier,
+        title?.mode, title?.aggregation, sim?.sim?.limited == true, sim?.let(::networkName), voice, satellite, gpsLost, remember(read) { read }, picked, onSim,
+        noServiceSince, noServiceAt, unserved, noModem, onOptions, onMore, held, lock?.held, lock?.onClick, remoteBadge, remoteFallbackLine, modifier,
     )
 }
 
@@ -2037,12 +2143,14 @@ private fun TitleBar(
     network: String?,
     voice: String?,
     satellite: Boolean,
+    gpsLost: Boolean,
     slots: List<Int>,
     picked: Int,
     onSim: (Int) -> Unit,
     noServiceSince: Long?,
     noServiceAt: Long?,
     unserved: Boolean,
+    noModem: Boolean,
     onOptions: () -> Unit,
     onMore: () -> Unit,
     held: String?,
@@ -2079,20 +2187,20 @@ private fun TitleBar(
             held,
             since,
             // Limited service: camped on a cell without being registered on it.
-            if (limited) stringResource(R.string.modem_limited_service) else null,
+            if (limited && !noModem) stringResource(R.string.modem_limited_service) else null,
             network,
         )
         // A log's title is not the phone's SIM.
         val only = onlySim(slots).takeIf { held == null }
         val press = remember { MutableInteractionSource() }
         // Only the switch to and from no service animates; mode changes don't.
-        val noService = since != null || unserved
+        val without = if (noModem) R.string.modem_no_sim_short else if (since != null || unserved) R.string.modem_no_service_title else null
         TitleLines(
             {
                 androidx.compose.animation.AnimatedContent(
-                    noService,
+                    without,
                     transitionSpec = {
-                        val up = targetState
+                        val up = targetState != null
                         val time = androidx.compose.animation.core.tween<androidx.compose.ui.unit.IntOffset>(TITLE_TURN_MS, easing = androidx.compose.animation.core.FastOutSlowInEasing)
                         val fade = androidx.compose.animation.core.tween<Float>(TITLE_TURN_MS)
                         (androidx.compose.animation.slideInVertically(time) { if (up) it else -it } + androidx.compose.animation.fadeIn(fade)) togetherWith
@@ -2103,8 +2211,8 @@ private fun TitleBar(
                     contentAlignment = Alignment.CenterStart,
                     label = "no-service-title",
                 ) { lost ->
-                    if (lost) {
-                        Text(stringResource(R.string.modem_no_service_title), style = AppType.xxl, color = colors.destructive, maxLines = 1)
+                    if (lost != null) {
+                        Text(stringResource(lost), style = AppType.xxl, color = colors.destructive, maxLines = 1)
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SatelliteMark(satellite, 21.dp)
@@ -2119,10 +2227,10 @@ private fun TitleBar(
                         val subtitleText = if (line.isNotEmpty()) line.joinToString(" · ") else remoteFallbackLine.orEmpty()
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             remoteBadge()
-                            SubtitleWithVoice(subtitleText, voice, AppType.xs, colors.mutedForeground)
+                            SubtitleWithVoice(subtitleText, voice, gpsLost, AppType.xs, colors.mutedForeground)
                         }
                     } else {
-                        SubtitleWithVoice(line.joinToString(" · "), voice, AppType.xs, colors.mutedForeground)
+                        SubtitleWithVoice(line.joinToString(" · "), voice, gpsLost, AppType.xs, colors.mutedForeground)
                     }
                 }
             },
@@ -2417,7 +2525,7 @@ private fun FileStationRow(file: com.efira.app.modem.FileMatch, azimuth: Azimuth
         // One text, not two weighted ones, which would leave a gap at the row's end and push the distance inward.
         Text(
             buildAnnotatedString {
-                append(hideId(file.site.name))
+                append(hideId(file.title))
                 if (file.ambiguous) append(" ?")
                 if (parts.isNotEmpty()) withStyle(AppType.xs.toSpanStyle().copy(color = colors.mutedForeground)) { append("   " + parts.joinToString(" · ")) }
             },
@@ -2428,10 +2536,10 @@ private fun FileStationRow(file: com.efira.app.modem.FileMatch, azimuth: Azimuth
     }
 }
 
-/** The cell's own name in the file, without the site's in front of it («SITE_0001_L18» of SITE_0001 is «L18»); none if it is the site's. */
+/** The cell's own name in the file, without the site's in front of it («SITE_0001_L18» of SITE_0001 is «L18»); none if it is what the row begins with. */
 private fun fileCellName(file: com.efira.app.modem.FileMatch): String? {
     val name = file.cell.name
-    val site = file.site.name
+    val site = file.title
     val own = if (name.length > site.length && name.startsWith(site) && !name[site.length].isLetterOrDigit()) name.substring(site.length).trimStart { !it.isLetterOrDigit() } else name
     return own.takeIf { it.isNotEmpty() && it != site }
 }
@@ -2529,7 +2637,9 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
     val far = cell.timingAdvanceMetres(LocalTaStepM.current)?.let { "≈ " + distanceText(it) }
     val unknown = SpanStyle(color = appColors.mutedForeground)
     val rows = LocalShownRows.current.of(sim)
-    val power = sim.sim.diag?.totals?.lteTxPower
+    val power = sim.sim.diag?.lteTxPower
+    // On a Snapdragon the service mode has the PUSCH's; an Exynos's names no channel.
+    val pusch = sim.sim.diag?.totals?.lteTxPower == null && rows.shows("head PUSCH", power != null)
     val rrc = sim.sim.diag?.lteRrcState
     val head = LteHeadValues(
         cell = cell,
@@ -2537,6 +2647,7 @@ private fun LteHead(sim: ResolvedSim, cell: RadioCell) {
         modem = sim.sim.diag?.ratesMeasured == true,
         first = first,
         power = power,
+        powerName = if (pusch) "PUSCH Tx" else "TxPower",
         powered = !rows.all && rows.shows("head TxPower", power != null),
         rrc = rrc,
         stated = !rows.all && rows.shows("head RRC State", rrc != null),
@@ -2573,8 +2684,9 @@ private class LteHeadValues(
     /** True with modem diagnostics; their lines then show, with dashes for missing values. */
     val modem: Boolean,
     val first: com.efira.app.modem.qc.DiagCarrier?,
-    /** The phone's transmit power, dBm, from a source that names no channel for it; [powered]: its line shows. */
+    /** The one transmit power, dBm, a source without the modem's own records has; [powered]: its line shows. */
     val power: Double?,
+    val powerName: String,
     val powered: Boolean,
     /** The RRC state from such a source; [stated]: its line shows. */
     val rrc: String?,
@@ -2612,7 +2724,7 @@ private fun LteHeadLines(head: LteHeadValues, wide: Boolean) {
             add(HeadRow("PDSCH BLER") { LevelBar(Level.BLER, first?.bler, first?.bler?.let { "${trim(it)} %" }, HeadBar) })
         }
         if (head.stated) add(HeadRow("RRC State") { HeadText(head.rrc?.let(::AnnotatedString)) })
-        if (head.powered) add(HeadRow("TxPower") { LevelBar(Level.TX_POWER, head.power, head.power?.let { "${trim(it)} dBm" }, HeadBar) })
+        if (head.powered) add(HeadRow(head.powerName) { LevelBar(Level.TX_POWER, head.power, head.power?.let { "${trim(it)} dBm" }, HeadBar) })
         add(HeadRow("Timing Advance") { HeadText(head.ta) })
         head.toStation?.let { add(HeadRow(stringResource(R.string.modem_to_station)) { _ -> HeadText(AnnotatedString(it)) }) }
     }
@@ -2687,7 +2799,7 @@ private fun GsmHead(sim: ResolvedSim, cell: RadioCell, broadcast: GsmCellInfo?) 
     val limit = cell.cellId?.toInt()?.let { broadcast?.cells?.get(it) }?.radioLinkTimeout
     val frequency = gsmDownlinkMhz(cell.arfcn, cell.mcc)?.let { "${mhzTenths(it)} MHz" }
     fun number(value: Int?) = value?.let { AnnotatedString(it.toString()) }
-    val lines = listOf(
+    val lines = listOfNotNull(
         HeadRow("Band Class") { HeadText(com.efira.app.modem.gsmBand(cell.arfcn, cell.mcc)?.let(::AnnotatedString)) },
         HeadRow("ARFCN/Freq DL") { HeadText(cell.arfcn?.let { channel -> AnnotatedString(listOfNotNull(channel.toString(), frequency).joinToString(" / ")) }) },
         HeadRow("MS TxPower") { LevelBar(Level.GSM_TX_POWER, power?.toDouble(), power?.let { "$it dBm" }, HeadBar, Rat.GSM) },
@@ -2701,6 +2813,8 @@ private fun GsmHead(sim: ResolvedSim, cell: RadioCell, broadcast: GsmCellInfo?) 
             LevelBar(Level.RXQUAL, quality?.toDouble(), quality?.toString(), HeadBar, Rat.GSM)
         },
         HeadRow("RLT Current/Max", 2) { column -> HeadText(number(if (column == 0) dedicated?.radioLinkCounter else limit)) },
+        // Here as such a source has no Dedicated Mode.
+        gsm?.codec?.let { codec -> HeadRow("Speech Codec") { HeadText(AnnotatedString(kbpsNamed(codec))) } },
     )
     HeadLines(lines, wide = LocalCellsHead.current == CellsHead.WIDE)
 }
@@ -2794,7 +2908,7 @@ private fun LteHeadTiles(head: LteHeadValues) {
             val rest = listOf(head.powered, head.stated, head.antennas != null, head.toStation != null).count { it }
             if (rest > 0) {
                 Tiles {
-                    if (head.powered) BarCell("TxPower", head.power, "dBm", Level.TX_POWER, 1f)
+                    if (head.powered) BarCell(head.powerName, head.power, "dBm", Level.TX_POWER, 1f)
                     if (head.stated) Cell("RRC State", head.rrc, 1f)
                     head.antennas?.let { Rich("eNB Tx/Dev. Rx", it, 1f) }
                     head.toStation?.let { Cell(stringResource(R.string.modem_to_station), it, 1f) }
@@ -2850,7 +2964,7 @@ private fun LteHeadCompact(head: LteHeadValues) {
                 Named("RSRQ", Level.RSRQ, cell.rsrq, cell.rsrq?.let(::level))
                 when {
                     head.modem -> Named("BLER", Level.BLER, first?.bler, first?.bler?.let { "${trim(it)} %" })
-                    head.powered -> Named("TxPower", Level.TX_POWER, head.power, head.power?.let(::trim))
+                    head.powered -> Named(head.powerName.removeSuffix(" Tx"), Level.TX_POWER, head.power, head.power?.let(::trim))
                     else -> Ta()
                 }
             }
@@ -2947,11 +3061,11 @@ private fun RowScope.TaCell(ta: String?, far: String?, weight: Float) {
         transitionSpec = { fadeIn(tween(TA_FADE_MS)) togetherWith fadeOut(tween(TA_FADE_MS)) using null }, label = "nr ta",
     ) { (steps, distance) ->
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            val name = buildAnnotatedString {
-                append("TA")
-                if (distance != null) withStyle(SpanStyle(color = ink, fontWeight = FontWeight(600), fontFeatureSettings = "tnum")) { append(" $steps") }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                FitText("TA", AppType.px11, appColors.mutedForeground, Modifier.alignByBaseline())
+                // Half the difference between a digit of 14 sp and a capital of 11 sp: level with the name's middle.
+                if (distance != null && steps != null) FitText(steps, AppType.number, ink, Modifier.weight(1f, fill = false).alignByBaseline().belowBaseline(1.sp))
             }
-            FitText(name, AppType.px11, appColors.mutedForeground)
             Box(Modifier.height(22.dp), contentAlignment = Alignment.Center) {
                 val value = if (distance == null) steps?.let(::AnnotatedString) else buildAnnotatedString {
                     withStyle(SpanStyle(color = appColors.mutedForeground, fontWeight = FontWeight(500))) { append("≈ ") }
@@ -2973,6 +3087,12 @@ private fun Modifier.intoGaps(by: Dp): Modifier = layout { measurable, constrain
     val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = constraints.maxWidth + 2 * by.roundToPx()))
     val width = minOf(placeable.width, constraints.maxWidth)
     layout(width, placeable.height) { placeable.place((width - placeable.width) / 2, 0) }
+}
+
+/** Puts a text [by] under its row's baseline, adding nothing to the row's height. In whole pixels, so it never tips to one side. */
+private fun Modifier.belowBaseline(by: TextUnit): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+    layout(placeable.width, 0, mapOf(FirstBaseline to 0)) { placeable.place(0, by.roundToPx() - placeable[FirstBaseline]) }
 }
 
 /** A centred page heading; [under] gives it the gap used below other content. */
@@ -3185,7 +3305,7 @@ private fun FileStationLine(resolved: ResolvedCell, file: com.efira.app.modem.Fi
         NameAndCaption(Modifier.weight(1f)) {
             Text(
                 buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(hideId(file.site.name)) }
+                    withStyle(SpanStyle(fontWeight = FontWeight(600))) { append(hideId(file.title)) }
                     if (file.ambiguous) append(" ?")
                     hideId(fileCellName(file))?.let { name -> withStyle(SpanStyle(color = colors.mutedForeground)) { append("  $name") } }
                 },
@@ -3241,7 +3361,7 @@ private val NUMBER_AFTER = Regex("""\s+(?=\d+[\p{L}\d/-]*(?:,|$))""")
 private val STREET_PREFIX = Regex("""(?<![\p{L}.])(\p{L}{1,6}\.)\s+""")
 
 /** "~" marks an estimated azimuth, as on the map. */
-private fun azimuthText(azimuth: Azimuth): String = (if (azimuth.estimated) "~" else "") + "${azimuth.degrees}°"
+private fun azimuthText(azimuth: Azimuth): String = azimuth.text
 
 /** Role column ("P", "S1", "N"), as wide as "S1" so the band sits close. */
 private val ROLE_WIDTH = 16.dp
@@ -3263,7 +3383,7 @@ private const val STATION_LINES = 3
 private val ADDRESS_GAP = 7.dp
 /** The most of the line a site's name takes beside its address. */
 private const val NAME_SHARE = 0.55f
-/** Site line column widths for "~210°" and "28.9 km". */
+/** Site line column widths for "~210°", "omni" and "28.9 km", "0.25 mi". */
 private val AZIMUTH_WIDTH = 38.dp
 private val DISTANCE_WIDTH = 54.dp
 private const val BEAM_WEIGHT = 0.68f
@@ -3371,7 +3491,8 @@ private fun mhz(khz: Int): String = if (khz % 1000 == 0) (khz / 1000).toString()
 
 @Composable
 internal fun distanceText(metres: Double): String =
-    if (metres < 1000) stringResource(R.string.modem_distance_m, metres.roundToInt())
+    if (Lengths.imperial) Lengths.imperialWay(metres).let { (unit, number) -> stringResource(unit, number) }
+    else if (metres < 1000) stringResource(R.string.modem_distance_m, metres.roundToInt())
     else stringResource(R.string.modem_distance_km, kilometres(metres))
 
 /** The way to a file's site; «~» before it if the site's place is approximate. */
@@ -3383,7 +3504,8 @@ internal fun distanceText(context: android.content.Context, file: com.efira.app.
     file.distanceM?.let { (if (file.site.approximate) "~" else "") + distanceText(context, it) }
 
 internal fun distanceText(context: android.content.Context, metres: Double): String =
-    if (metres < 1000) context.getString(R.string.modem_distance_m, metres.roundToInt())
+    if (Lengths.imperial) Lengths.imperialWay(metres).let { (unit, number) -> context.getString(unit, number) }
+    else if (metres < 1000) context.getString(R.string.modem_distance_m, metres.roundToInt())
     else context.getString(R.string.modem_distance_km, kilometres(metres))
 
 private fun kilometres(metres: Double): String = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }.format(metres / 1000)

@@ -56,3 +56,9 @@ data class SiteLook(val rgb: Int, val shape: SiteShape) {
         val UNKNOWN = SiteLook(SiteColor.GREY.rgb, SiteShape.DIAMOND)
     }
 }
+
+/** How much the petals of azimuths stand out on the map: hardly, for cities full of sites, or more. */
+enum class PetalStrength { FAINT, CLEAR, BOLD }
+
+/** What ties the phone to the site it is on: a line, or the cell's sector as far as the phone ([key] is stored). */
+enum class SiteLink(val key: String) { LINE("line"), BEAM("beam") }

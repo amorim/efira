@@ -93,6 +93,15 @@ class ModemInfoTest {
     }
 
     @Test
+    fun zeroFilledNetworksAreUnused() {
+        fun oplmn(file: String) = SimFiles.ofContents(null, emptyList(), "3B", mapOf(ModemInfoReads.EF_OPLMNWACT to hexToBytes(file.replace(" ", ""))))!!.oplmn
+        assertEquals(emptyList<SimPlmn>(), oplmn("0000000000 ".repeat(14)))
+        assertEquals(listOf(SimPlmn("262", "02", listOf("LTE"))), oplmn("0000000000 62F2204000 0000000000 FFFFFF0000"))
+        // The test network's MCC 001 is a real entry.
+        assertEquals(listOf(SimPlmn("001", "01", listOf("LTE"))), oplmn("00F1104000"))
+    }
+
+    @Test
     fun everySimServiceHasAName() {
         // TS 31.102 V20.1.0 ends at 152; a number without a name would show as a dash.
         assertEquals((1..152).toList(), SimFiles.SERVICE_NAMES.keys.toList())
@@ -108,6 +117,8 @@ class ModemInfoTest {
             "11F0FF FFFFFFFFFFFFFFFFFFFF 01",
             // 166 named in UCS2 from base 0x0380 ("Ασθενοφόρο"), for ambulance.
             "61F6FF 810A07 91C3B8B5BDBFC6CCC1BF 02",
+            // 112 with a filler byte for a name, no category bit.
+            "11F2FF 11FFFFFFFFFFFFFFFFFF 00",
             // Unused.
             "FFFFFF FFFFFFFFFFFFFFFFFFFF FF",
             // 911, category never written.
@@ -119,7 +130,7 @@ class ModemInfoTest {
         assertEquals(
             listOf(
                 SimEmergencyNumber("112", "Notruf", 7), SimEmergencyNumber("110", null, 1), SimEmergencyNumber("166", "Ασθενοφόρο", 2),
-                SimEmergencyNumber("911", null, null), SimEmergencyNumber("999", null, null),
+                SimEmergencyNumber("112", null, 0), SimEmergencyNumber("911", null, null), SimEmergencyNumber("999", null, null),
             ),
             codes,
         )

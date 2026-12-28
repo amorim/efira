@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.efira.app.core.Lengths
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -57,6 +58,10 @@ import com.efira.app.ui.settings.hideIdsIn
 /** A fact's localized text, such as "Handover → B7 · PCI 245". */
 internal fun factText(context: Context, fact: MessageFact): String {
     val args = fact.args.map { localUnits(context, it) }.toTypedArray()
+    val far = if (Lengths.imperial && (fact.kind == FactKind.TIMING_ADVANCE || fact.kind == FactKind.TIMING_ADVANCE_NEAR)) args.getOrNull(1)?.toDoubleOrNull() else null
+    if (far != null) {
+        return context.getString(if (fact.kind == FactKind.TIMING_ADVANCE) R.string.fact_timing_advance_miles else R.string.fact_timing_advance_near_miles, args[0], Lengths.miles(far * 1_000))
+    }
     return runCatching { context.getString(fact.kind.text(), *args) }.getOrElse { fact.kind.name }
 }
 
@@ -286,7 +291,7 @@ private fun FactStation(fact: MessageFact, cell: NamedCell, match: FileMatch?, o
         Column(Modifier.weight(1f)) {
             if (match != null) {
                 Text(
-                    hideId(match.site.name) + if (match.ambiguous) " ?" else "",
+                    hideId(match.title) + if (match.ambiguous) " ?" else "",
                     style = AppType.smMedium, color = if (match.ambiguous) colors.mutedForeground else colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -313,8 +318,8 @@ internal fun stationDetails(fact: MessageFact, cell: NamedCell, match: FileMatch
         if (fact.kind == FactKind.CA || fact.kind == FactKind.NR_CA) known.bandName else null,
         NamedCell(cell.rat, code = cell.code).named,
         match?.let(::nodeLabel),
-        match?.cell?.name?.takeIf { it.isNotEmpty() && it != match.site.name }?.let(hide),
-        match?.cell?.azimuth?.takeIf { it >= 0 }?.let { "$it°" },
+        match?.cell?.name?.takeIf { it.isNotEmpty() && it != match.title }?.let(hide),
+        match?.cell?.azimuth?.takeIf { it >= 0 }?.let(com.efira.app.core.FileCell::directionText),
     )
 }
 
@@ -322,7 +327,7 @@ private fun levelText(dbm: Int): String = "$dbm dBm".replace('-', '−')
 
 /** A cell of a fact as a line of text, for copying. */
 internal fun stationLine(context: Context, fact: MessageFact, cell: NamedCell, match: FileMatch?): String = (
-    listOfNotNull(match?.let { it.site.name + if (it.ambiguous) " ?" else "" }) + stationDetails(fact, cell, match) +
+    listOfNotNull(match?.let { it.title + if (it.ambiguous) " ?" else "" }) + stationDetails(fact, cell, match) +
         listOfNotNull(match?.let { distanceText(context, it) }, cell.level?.let(::levelText))
 ).joinToString(" · ")
 
@@ -608,6 +613,8 @@ private fun FactKind.text(): Int = when (this) {
     FactKind.PDSCH_RATIO -> R.string.fact_pdsch_ratio
     FactKind.CELL_POWER -> R.string.fact_cell_power
     FactKind.CELL_POWER_PORT -> R.string.fact_cell_power_port
+    FactKind.CELL_POWER_BAND -> R.string.fact_cell_power_band
+    FactKind.CELL_POWER_PORT_BAND -> R.string.fact_cell_power_port_band
     FactKind.REDCAP -> R.string.fact_redcap
     FactKind.SSB_BEAMS -> R.string.fact_ssb_beams
     FactKind.NSA_ONLY -> R.string.fact_nsa_only

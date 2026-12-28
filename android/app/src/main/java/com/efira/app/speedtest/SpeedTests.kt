@@ -256,7 +256,7 @@ class TestCell(
                 cellId = cell.cellId,
                 rsrp = cell.rsrp ?: cell.rssi,
                 sinr = cell.sinr,
-                station = primary.file?.site?.name?.ifBlank { null },
+                station = primary.file?.title?.ifBlank { null },
                 bands = listOfNotNull(band) + secondary.mapNotNull { it.bandName },
                 network = sim.operator?.title ?: sim.sim.carrier.ifBlank { null },
                 scg = if (cell.rat == Rat.NR) sim.sim.diag?.nr.orEmpty().count { it.scg } else 0,

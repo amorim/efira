@@ -118,7 +118,7 @@ internal fun IdentityFormats(services: EfiraApp.Services, scope: Int?, sim: Reso
     }
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 14.dp), verticalAlignment = Alignment.CenterVertically) {
         ScopedTitle(stringResource(R.string.modem_gnb_length), gnb, Modifier.weight(1f).padding(end = 12.dp))
-        val own = GnbLengths.key(network?.mcc, network?.mnc)?.let { learned[it]?.bits } ?: NciSplit.DEFAULT
+        val own = GnbLengths.bits(network?.mcc, network?.mnc, learned)
         fun split(length: Int) = "$length + ${NciSplit.NCI_BITS - length}"
         SelectField(
             gnb.value,
@@ -138,12 +138,14 @@ private fun gnbStatus(mcc: String?, mnc: String?, network: String?, learned: Map
     fun split(gnb: Int) = stringResource(R.string.modem_gnb_length_split, bits(gnb), bits(NciSplit.NCI_BITS - gnb))
     val plmn = GnbLengths.key(mcc, mnc) ?: return null
     val info = learned[plmn]
-    val auto = info?.bits ?: NciSplit.DEFAULT
+    val auto = GnbLengths.bits(mcc, mnc, learned)
     val name = plmn.replace('-', ' ').let { code -> network?.let { "$it ($code)" } ?: code }
     val guess = info?.guess
     return when {
         info?.broadcast != null -> stringResource(R.string.modem_gnb_auto_broadcast, name, split(info.broadcast))
+        GnbLengths.known(mcc, mnc) != null -> stringResource(R.string.modem_gnb_auto_known, name, split(auto))
         guess != null && guess.sure -> stringResource(R.string.modem_gnb_auto_cells, name, split(guess.bits), guess.gnbs)
+        GnbLengths.likely(mcc, mnc) != null -> stringResource(R.string.modem_gnb_auto_likely, name, split(auto))
         guess != null -> stringResource(R.string.modem_gnb_auto_few, name, split(auto), split(guess.bits), guess.gnbs, NciSplit.ENOUGH_GNBS)
         info != null && info.ncis > 0 -> stringResource(R.string.modem_gnb_auto_unclear, name, split(auto), info.ncis)
         else -> stringResource(R.string.modem_gnb_auto_none, name, split(auto))

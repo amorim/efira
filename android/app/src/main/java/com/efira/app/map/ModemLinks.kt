@@ -1,6 +1,7 @@
 package com.efira.app.map
 
 import com.efira.app.EfiraApp
+import com.efira.app.core.SiteLink
 import com.efira.app.modem.ModemState
 import com.efira.app.modem.ResolvedCell
 import com.efira.app.modem.ResolvedSim
@@ -15,7 +16,7 @@ object ModemLinks {
     const val CARRIER = 1
     const val NEIGHBOUR = 2
 
-    private class Target(val lat: Double, val lon: Double, val color: String)
+    private class Target(val lat: Double, val lon: Double, val rgb: Int, val color: String)
 
     /**
      * SIMs of [state] whose lines are drawn: those in [slots] (the first read SIM if none of them is, as the modem page
@@ -24,8 +25,10 @@ object ModemLinks {
     fun shownSims(state: ModemState, slots: List<Int>?): List<ResolvedSim> =
         if (slots == null) state.sims else state.sims.filter { it.sim.slot in slots }.ifEmpty { state.sims.take(1) }
 
-    fun build(state: ModemState?, slots: List<Int>? = null): String {
+    /** With [SiteLink.BEAM] a serving site's line is there as far as the phone is outside its beam ([Sectors.aside]). */
+    fun build(state: ModemState?, slots: List<Int>? = null, link: SiteLink = SiteLink.LINE): String {
         val from = state?.location ?: return MapEngine.EMPTY
+        val aside = if (link == SiteLink.BEAM) Sectors.aside(state, slots) else emptyMap()
         // One line per mast, of its closest tie: serving cell, then carrier, then neighbour.
         val kinds = LinkedHashMap<String, Int>()
         val places = HashMap<String, Target>()
@@ -37,7 +40,7 @@ object ModemLinks {
             val key = "${file.fileId}:${mast.index}"
             val known = kinds[key]
             if (known == null || kind < known) kinds[key] = kind
-            places[key] = Target(mast.lat, mast.lon, mast.network.look.hex)
+            places[key] = Target(mast.lat, mast.lon, mast.network.look.rgb, mast.network.look.hex)
         }
         for (sim in shownSims(state, slots)) {
             add(sim.primary, SERVING)
@@ -51,12 +54,17 @@ object ModemLinks {
         // Neighbours first, the serving cell's line last, so it is on top where lines cross.
         for ((key, kind) in kinds.entries.sortedByDescending { it.value }) {
             val target = places.getValue(key)
+            val seen = if (kind == SERVING) aside[key] ?: 1.0 else 1.0
+            if (seen <= 0.0) continue
             if (!first) out.append(',')
             first = false
             out.append("""{"type":"Feature","geometry":{"type":"LineString","coordinates":[[""")
             out.append(from.lon).append(',').append(from.lat).append("],[").append(target.lon).append(',').append(target.lat)
-            out.append("""]]},"properties":{"c":"""").append(target.color).append("""","k":""").append(kind).append("}}")
+            out.append("""]]},"properties":{"c":"""").append(if (seen < 1) Sectors.rgba(target.rgb, seen) else target.color)
+            if (seen < 1) out.append("""","e":"""").append(Sectors.rgba(0xFFFFFF, seen))
+            out.append("""","k":""").append(kind).append("}}")
         }
+        if (first) return MapEngine.EMPTY
         out.append("]}")
         return out.toString()
     }
@@ -74,11 +82,11 @@ object ModemLinks {
 
     /**
      * Draws the phone's dot and its lines on [engine] until cancelled, for the moment the modem page shows: live, or
-     * held (a log, the lock). [lines]: draw the lines, else only the dot. [slots]: SIMs whose tracks the map draws
-     * (ModemMapHost.slots); only their lines are drawn; null: all. Readings (four a second with root) go straight to
-     * the map, not through screen state, which would recompose the whole screen each time.
+     * held (a log, the lock). [link]: how the serving site's is drawn, null for only the dot. [slots]: SIMs whose tracks
+     * the map draws (ModemMapHost.slots); only their lines are drawn; null: all. Readings (four a second with root) go
+     * straight to the map, not through screen state, which would recompose the whole screen each time.
      */
-    suspend fun follow(engine: MapEngine, services: EfiraApp.Services, lines: Boolean, slots: Flow<List<Int>?> = flowOf(null)) {
+    suspend fun follow(engine: MapEngine, services: EfiraApp.Services, link: SiteLink?, slots: Flow<List<Int>?> = flowOf(null)) {
         var shownLinks: String? = null
         var shownSectors: String? = null
         var shownLat = Double.NaN
@@ -88,16 +96,16 @@ object ModemLinks {
         val shown = combine(services.modem.state, player.cursor, player.frame) { live, cursor, frame ->
             if (cursor == null || frame == null) live to null else frame.state to frame.cursor
         }
-        combine(shown, slots) { moment, picked -> moment to picked }.collect { (moment, picked) ->
+        combine(shown, slots, services.cellFiles.azimuths, ::Triple).collect { (moment, picked, petals) ->
             val (state, held) = moment
-            val links = if (lines) build(state, picked) else MapEngine.EMPTY
+            val links = if (link != null) build(state, picked, link) else MapEngine.EMPTY
             if (links != shownLinks) {
                 shownLinks = links
-                engine.setModemLinks(links)
+                engine.setModemLinks(links, link)
             }
-            val sectors = if (lines) Sectors.lit(state, picked) else MapEngine.EMPTY
-            if (sectors != shownSectors) {
-                shownSectors = sectors
+            val sectors = if (link != null) Sectors.lit(state, picked, link, petals) else Sectors.Lit.NONE
+            if (sectors.json != shownSectors) {
+                shownSectors = sectors.json
                 engine.setModemSectors(sectors)
             }
             // Lines start at the phone, whose dot is drawn whether or not the camera follows it. Compared by value:

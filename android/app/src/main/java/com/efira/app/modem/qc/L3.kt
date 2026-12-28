@@ -72,6 +72,10 @@ class L3Message(
         joined: List<com.efira.app.modem.asn1.JoinedBlock> = this.joined,
     ): L3Message = L3Message(number, at, sim, layer, uplink, channel, name, detail ?: this.detail, pci, arfcn, pdu, asnType, inside ?: this.inside, facts, log, head, joined, tick, security)
 
+    /** A copy on the channel [arfcn]. */
+    fun on(arfcn: Int): L3Message =
+        L3Message(number, at, sim, layer, uplink, channel, name, detail, pci, arfcn, pdu, asnType, inside, facts, log, head, joined, tick, security)
+
     /** A copy with the log code, that log's header and the modem's timestamp. */
     fun from(log: Int, head: ByteArray, tick: Long? = this.tick): L3Message =
         L3Message(number, at, sim, layer, uplink, channel, name, detail, pci, arfcn, pdu, asnType, inside, facts, log, head, joined, tick, security)
@@ -884,16 +888,21 @@ object L3 {
     private val NBIOT_OP_MODE_NAMES = listOf("In-Band Same-PCI", "In-Band Diff-PCI", "Guard-Band", "Standalone")
     private val NBIOT_RASTER_OFFSETS = listOf("-7.5 kHz", "-2.5 kHz", "+2.5 kHz", "+7.5 kHz")
 
-    /** A MIB from 0xB0C1 as fields; null if the bytes are not one. */
-    fun mibLogFields(p: ByteArray): AsnNode? {
+    /**
+     * A MIB from 0xB0C1 as fields; null if the bytes are not one. [arfcn]: the cell's channel where it is known to be
+     * numbered otherwise than the log has it ([com.efira.app.modem.MibChannels]); the logged number is then named beside it.
+     */
+    fun mibLogFields(p: ByteArray, arfcn: Int? = null): AsnNode? {
         val mib = mibLog(p) ?: return null
         fun field(name: String, value: Any) = AsnNode(name, value.toString(), emptyList())
+        val channel = if (arfcn == null || arfcn == mib.earfcn) "${mib.earfcn}"
+        else "$arfcn (logged as ${mib.earfcn}${lteBandForEarfcn(mib.earfcn)?.let { ", B$it" }.orEmpty()})"
         if (mib.nbiot) {
             val opName = mib.opMode?.let { NBIOT_OP_MODE_NAMES.getOrNull(it) ?: it.toString() }
             val raster = mib.rasterOffset?.let { NBIOT_RASTER_OFFSETS.getOrNull(it) ?: it.toString() }
             val ports = mib.crsPorts?.let { if (it == 0) "Same as NRS" else if (it == 1) "4" else it.toString() }
             return AsnNode(MIB_LOG_TYPE, null, listOfNotNull(
-                field("Version", mib.version), field("Physical Cell ID", mib.pci), field("E-ARFCN", mib.earfcn), field("SFN", mib.sfn),
+                field("Version", mib.version), field("Physical Cell ID", mib.pci), field("E-ARFCN", channel), field("SFN", mib.sfn),
                 mib.sfnMsb4?.let { field("SFN MSB4", it) }, mib.hsfnLsb2?.let { field("HSFN LSB2", it) },
                 mib.sib1SchedInfo?.let { field("SIB1 Scheduling Info", it) }, mib.sysInfoValueTag?.let { field("System Info Value Tag", it) },
                 mib.accessBarring?.let { field("Access Barring Enabled", it) },
@@ -915,7 +924,7 @@ object L3 {
             else -> (prbs / 5).toString()
         }
         return AsnNode(MIB_LOG_TYPE, null, listOfNotNull(
-            field("Version", mib.version), field("Physical Cell ID", mib.pci), field("E-ARFCN", mib.earfcn), field("SFN", mib.sfn),
+            field("Version", mib.version), field("Physical Cell ID", mib.pci), field("E-ARFCN", channel), field("SFN", mib.sfn),
             mib.antennas?.let { field("Num TX Antennas", it) }, field("DL Bandwidth", "$mhz MHz"), mib.sib1Br?.let { field("Sib1 BR Sch Info", it) },
         ))
     }

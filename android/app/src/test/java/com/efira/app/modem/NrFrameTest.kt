@@ -50,12 +50,12 @@ class NrFrameTest {
         assertEquals(6, frame.ssbOffsetOf(cell))
         assertNull(frame.ssbOffsetOf(cell.copy(cellId = null)))
         assertNull(frame.ssbOffsetOf(cell.copy(cellId = 0x009999999L)))
-        assertEquals(NrDuplexing(28, emptyList(), widthMhz = 10, pMax = 23, ssbOffset = 6), frame.nrSib1ByNci[nci])
+        assertEquals(NrDuplexing(28, emptyList(), widthMhz = 10, pMax = 23, ssbOffset = 6, ssb = SsbBeams(0b1000, 4)), frame.nrSib1ByNci[nci])
 
         assertTrue(tracker.on(added))
         frame = tracker.snapshot().getValue(0)
-        assertEquals(NrDuplexing(3, emptyList(), widthMhz = 25, pci = 586, ssbArfcn = 372_750, uplink = false), frame.scells[1])
-        assertEquals(NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pci = 386, ssbArfcn = 631_968, uplink = false), frame.scells[2])
+        assertEquals(NrDuplexing(3, emptyList(), widthMhz = 25, pci = 586, ssbArfcn = 372_750, uplink = false, ssb = SsbBeams(0b1000, 4)), frame.scells[1])
+        assertEquals(NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pci = 386, ssbArfcn = 631_968, uplink = false, ssb = SsbBeams(0b111111, 8)), frame.scells[2])
         // No handover: the SIB1 cache and its paired MIB offset stay.
         assertEquals(6, frame.ssbOffsetOf(cell))
         assertEquals(28, frame.nrSib1ByNci[nci]?.band)
@@ -136,7 +136,7 @@ class NrFrameTest {
         var frame = tracker.snapshot().getValue(0)
         assertEquals(
             NrFrame(
-                pci = 386, pcell = NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pMax = 26), group = 1, servCellIndex = 16,
+                pci = 386, pcell = NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pMax = 26, ssb = SsbBeams(0b111111, 8)), group = 1, servCellIndex = 16,
                 ssbArfcn = 631_968, groupPMax = 23,
             ),
             frame.secondary,
@@ -148,7 +148,10 @@ class NrFrameTest {
         assertTrue(tracker.on(lte("RRC Connection Reconfiguration", resource("vodafone_nsa_handover_scells"))))
         frame = tracker.snapshot().getValue(0)
         assertEquals(
-            mapOf(17 to NrDuplexing(28, emptyList(), 10, 424, 156_510, uplink = false), 18 to NrDuplexing(3, emptyList(), 25, 586, 372_750, uplink = false)),
+            mapOf(
+                17 to NrDuplexing(28, emptyList(), 10, 424, 156_510, uplink = false, ssb = SsbBeams(0b1000, 4)),
+                18 to NrDuplexing(3, emptyList(), 25, 586, 372_750, uplink = false, ssb = SsbBeams(0b1000, 4)),
+            ),
             frame.secondary?.scells,
         )
         assertEquals(386, frame.secondary?.pci)
@@ -287,7 +290,7 @@ class NrFrameTest {
 
         assertTrue(tracker.on(mediatek(resource("telekom_mtk_nsa_leg_added"))))
         assertEquals(
-            NrFrame(pci = 598, pcell = NrDuplexing(3, emptyList(), widthMhz = 20, pMax = 23), group = 1, servCellIndex = 7, ssbArfcn = 372_750, groupPMax = 23),
+            NrFrame(pci = 598, pcell = NrDuplexing(3, emptyList(), widthMhz = 20, pMax = 23, ssb = SsbBeams(0b100, 4)), group = 1, servCellIndex = 7, ssbArfcn = 372_750, groupPMax = 23),
             tracker.snapshot().getValue(0).secondary,
         )
 
@@ -295,7 +298,7 @@ class NrFrameTest {
         assertEquals(
             // Telekom.de allows 26 dBm on the n78 leg, the n3 one 23.
             NrFrame(
-                pci = 625, pcell = NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pMax = 26), group = 1, servCellIndex = 7,
+                pci = 625, pcell = NrDuplexing(78, listOf(TddPattern(2.5, 3, 10, 1, 2)), widthMhz = 80, pMax = 26, ssb = SsbBeams(1, 8)), group = 1, servCellIndex = 7,
                 ssbArfcn = 628_800, groupPMax = 26,
             ),
             tracker.snapshot().getValue(0).secondary,

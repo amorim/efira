@@ -57,6 +57,7 @@ class ValuePoolTest {
             pusch = 12.0, down = 85.3, up = 4.2, rbs = 88.0, mods = listOf(1L, 2L, 3L, 4L, 5L), ulMods = listOf(5L, 4L, 3L, 2L, 1L), ranks = listOf(10L, 90L),
             nrDown = 60.0, nrUp = 2.0, nrRsrp = -88.0, nrSinr = 20.0, nrRsrq = -10.5, nrRssi = -60.0, nrPusch = 18.0, rat = Rat.LTE,
             rxDifferences = listOf(-1.5, null), rxQual = 3.0, ta = 300, band = 3, nrBand = 78, widthKhz = 20_000, ports = 4,
+            pmis = listOf(NrPmiOf(805, 641760, NrPmi(2, 3, 0, 1, listOf(56)))),
         )
         val pooled = sample.pooled(ValuePool())
         // Declared fields, so a field added to Sample but not to pooled() fails here.

@@ -482,6 +482,67 @@ class CaCombosTest {
         assertTrue(set.partial.isEmpty())
     }
 
+    /**
+     * What a modem writes at one registration, five packets of EN-DC and five of NR CA in turn, two records each, without
+     * the packets at places [lost].
+     */
+    private fun written(from: Long, lost: IntRange): List<QcLogRaw> {
+        fun list(count: Int, kind: Int, lte: Boolean) = (0 until count).map { index ->
+            fun record(at: Int) = listOf(if (lte) Band14(1 + at, false, 1, 3, 1, 1) else n(1 + at, up = true), n(78))
+            packet14(2 * count, 2 * index, kind, listOf(record(2 * index), record(2 * index + 1)))
+        }
+        val endc = list(20, CaCombos.KIND_ENDC, lte = true).chunked(5)
+        val nrca = list(8, CaCombos.KIND_NRCA, lte = false).chunked(5)
+        val packets = endc.indices.flatMap { endc[it] + nrca.getOrElse(it) { emptyList() } }
+        return packets.mapIndexed { index, bytes -> nrLog(from + index, bytes) }.filterIndexed { index, _ -> index !in lost }
+    }
+
+    /** [writes]: what each registration leaves; how many times the modem was asked for it. */
+    private fun filled(writes: List<List<QcLogRaw>>, can: Boolean = true): Pair<CaComboSet, Int> {
+        val got = ArrayList(writes.first())
+        val lists = kotlinx.coroutines.flow.MutableStateFlow(mapOf(1 to CaComboSet.of(got)!!))
+        var asked = 0
+        kotlinx.coroutines.runBlocking {
+            fillGaps(lists, 1, waitMs = 50, settleMs = 1) {
+                asked++
+                writes.getOrNull(asked)?.let {
+                    got += it
+                    lists.value = mapOf(1 to CaComboSet.of(got)!!)
+                }
+                can
+            }
+        }
+        return lists.value.getValue(1) to asked
+    }
+
+    @Test
+    fun aHoleAcrossTwoListsIsFilledFromTheNextCopy() {
+        // Six packets in a row: the end of five of EN-DC and the start of five of NR CA.
+        val first = written(1, 12..17)
+        val short = CaComboSet.of(first)!!
+        assertEquals(listOf("EN-DC" to (34 to 40), "NR CA" to (10 to 16)), short.partial.map { it.name to (it.got to it.total) })
+        assertEquals(listOf(listOf(14..19), listOf(10..15)), short.partial.map { it.gaps })
+        val (whole, asked) = filled(listOf(first, written(1_001, 3..8), written(2_001, IntRange.EMPTY)))
+        assertTrue(whole.partial.isEmpty())
+        assertEquals(listOf(40, 16), listOf(whole.endc!!.size, whole.nrca!!.size))
+        assertEquals(1, asked)
+    }
+
+    @Test
+    fun theModemIsAskedForGapsOnlyWhileThatFillsThem() {
+        val lost = 12..17
+        // Whole at once; one that brings nothing new; one that never comes; one the phone cannot ask for.
+        assertEquals(0, filled(listOf(written(1, IntRange.EMPTY))).second)
+        assertEquals(1, filled(listOf(written(1, lost), written(1_001, lost), written(2_001, IntRange.EMPTY))).second)
+        assertEquals(1, filled(listOf(written(1, lost))).second)
+        assertEquals(1, filled(listOf(written(1, lost)), can = false).second)
+        // Three times at the most, each bringing one of the six packets.
+        val one = lost.map { place -> written(1_000L * place, IntRange.EMPTY).slice(listOf(place)) }
+        val (still, asked) = filled(listOf(written(1, lost)) + one)
+        assertEquals(3, asked)
+        assertFalse(still.partial.isEmpty())
+    }
+
     @Test
     fun anEmptyNrDcListSaysTheModemHasNone() {
         val ca = listOf(listOf(n(41, up = true), n(41)))

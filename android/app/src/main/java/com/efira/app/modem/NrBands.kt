@@ -163,6 +163,22 @@ fun ResolvedSim.withNrPowerLimit(frame: NrFrame?): ResolvedSim {
     return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
 }
 
+/**
+ * Gives each NR carrier the SSB beams its cell sends ([com.efira.app.modem.qc.DiagNrCarrier.ssbBeams]), the cell matched as
+ * in [withNrWidths].
+ */
+fun ResolvedSim.withNrBeams(frame: NrFrame?): ResolvedSim {
+    val diag = sim.diag ?: return this
+    val sa = isNrSa()
+    val beams = frame?.serving(sa) { cell, _ -> cell.ssb } ?: return this
+    val nr = diag.nr.map { c ->
+        val sent = beams(c.pci, c.arfcn, c.band ?: com.efira.app.modem.qc.nrBandForArfcn(c.arfcn), c.isMcgPcell(sa), primaryNciFor(c))
+        if (sent == null || sent == c.ssbBeams) c else c.copy(ssbBeams = sent)
+    }
+    if (nr.indices.all { nr[it] === diag.nr[it] }) return this
+    return ResolvedSim(sim.copy(diag = diag.copy(nr = nr)), operator, primary, secondary, neighbours)
+}
+
 /** True when the SIM is not on EN-DC beside an LTE anchor (covers SA and NONE-mode readings with MCG carriers). */
 private fun ResolvedSim.isNrSa(): Boolean =
     sim.mode != NetworkMode.NR_NSA && primary?.cell?.rat != Rat.LTE && sim.primary?.rat != Rat.LTE

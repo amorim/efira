@@ -103,6 +103,14 @@ internal class ShellHelper(
 
     override fun stop() = close()
 
+    /** Runs it once for a task of its own, with [more] before its arguments, where files beginning with [beside] lie; what it says. Blocks. */
+    fun once(more: String, beside: String, timeoutMs: Long): String {
+        if (ShizukuShell.exec("ls -d $beside* 2>/dev/null; true").isEmpty()) return ""
+        // A copy of another build may not know the task.
+        synchronized(this) { install(again = false) }
+        return ShizukuShell.exec((listOf(path, more) + arguments()).joinToString(" ") { it.asShellWord() }, timeoutMs)
+    }
+
     /** Copies the helper there when it is missing or of another build. */
     private fun install(again: Boolean) {
         val stamp = "$version ${context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime}"

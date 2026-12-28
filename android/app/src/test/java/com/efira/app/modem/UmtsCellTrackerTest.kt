@@ -33,6 +33,29 @@ class UmtsCellTrackerTest {
     private val sib7 = rrc("BCCH-BCH", "1810209e5095402504b42208116432321022f09b1812a07471001000441f90")
     private val sib3 = rrc("BCCH-BCH", "ef4e037a936506fdb6d20a0da040021129ea88800000000000000000000000")
 
+    /** A Radio Bearer Reconfiguration that sets up DC-HSDPA, and a Physical Channel Reconfiguration that continues it. */
+    private val dualCarrier = rrc(
+        "DL-DCCH",
+        "a6621135e337c00c000ef0a6da8ec1047e4303120e870002008b86508000903070fa861644d021411d1e040401171ca30001226161f50c2c89a04282" +
+            "3a5c1008022e594a000248c3c3e99859134084c474f83010645cf29c00649d917a7ab5c4fd1ee079d84100856ca8cb1002d304000085e004b8005277" +
+            "da101028641940ea800082000197082000124008ffdd6ad582969574a38aa115ebae83877e4113c32cbedff6bfee4a6cccc413d9061024b909a14033" +
+            "a194325980d00c2e01e8281729b6a590610257a760",
+    )
+    private val dualContinues = rrc("DL-DCCH", "dc8ce915baafc10000009248164a38ee457aeba12e43e0")
+
+    /** The secondary HS-DSCH cell: kept while the network continues it, gone with the connection. */
+    @Test
+    fun theSecondaryCellIsTheOneTheNetworkConfigured() {
+        val tracker = UmtsCellTracker(decoder::decode)
+        fun secondary() = tracker.snapshot()[0]!!.let { it.secondaryUarfcn to it.secondaryPsc }
+        assertTrue(tracker.on(dualCarrier))
+        assertEquals(10712 to 300, secondary())
+        tracker.on(dualContinues)
+        assertEquals(10712 to 300, secondary())
+        assertTrue(tracker.on(L3Message(2, 0, 1, L3Layer.UMTS_RRC, false, "DL-DCCH", "RRC Connection Release", "normalEvent", null, null, ByteArray(4))))
+        assertEquals(null to null, secondary())
+    }
+
     @Test
     fun aCallsConnectionAndTheCellsBroadcast() {
         val tracker = UmtsCellTracker(decoder::decode)

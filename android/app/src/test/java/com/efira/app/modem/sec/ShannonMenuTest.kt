@@ -60,6 +60,17 @@ class ShannonMenuTest {
 
         val sims = EngScreen(listOf(EngLine(1, "Select SIM"), EngLine(2, "============================="), EngLine(3, "[1]SIM 1"), EngLine(5, "[2]SIM 2")), -1, false)
         assertEquals(5, sims.lines.firstOrNull { it.label.equals("SIM 2", ignoreCase = true) }?.number)
+        assertTrue(sims.asksSim)
+        assertEquals(3, sims.simLine(0)?.number)
+        assertEquals(5, sims.simLine(1)?.number)
+        // An Exynos 2200's menu calls the SIMs stacks.
+        val stacks = EngScreen(listOf(EngLine(1, "Select STACK"), EngLine(2, "[1] STACK 1"), EngLine(3, "[2] STACK 2")), -1, false)
+        assertTrue(stacks.asksSim)
+        assertEquals(2, stacks.simLine(0)?.number)
+        assertEquals(3, stacks.simLine(1)?.number)
+        assertTrue(stacks.simLine(0)!!.keyed)
+        assertNull(stacks.simLine(2))
+        assertFalse(EngScreen(listOf(EngLine(1, "[SIM1] Network Setting"), EngLine(2, "[1]Multi Band Selection")), -1, false).asksSim)
         val modes = EngScreen(listOf(EngLine(1, "[SIM1] NR MODE SETTING"), EngLine(5, "[2]Disable"), EngLine(19, "[C]Disable")), -1, false)
         assertEquals(5, modes.item("Disable")?.number)
 

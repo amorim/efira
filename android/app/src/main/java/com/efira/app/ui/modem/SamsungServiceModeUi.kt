@@ -290,6 +290,17 @@ internal fun ServiceModeAccess(modem: ModemMonitor) {
     }
 }
 
+/** The same for a line of the checks. */
+@Composable
+internal fun serviceModeNow(modem: ModemMonitor): NoRootNow {
+    val window = modem.samsungWindow
+    val state by window.state.collectAsStateWithLifecycle()
+    val said = if (state.on) words(state)?.text ?: stringResource(R.string.shizuku_samsung_sm_active, state.sim) else null
+    return NoRootNow(state.on, said, { window.turnOn() }) { modifier ->
+        Unfolding(state.on && state.phase != Phase.OFF && state.phase != Phase.STARTING && state.phase != Phase.READING) { Box(modifier) { StartButton(window, state) } }
+    }
+}
+
 @Composable
 private fun Unfolding(shown: Boolean, content: @Composable () -> Unit) = AnimatedVisibility(
     shown,
@@ -317,7 +328,7 @@ private fun logGivenUp(modem: ModemMonitor): Boolean {
             LogState.Reading -> false
             else -> null
         }
-        NoRootWay.UNISOC_LOG, NoRootWay.SERVICE_MODE -> true
+        NoRootWay.UNISOC_LOG, NoRootWay.SERVICE_MODE, NoRootWay.MOTO_LOG -> true
     }
     // Kept through the retries, which say "starting" in between.
     var givenUp by rememberSaveable { mutableStateOf(false) }

@@ -54,6 +54,18 @@ class EventTrackerTest {
     }
 
     @Test
+    fun anEventToldAheadOfItsMessage() {
+        fun told(at: Long, title: String, sim: Int = 1, modem: Boolean = true) = com.efira.app.modem.qc.ShellEvent(++number, at, sim, title, null, modem)
+        // Told live, then the message (at 5000) out of a log read later: once. The next message has no telling of its own.
+        assertEquals(listOf("LTE_Radio_Link_Failure"), titles(told(5_300, "LTE_Radio_Link_Failure"), rrc(UL_CCCH, REESTABLISH)))
+        assertEquals(listOf("LTE_Radio_Link_Failure"), titles(rrc(UL_CCCH, REESTABLISH)))
+        // Another loss, another SIM's, and Android's own events are not the message's.
+        assertEquals(2, titles(told(6_400, "LTE_Radio_Link_Failure"), rrc(UL_CCCH, REESTABLISH)).size)
+        assertEquals(2, titles(told(5_000, "LTE_Radio_Link_Failure", sim = 2), rrc(UL_CCCH, REESTABLISH)).size)
+        assertEquals(2, titles(told(5_000, "LTE_Radio_Link_Failure", modem = false), rrc(UL_CCCH, REESTABLISH)).size)
+    }
+
+    @Test
     fun aConnectionFromTheAccessToItsEnd() {
         val access = listOf(
             RachLogs.MAC_TRIGGER to "01020000030820000101009cff02183008300007000417000400030a2c0105000408000005021800010000112233445566013fff06006eaabb000000",

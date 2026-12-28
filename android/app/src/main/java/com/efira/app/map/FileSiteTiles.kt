@@ -6,6 +6,7 @@ import com.efira.app.core.CellTech
 import com.efira.app.core.FileSite
 import com.efira.app.core.LongTable
 import com.efira.app.core.SiteNetwork
+import com.efira.app.modem.FileCellIndex
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.Protocol
@@ -27,7 +28,7 @@ import kotlin.math.sinh
  * site in its file, `i` the name of its image ([FileSites.image]), `o` its place in a row ([InRow.code]). The names are
  * tiles of their own ([names]): `o` again, `n`, the name in short, `m`, those of the mast's other sites, a line each, `c`,
  * whose it is ([FileSites.owner]), `p`, how far it gives way to others, and from [WHOLE_NAMES_FROM] `l` and `w`, the whole
- * ones if they are longer ([SiteLabels]). So are the petals, where the antennas look ([petals]): `c`, whose each is, `s` on those that
+ * ones if they are longer ([SiteLabels]), with the eNBs and gNBs of sites the person has named. So are the petals, where the antennas look ([petals]): `c`, whose each is, `s` on those that
  * lie within a longer one.
  */
 class FileSiteLayer private constructor(
@@ -55,7 +56,7 @@ class FileSiteLayer private constructor(
      * A file's masts, each at the number of its first site: where they are on the map's square, in 2^-[WORLD_BITS] of it,
      * the zoom each appears from, and its place in a row. The other sites have [NEVER] for the zoom.
      */
-    private class Part(val file: Int, val table: CellTable, private val techs: Int, hidden: Set<String>) {
+    private class Part(val file: Int, val table: CellTable, private val techs: Int, hidden: Set<String>, private val collected: Boolean) {
         private val left = BooleanArray(table.networks.size) { table.networks[it].key in hidden }
         val xs = IntArray(table.siteCount) { onSquare((table.lon(it) + 180) / 360) }
         val ys = IntArray(table.siteCount) { onSquare(southward(table.lat(it))) }
@@ -90,6 +91,24 @@ class FileSiteLayer private constructor(
                 cells += table.firstCell(site + 1) - table.firstCell(site)
             }
             return names to cells
+        }
+
+        /**
+         * «eNB 1000», «gNB 2000»: the collected nodes of the mast that none of its [names] tells, as those the person has
+         * named do not. A file's sites are called as the file has them.
+         */
+        fun numbers(mast: Int, names: List<String>): List<String> {
+            if (!collected) return emptyList()
+            val told = names.flatMapTo(HashSet()) { it.split(NOT_DIGITS) }
+            val out = LinkedHashSet<Pair<CellTech, Long>>()
+            forEachOn(mast) { site ->
+                for (row in table.firstCell(site) until table.firstCell(site + 1)) {
+                    val tech = table.tech(row)
+                    if (tech.bit and techs == 0 || tech != CellTech.LTE && tech != CellTech.NR || table.node(row) < 0 || table.node(row).toString() in told) continue
+                    out += tech to table.node(row)
+                }
+            }
+            return out.sortedWith(compareBy({ it.first }, { it.second })).map { (tech, node) -> if (tech == CellTech.NR) "gNB $node" else "eNB $node" }
         }
 
         private inline fun forEachOn(mast: Int, visit: (Int) -> Unit) {
@@ -167,8 +186,13 @@ class FileSiteLayer private constructor(
         value(FileSites.owner(part.table.network(mast)))
         value(first(short))
         value(rest(short))
-        if (zoom == MAX_ZOOM) SiteLabels.whole(names).let { whole ->
-            if (whole != short) {
+        if (zoom == MAX_ZOOM) {
+            val numbers = part.numbers(mast, names)
+            val whole = SiteLabels.whole(if (numbers.isEmpty()) names else names.take(1))
+            if (numbers.isNotEmpty()) {
+                value(whole)
+                value(SiteLabels.under(names.drop(1) + numbers))
+            } else if (whole != short) {
                 value(first(whole))
                 value(rest(whole))
             }
@@ -176,7 +200,7 @@ class FileSiteLayer private constructor(
     }
 
     /**
-     * The petals in a tile, from zoom [PETALS_FROM]; null if there are none. Those of masts just outside reach into it. At
+     * The petals and circles in a tile, from zoom [PETALS_FROM]; null if there are none. Those of masts just outside reach into it. At
      * one direction the longest are drawn first, the shorter over them; from afar the longest alone.
      */
     fun petals(zoom: Int, x: Int, y: Int): ByteArray? {
@@ -198,7 +222,7 @@ class FileSiteLayer private constructor(
                 val owner = FileSites.owner(part.table.network(mast))
                 for (sector in part.sectors(mast)) for (each in if (zoom < MAX_ZOOM) sector.reaches.take(1) else sector.reaches) {
                     tile.beginRing()
-                    Sectors.outline(sector.azimuth, each.half, each.metres * metre) { east, south ->
+                    Sectors.outline(sector.azimuth, each, metre) { east, south ->
                         tile.corner(((xs[mast] - west + east) / unit).roundToInt(), ((ys[mast] - top + south) / unit).roundToInt())
                     }
                     tile.value(owner)
@@ -359,6 +383,7 @@ class FileSiteLayer private constructor(
         const val NAMES_FROM = 13
         const val WHOLE_NAMES_FROM = 15
         private const val MOST_CELLS = 40
+        private val NOT_DIGITS = Regex("\\D+")
 
         /**
          * Sites of enabled [files] that have any of [techs], but for the networks [hidden] (by their keys); null if there
@@ -369,7 +394,7 @@ class FileSiteLayer private constructor(
             fun make(hidden: Set<String>, all: FileSiteLayer?): FileSiteLayer {
                 val key = UUID.nameUUIDFromBytes("$techs/${hidden.sorted()}/${shown.joinToString("/") { (index, entry) -> "$index:${entry.data!!.table.serial}" }}".toByteArray()).toString()
                 if (last != null && hidden.isEmpty() && last.all.key == key) return last.all
-                return FileSiteLayer(key, shown.map { (index, entry) -> Part(index, entry.data!!.table, techs, hidden) }, all)
+                return FileSiteLayer(key, shown.map { (index, entry) -> Part(index, entry.data!!.table, techs, hidden, entry.id == FileCellIndex.OWN) }, all)
             }
             val all = make(emptySet(), null)
             val left = hidden.intersect(all.marks.values.map { it.network.key }.toSet())

@@ -1099,13 +1099,9 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         onShare = { entry ->
             acting = null
             // An anonymous copy is shared as is.
-            if (entry.anonymous) send(context, store.shareUri(entry), entry.name) else copying = Copying.Share(entry)
+            if (entry.anonymous) sendFile(context, store.shareUri(entry), entry.name) else copying = Copying.Share(entry)
         },
         onAnonymous = { entry -> acting = null; copying = Copying.Save(entry) },
-        onExported = { uri, name ->
-            acting = null
-            send(context, uri, name)
-        },
         onDelete = { entry ->
             acting = null
             change { store.delete(entry) }
@@ -1156,7 +1152,7 @@ internal fun LogsSheet(visible: Boolean, onDismiss: () -> Unit, services: EfiraA
         isLive = copying?.entry?.key == live?.file?.path,
         onSend = { uri, name ->
             copying = null
-            send(context, uri, name)
+            sendFile(context, uri, name)
         },
         onSaved = {
             copying = null
@@ -1370,11 +1366,6 @@ private val RowFade = tween<Float>(FOLD_MS, easing = FoldEase)
 private val RowMove = tween<androidx.compose.ui.unit.IntOffset>(FOLD_MS, easing = FoldEase)
 private val RowGone = tween<Float>(150, easing = FoldEase)
 
-private fun send(context: Context, uri: Uri, name: String) {
-    val send = Intent(Intent.ACTION_SEND).setType("application/octet-stream").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    context.startActivity(Intent.createChooser(send, name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-}
-
 internal fun logFailure(context: Context, failure: Exception): String = when (failure) {
     is LogFormat.NotALog -> context.getString(R.string.modem_log_not_log)
     is com.efira.app.modem.log.RawImport.Refused -> context.getString(R.string.modem_log_raw_failed, failure.reason)
@@ -1485,13 +1476,27 @@ private fun CopySheet(
         if (share) SwitchRow(stringResource(R.string.modem_log_anonymous), stringResource(R.string.modem_log_anonymous_hint), wanted, enabled = making == null) { switch.set(it) }
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = if (share) 2.dp else 14.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (!share) AppTextField(name, { name = it }, stringResource(R.string.modem_log_name), Modifier.fillMaxWidth())
-            if (anonymous) {
-                for (line in listOf(R.string.modem_log_anonymous_out, R.string.modem_log_anonymous_in, R.string.modem_log_anonymous_limit)) {
-                    Text(stringResource(line), style = AppType.xs, color = colors.mutedForeground)
+            val diag = rememberDiagExtension(store, item.entry)
+            AnimatedContent(anonymous, transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "copy-text") { masked ->
+                Column {
+                    val next = Modifier.padding(top = 10.dp)
+                    if (masked) {
+                        Text(stringResource(R.string.modem_log_anonymous_out), style = AppType.xs, color = colors.mutedForeground)
+                        AnimatedVisibility(
+                            diag != null,
+                            enter = expandVertically(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Top) + fadeIn(tween(FOLD_MS)),
+                            exit = shrinkVertically(tween(FOLD_MS, easing = FoldEase)) + fadeOut(tween(150)),
+                            label = "copy-diag",
+                        ) {
+                            Text(stringResource(R.string.modem_log_anonymous_diag, diag.orEmpty()), style = AppType.xs, color = colors.mutedForeground, modifier = next)
+                        }
+                        Text(stringResource(R.string.modem_log_anonymous_in), style = AppType.xs, color = colors.mutedForeground, modifier = next)
+                        Text(stringResource(R.string.modem_log_anonymous_limit), style = AppType.xs, color = colors.mutedForeground, modifier = next)
+                    } else {
+                        Text(stringResource(R.string.modem_log_not_anonymous), style = AppType.xs, color = colors.amber)
+                        Text(stringResource(R.string.modem_log_not_anonymous_hint), style = AppType.xs, color = colors.mutedForeground, modifier = next)
+                    }
                 }
-            } else {
-                Text(stringResource(R.string.modem_log_not_anonymous), style = AppType.xs, color = colors.amber)
-                Text(stringResource(R.string.modem_log_not_anonymous_hint), style = AppType.xs, color = colors.mutedForeground)
             }
             failure?.let { Text(it, style = AppType.xs, color = colors.destructive) }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1733,6 +1738,9 @@ private fun entryMeta(entry: LogStore.Entry): String {
     ).joinToString(" · ")
 }
 
+/** What the actions sheet of a log shows. */
+private enum class LogStep { ACTIONS, DELETE, EXPORTED }
+
 @Composable
 private fun EntryActions(
     entry: LogStore.Entry?,
@@ -1747,11 +1755,11 @@ private fun EntryActions(
     onMove: (LogStore.Entry) -> Unit,
     onShare: (LogStore.Entry) -> Unit,
     onAnonymous: (LogStore.Entry) -> Unit,
-    onExported: (Uri, String) -> Unit,
     onDelete: (LogStore.Entry) -> Unit,
 ) {
     val colors = appColors
     val context = LocalContext.current
+    val app = context.applicationContext as EfiraApp
     val shown = remember { mutableStateOf<LogStore.Entry?>(null) }
     entry?.let { shown.value = it }
     var confirming by remember(entry) { mutableStateOf(false) }
@@ -1762,6 +1770,8 @@ private fun EntryActions(
     var exported by remember { mutableStateOf<LogExporter?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
     var failure by remember(entry) { mutableStateOf<String?>(null) }
+    var made by remember { mutableStateOf<ExportedFile?>(null) }
+    val saveMade = rememberExportedSaver()
     fun stop() {
         job?.cancel()
         job = null
@@ -1781,7 +1791,9 @@ private fun EntryActions(
                     }
                     if (format == null) store.diagFile(item, told) else store.exportFile(item, format, told)
                 }
-                onExported(store.shareUri(file), file.name)
+                // The progress stays full while the row gives way to the file; [stop] clears it with the sheet.
+                made = ExportedFile(item, file)
+                job = null
             } catch (stopped: CancellationException) {
                 throw stopped
             } catch (wrong: Exception) {
@@ -1801,9 +1813,19 @@ private fun EntryActions(
         val item = shown.value ?: return@GlassModalSheet
         Text(item.name, style = AppType.base.copy(fontWeight = FontWeight(500)), color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 10.dp))
         Hairline(colors.border)
-        AnimatedContent(confirming, transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "log-actions") { asking ->
+        DisposableEffect(item) {
+            onDispose {
+                made?.leave(app)
+                made = null
+            }
+        }
+        val step = if (confirming) LogStep.DELETE else if (made?.entry === item) LogStep.EXPORTED else LogStep.ACTIONS
+        AnimatedContent(step, transitionSpec = { fadeIn(tween(FOLD_MS)) togetherWith fadeOut(tween(FOLD_MS)) using SizeTransform(clip = false) }, label = "log-actions") { at ->
             Column {
-                if (asking) {
+                if (at == LogStep.EXPORTED) {
+                    val file = remember { made }
+                    if (file != null) ExportedFileCard(file, { saveMade(file) }) { file.share(context, store.shareUri(file.file)) }
+                } else if (at == LogStep.DELETE) {
                     Text(stringResource(R.string.modem_log_delete_confirm, item.name), style = AppType.sm, color = colors.foreground, modifier = Modifier.padding(16.dp))
                     Row(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         AppButton(stringResource(R.string.modem_log_cancel), { confirming = false }, kind = ButtonKind.OUTLINE, height = 38.dp)
@@ -1816,11 +1838,8 @@ private fun EntryActions(
                     if (item.saved && !isLive) ActionRow(R.drawable.ic_edit, stringResource(R.string.modem_log_rename)) { onRename(item) }
                     if (item.saved && !isLive) ActionRow(R.drawable.ic_folder, stringResource(R.string.modem_log_move)) { onMove(item) }
                     ActionRow(R.drawable.ic_share, stringResource(R.string.modem_log_share)) { onShare(item) }
-                    // Raw diagnostics for desktop decoders. The export format comes from the first record, pre-read by
-                    // LogsSheet or read here.
-                    val diag by produceState(store.knownDiagExtension(item), item.key) {
-                        if (value == null && item.diag) value = withContext(Dispatchers.IO) { runCatching { store.diagExtension(item) }.getOrNull() }
-                    }
+                    // Raw diagnostics for desktop decoders.
+                    val diag = rememberDiagExtension(store, item)
                     AnimatedVisibility(
                         diag != null,
                         enter = expandVertically(tween(FOLD_MS, easing = FoldEase), expandFrom = Alignment.Top) + fadeIn(tween(FOLD_MS)),
@@ -1964,6 +1983,16 @@ private fun FolderActions(
             }
         }
     }
+}
+
+/** The file extension [entry]'s raw DIAG is exported with, pre-read by LogsSheet or read here; null if none, or not read yet. */
+@Composable
+private fun rememberDiagExtension(store: LogStore, entry: LogStore.Entry): String? {
+    var extension by remember(entry.key) { mutableStateOf(store.knownDiagExtension(entry)) }
+    LaunchedEffect(entry.key) {
+        if (extension == null && entry.diag) extension = withContext(Dispatchers.IO) { runCatching { store.diagExtension(entry) }.getOrNull() }
+    }
+    return extension
 }
 
 @Composable

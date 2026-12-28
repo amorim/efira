@@ -413,12 +413,12 @@ class AnonymousLogTest {
 
     @Test
     fun cellsOfOneGnbStayItsCells() {
-        // Four 24-bit gNBs with two cells each: the gNB ID length shows in the NCIs themselves.
-        val ncis = listOf(0x401231L, 0x401232L, 0x401235L, 0x40123EL).flatMap { gnb -> listOf(11L, 21L).map { (gnb shl 12) or it } }
-        val source = log(reading(at, *Array(ncis.size) { RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, mcc = "262", mnc = "02", cellId = ncis[it], pci = 100 + it) }))
+        // Six 26-bit gNBs with two cells each: the gNB ID length shows in the NCIs themselves.
+        val ncis = listOf(0x1004C1L, 0x1004C2L, 0x1004C5L, 0x1004C8L, 0x1004CBL, 0x1004CEL).flatMap { gnb -> listOf(11L, 21L).map { (gnb shl 10) or it } }
+        val source = log(reading(at, *Array(ncis.size) { RadioCell(rat = Rat.NR, role = CellRole.PRIMARY, mcc = "001", mnc = "01", cellId = ncis[it], pci = 100 + it) }))
         val cells = (copy(source).second.single() as CellsRecord).snapshot.sims.single().cells.map { it.cellId!! }
         for (bits in NciSplit.LENGTHS) {
-            assertEquals(4, cells.map { NciSplit.gnb(it, bits) }.toSet().size)
+            assertEquals(6, cells.map { NciSplit.gnb(it, bits) }.toSet().size)
             for (pair in cells.chunked(2)) assertEquals(1, pair.map { NciSplit.gnb(it, bits) }.toSet().size)
         }
     }
@@ -458,10 +458,11 @@ class AnonymousLogTest {
     @Test
     fun everyFieldIsDecidedOn() {
         fun fields(type: Class<*>) = type.declaredFields.filter { !java.lang.reflect.Modifier.isStatic(it.modifiers) }.map { it.name }.sorted().joinToString(" ")
-        assertEquals("arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc networks pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
+        // advanceUnsure is told again from the modem's own advance, which the copy keeps (TddAdvance): not written.
+        assertEquals("advanceUnsure arfcn band bandwidthKhz beam cellId cqi csiRsrp csiRsrq csiSinr mcc mnc networks pci rat role rsrp rsrq rssi sinr sinrReported tac timingAdvance timingAdvanceUs", fields(RadioCell::class.java))
         assertEquals("carrier carriers cells diag egprs limited mode packet slot subscriptionId", fields(SimRadio::class.java))
         assertEquals(
-            "callLink carriers cdma debug drx esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted lteUpPartial nas nbiot nr nrCsiSinr nrDownByCarrier nrLayers nrModem nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier ratesMeasured rtpDown rtpLoss rtpUp sparse speech stalled subscriptions totals vocoder wcdma windowMs",
+            "callLink carriers cdma debug drx esmBearer evdo gprs gsm lteDownCounted lteDownModsCounted lteLayers lteNeighbours lteRrcState lteTimingAdvance lteUpCounted lteUpModsCounted lteUpPartial nas nbiot nr nrCsiSinr nrDownByCarrier nrLayers nrModem nrNeighbours nrPrachPower nrRatesByCarrier nrRrcState nrTimingAdvance nrUnnamed nrUpByCarrier nrUpUncounted ratesMeasured rtpDown rtpLoss rtpUp sparse speech stalled subscriptions totals vocoder wcdma windowMs",
             fields(DiagStats::class.java),
         )
         // A CSI-RS resource's number and time are configuration, as in the RRC the copy keeps.
@@ -479,6 +480,7 @@ class AnonymousLogTest {
         // nrModem (NR from a modem beside the chip's, efira-134) serves only to find the leg in a raw round: not written.
         // subscriptions (helper logs by subscription and log code, efira-70) identify nothing: written as is.
         // nrUpByCarrier (Shannon uplink by carrier, helper v31) only says how the modem counted: written as is.
+        // nrUpUncounted (NR uplink granted, its blocks not counted) is told again from the readings (LinkHold): not written.
         // lteUpPartial (LTE uplink counted without its blocks, raw Qualcomm logs) likewise: written as is ("lte_ul_part").
         // ratesMeasured (false where a text screen gives no rates: Samsung's service mode) only says whether the
         // source counts rates: written as is. totals (rates and transmit powers of a technology from such a source)
@@ -527,8 +529,8 @@ class AnonymousLogTest {
         // bwp (a BWP id, 0–4) is written; bwps is not: the BWPs are derived again from the RRC, which the copy keeps
         // (RrcMask).
         assertEquals(
-            "activated arfcn band bandwidthMhz beamSinr bler blerTens bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dciFormats dciLevels dlArfcn dlGrants dlMacMbps dlPhyMbps heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pdschSinrRx pscell rbs ri " +
-                "rsrp rsrpRx rsrq rssi rssiRx rxAntennas scg scsKhz sinr sinrRx ssb transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
+            "activated arfcn band bandwidthMhz beamSetup beamSinr bler blerTens bwp bwps cc cqi csiPorts csiRsrp csiSinr csiSinrRx dciFormats dciLevels dlArfcn dlGrants dlMacMbps dlPhyMbps dlSlots heldDlTpPrb heldUlTpPrb layers maxLayers mbps mcs mods modulation pcell pci pdschSinrRx pmi pscell rbs ri " +
+                "rsrp rsrpRx rsrq rssi rssiRx rxAntennas scg scsKhz sinr sinrRx ssb ssbBeams transportBlocks ulArfcn ulBler ulConfigured ulGrants ulHeadroom ulLayers ulMacMbps ulMaxPower ulMbps ulMcs ulMods ulModulation " +
                 "ulPhyMbps ulPower ulPowerLimit ulPucch ulRbs ulSrs ulTxMode",
             fields(DiagNrCarrier::class.java),
         )
@@ -536,6 +538,8 @@ class AnonymousLogTest {
         // so is ulConfigured (a flag: the SCell has an uplink). ulMaxPower (withNrMaxPower) and ulPowerLimit
         // (withNrPowerLimit) are not written: they are derived from the RRC, which the copy keeps as RrcMask leaves
         // it. heldDlTpPrb / heldUlTpPrb (withHeld) are not written either: they are derived again from the readings.
+        // pmi is a beam of the panel and identifies nothing; beamSetup and ssbBeams are not written, being derived from the RRC.
+        assertEquals("cri i1 i11Bits i2 rank report", fields(com.efira.app.modem.NrPmi::class.java))
         assertEquals("carriers drx ims paMode rfTemperature upBuffer", fields(ModemDebug::class.java))
         assertEquals(
             "antennas cc formats frequencyError levels snr timingError timingOffset",
@@ -550,7 +554,7 @@ class AnonymousLogTest {
         // levels, as channels and their hopping lists are: written as is. cell (the cell the modem selected, with its CI,
         // LAC and network, efira-119), around (the cells measured with their BSIC), and flat bsic/cellId/lac (0x5134) are
         // not written by toJson; dsc, bcchArfcn, baCount and surroundCount identify nothing.
-        assertEquals("around baCount bcchArfcn bsic cell cellId channels ci dedicated dsc frequencies lac reselection selection speech surroundCount timingAdvance txDbm", fields(DiagGsm::class.java))
+        assertEquals("around baCount bcchArfcn bsic cell cellId channels ci codec dedicated dsc frequencies lac reselection selection speech surroundCount timingAdvance txDbm", fields(DiagGsm::class.java))
         // selection (hysteresis, RXLEV_ACCESS_MIN, NECI, link timeout as the cell broadcasts them, MediaTek) and the
         // dedicated channel's radioLinkMax identify nothing: written as is.
         // gmskCvBep and psk8CvBep (EGPRS CV BEP 0..7, Qualcomm 0x5211 or Shannon 0x03:0x03) identify nothing: written as is.

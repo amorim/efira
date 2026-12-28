@@ -40,7 +40,10 @@ class FileMatch(
     val distanceM: Double?,
     val exact: Boolean,
     val ambiguous: Boolean,
-)
+) {
+    /** What the cell is shown by: its site's name, or its own where the file names only cells. */
+    val title: String get() = if (site.isNamed || cell.name.isEmpty()) site.name else cell.name
+}
 
 /**
  * A collected cell on the file's site it is of, or on a site of its own that no file has ([FileCellIndex.own]); [was] is the
@@ -114,7 +117,8 @@ class FileCellIndex private constructor(
         }
         val stand = standing(apart.map { it.key })
         val free = apart.filter { cell ->
-            val at = stand[cell.key]?.takeIf { it.site >= 0 } ?: return@filter true
+            // One of a split node stands where the person says, or nobody knows where.
+            val at = stand[cell.key]?.takeIf { it.site >= 0 && cell.split == 0 } ?: return@filter true
             over += OnFile(cell, at.file, at.site, emptyList())
             false
         }
@@ -197,12 +201,12 @@ class FileCellIndex private constructor(
     private fun siteAt(cell: CollectedCell): Pair<Int, Int>? {
         if (!cell.exact) return null
         val byHand = cell.joined == MastJoin.ON_FILE
-        val node = NodeParts.of(cell.key.network, cell.tech, cell.cell)
+        val node = cell.nodeKey.part
         filed.forEachIndexed { file, table ->
             var found = -1
             table.byPlace.forEach(CellTable.placeKey(CellTable.squareOf(cell.lat), CellTable.squareOf(cell.lon))) { site ->
                 if (found < 0 && netOf(table, site).let { it == null || it == cell.key.network } &&
-                    (if (byHand) table.name(site) == cell.site else table.hasNode(site, cell.tech, cell.id)) &&
+                    (if (byHand) table.isCalled(site, cell.site) else table.hasNode(site, cell.tech, cell.id)) &&
                     (node == 0 && !byHand || Geo.distance(cell.lat, cell.lon, table.lat(site), table.lon(site)) <= ONE_PLACE_M)
                 ) found = site
             }
@@ -331,8 +335,8 @@ class FileCellIndex private constructor(
         /** No file has its site. */
         object Site : Lacking
 
-        /** [cell] is what to keep of it. */
-        class Cell(val cell: CollectedCell) : Lacking
+        /** [cell] is what to keep of it; [known]: a file has it, only otherwise. */
+        class Cell(val cell: CollectedCell, val known: Boolean) : Lacking
     }
 
     /** Looks the sites of the cells [met] up at once, which [lacking] would do one by one, each time through all the files. */
@@ -364,6 +368,7 @@ class FileCellIndex private constructor(
                 azimuth = row?.let { table.azimuth(it.row) } ?: -1, name = row?.let { table.cellName(it.row) }.orEmpty(),
                 site = table.name(site), operator = table.network(site).operator, address = table.address(site), lat = table.lat(site), lon = table.lon(site), first = day, last = day,
             ),
+            known = row != null,
         )
     }
 

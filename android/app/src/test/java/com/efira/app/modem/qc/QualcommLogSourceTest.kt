@@ -8,7 +8,11 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
 import com.efira.app.modem.SourceKind
+import com.efira.app.modem.moto.MotoPace
 import com.efira.app.modem.shizuku.SamsungSilentLog
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -66,6 +70,18 @@ class QualcommLogSourceTest {
         assertEquals(listOf("262", "02", 7, 42L, -96.0), sim.primary!!.let { listOf(it.mcc, it.mnc, it.tac, it.cellId, it.rsrp) })
         assertNull(sim.secondary.single().cellId)
         assertEquals(setOf(1), reading.stats.keys)
+    }
+
+    @Test
+    fun aWidthTheLogHasNotToldIsAndroids() {
+        fun read(figures: String, android: RadioCell) = QualcommLogSource.reading(5, listOf(stats(carriers = figures).toString(), null), phone(android(0, NetworkMode.LTE, android)))!!
+            .snapshot.sims.single().primary!!
+        val untold = lte.replace("\"bw\":20.0,", "")
+        val cell = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 183, arfcn = 1801, bandwidthKhz = 15_000)
+        assertEquals(15_000, read(untold, cell).bandwidthKhz)
+        assertEquals("RSRP - RSRQ + 10 lg 75", -69.25, read(untold, cell).rssi!!, 0.01)
+        assertEquals("the modem's own goes first", 20_000, read(lte, cell).bandwidthKhz)
+        assertNull("of another cell it says nothing", read(untold, cell.copy(pci = 184)).bandwidthKhz)
     }
 
     @Test
@@ -146,5 +162,22 @@ class QualcommLogSourceTest {
         assertEquals(SamsungSilentLog.State.NeedsOtp, source.logState.value)
         assertNull(source.round(null))
         assertEquals(SamsungSilentLog.State.Failed("no trace"), source.logState.value)
+    }
+
+    @Test
+    fun theTimeBetweenTwoHelpersIsNoPauseOfTheLog() = runBlocking {
+        // The first is stopped before a log came, the second has some at once.
+        val none = JSONObject("""{"ok":true,"logs":0,"log":"reading","why":""}""")
+        val source = source(Helper(mutableMapOf(1 to ArrayDeque(listOf(none, stats())), 2 to ArrayDeque(listOf(stats(carriers = lte))))))
+        var now = 1_000L
+        val pace = MotoPace { now }
+        source.onFresh = pace::pause
+        source.onStats = { pace.saw(it.optLong("logs"), 1_000_000.0) }
+        val base = flow<Reading> { emit(Reading.Cells(phone())) }
+        repeat(2) {
+            source.overShell(base, { true }, { true }).toList()
+            now += 28_000
+        }
+        assertEquals("nothing measured\n", pace.report())
     }
 }

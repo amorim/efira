@@ -63,6 +63,9 @@ private const val SKETCH_TEXTS = 96
 internal const val SKETCH_EDGE = 6f
 internal const val SKETCH_GAP = 5f
 
+/** The size sketches' icons are rendered at, dp. */
+private const val ICON_BASE = 10f
+
 /** Height of a word placeholder, dp. */
 internal const val SKETCH_WORD = 3.5f
 
@@ -142,6 +145,12 @@ internal class Pen(private val scope: DrawScope, val colors: AppColors, private 
             Hang.END -> x * unit - laid.size.width
         }
         scope.drawText(laid, color.now(), Offset(left, middle * unit - laid.size.height / 2f))
+    }
+
+    /** [icon] as a square of [size] centred on [x]; rendered once, at [ICON_BASE], as the size moves with the sketch. */
+    fun icon(icon: IconPaths, x: Float, middle: Float, size: Float, color: Color) {
+        if (dim <= 0f) return
+        icon.draw(scope, Offset(x * unit, middle * unit), Size(ICON_BASE * unit, ICON_BASE * unit), color.now(), size / ICON_BASE)
     }
 
     /** Draws [block] only within a card's rounded shape. */

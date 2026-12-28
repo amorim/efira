@@ -119,6 +119,8 @@ internal data class ModemCustom(
     val densePages: Boolean,
     /** The title names what IMS voice is registered over after the network. */
     val titleVoice: Boolean,
+    /** The title marks a GNSS receiver without a fix. */
+    val titleGps: Boolean,
     val cellsHead: CellsHead,
     val caLayout: CaLayout,
     /** Most carriers side by side; the default with a layout that doesn't take the setting. */
@@ -193,6 +195,7 @@ private fun modemCustomOf(services: EfiraApp.Services, slot: Int?, read: Mutable
         namesSide = settings.modemNamesSide.now(),
         densePages = settings.modemDensePages.now(),
         titleVoice = settings.modemTitleVoice.now(),
+        titleGps = settings.modemTitleGps.now(),
         cellsHead = settings.modemCellsHead.now(),
         caLayout = caLayout,
         caColumns = if (caLayout == CaLayout.ONE_BLOCK) caColumns else CA_COLUMNS.last,

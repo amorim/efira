@@ -75,6 +75,42 @@ class MediatekForcing(
     /** The cell lock last set from here (the modem may not answer `+EMMCHLCK?`). */
     private var lastLock: Triple<Int, Int, Int>? = null
 
+    /**
+     * The whole channel locked from here ("<act>,<channel>"), null for a cell or none: a modem may read such a lock back
+     * as cell 0, which is a PCI of its own.
+     */
+    private var wholeChannel: String?
+        get() = kept[scope() + WHOLE_CHANNEL]
+        set(value) {
+            kept[scope() + WHOLE_CHANNEL] = value
+        }
+
+    private fun locked(act: Int, channel: Int, cell: Int?) {
+        lastLock = Triple(act, channel, cell ?: -1)
+        wholeChannel = if (cell == null) "$act,$channel" else null
+    }
+
+    private fun unlock() {
+        at(MediatekAt.UNLOCK)
+        lastLock = null
+        wholeChannel = null
+    }
+
+    /** The lock in an `+EMMCHLCK?` answer, a whole channel locked from here named as one. */
+    private fun lockIn(reply: String): Triple<Int, Int, Int>? =
+        MediatekAt.lockOf(reply)?.let { if (it.third == 0 && wholeChannel == "${it.first},${it.second}") it.copy(third = -1) else it }
+
+    /** Whether the whole-channel lock just sent reads back as one; true too where the modem doesn't say. */
+    private fun readsWhole(act: Int, channel: Int): Boolean {
+        for (read in 0..READ_BACKS) {
+            if (read > 0) Thread.sleep(READ_BACK_MS)
+            val reply = runCatching { at("AT+EMMCHLCK?") }.getOrNull()?.takeIf { "+EMMCHLCK:" in it } ?: return true
+            val held = MediatekAt.lockOf(reply) ?: continue
+            if (held.first == act && held.second == channel) return held.third != 0
+        }
+        return false
+    }
+
     private fun lockActs(): Set<Int> = lockActs ?: run {
         val said = runCatching { MediatekAt.lockActs(at("AT+EMMCHLCK=?")) }.getOrNull()
         lockSaid = said != null
@@ -99,7 +135,7 @@ class MediatekForcing(
                 bare += act
                 code = null
             }
-            lastLock = Triple(act, channel, code ?: -1)
+            locked(act, channel, code)
             lastWithoutMode = false
             return
         }
@@ -113,7 +149,12 @@ class MediatekForcing(
             mode = null
             ModemJournal.add("MediaTek: the modem refused the lock held in a connection too (${refused.message}); it went without that, as the modem last held a lock")
         }
-        lastLock = Triple(act, channel, cell ?: -1)
+        // Cell −1 taken as cell 0, or not taken up: the channel alone, which leaves the mode as just set.
+        if (cell == null && mode != null && !readsWhole(act, channel)) {
+            val alone = runCatching { at(MediatekAt.lock(act, channel, null, mode = null)) }
+            ModemJournal.add("MediaTek: the lock on the whole channel $channel did not read back as one; sent without a cell: ${alone.exceptionOrNull()?.message ?: "taken"}")
+        }
+        locked(act, channel, cell)
         lastWithoutMode = mode == null
     }
 
@@ -261,7 +302,7 @@ class MediatekForcing(
      * supports the query at all (a modem that answers with an error takes no such lock either).
      */
     fun cellLock(): Pair<Triple<Int, Int, Int>?, Boolean> =
-        runCatching { MediatekAt.lockOf(at("AT+EMMCHLCK?")) to true }.getOrElse { null to false }
+        runCatching { lockIn(at("AT+EMMCHLCK?")) to true }.getOrElse { null to false }
 
     /** Allows every hardware band, in one command. */
     fun openBands() {
@@ -278,7 +319,7 @@ class MediatekForcing(
         val hardware = bands.listed.filterKeys { own == null || RATS.getValue(it) in own }
         val acts = tensorLockActs().orEmpty()
         val reply = if (acts.isEmpty()) null else runCatching { at("AT+EMMCHLCK?") }.getOrNull()
-        val lock = if (acts.isEmpty()) null else reply?.let(MediatekAt::lockOf) ?: lastLock
+        val lock = if (acts.isEmpty()) null else reply?.let(::lockIn) ?: lastLock
         fun cells(act: Int) = if (act in acts) lock?.takeIf { it.first == act }?.let { listOf(CellLock(it.second, it.third)) } ?: emptyList() else null
         val state = Forcing(
             technologies = emptySet(), bands = bands.now, nrMode = NrMode.BOTH, hardware = hardware, own = bands.own,
@@ -320,7 +361,7 @@ class MediatekForcing(
         val technologies = answered("AT+ERAT?", MediatekAt::technologies)
         val bands = answered(if (ext) "AT+EPBSEH?" else "AT+EPBSE?") { MediatekAt.bands(it, ext) }
         val reply = runCatching { at("AT+EMMCHLCK?") }.getOrNull()
-        val lock = reply?.let(MediatekAt::lockOf) ?: lastLock
+        val lock = reply?.let(::lockIn) ?: lastLock
         val older = lockActs().takeIf { lockSaid }.orEmpty()
         val available = buildSet {
             if (!hardware[BandFamily.GSM].isNullOrEmpty()) add(Rat.GSM)
@@ -402,15 +443,14 @@ class MediatekForcing(
                 // Where the modem reports locks, a lock it accepted but doesn't hold is released.
                 val (held, tells) = cellLock()
                 if (tells && held?.first != act) {
-                    runCatching { at(MediatekAt.UNLOCK) }
+                    runCatching { unlock() }
                     lastLock = null
                     throw IOException("MediaTek: the modem took the ${command.rat.label} lock and does not hold it")
                 }
             }
             // One lock for every technology.
             ForcingCommand.ReleaseCells, ForcingCommand.ReleaseNrCell, is ForcingCommand.ReleaseCellOf -> {
-                at(MediatekAt.UNLOCK)
-                lastLock = null
+                unlock()
             }
             is ForcingCommand.BlockGsm, is ForcingCommand.BlockLte -> throw IOException("MediaTek: this modem has no list of cells or channels to avoid")
             is ForcingCommand.Choice -> throw IOException("MediaTek: technologies, bands and mode are set one by one")
@@ -434,12 +474,12 @@ class MediatekForcing(
                 if (tensor != null) {
                     // Only what changed is restored, bands last: the modem isn't told anything it already holds.
                     tensor.technologiesBefore?.let { before -> steps.run("Network type") { technologies(tensor, before) } }
-                    if (command.state.cellForced) steps.run("Cell lock") { at(MediatekAt.UNLOCK); lastLock = null }
+                    if (command.state.cellForced) steps.run("Cell lock") { unlock() }
                     steps.run("Bands") { tensor.restore() }
                 } else {
                     // The lock first: the modem then searches once, with nothing held, as technologies and bands come
                     // back, not once for them and again when the lock goes.
-                    steps.run("Cell lock") { at(MediatekAt.UNLOCK); lastLock = null }
+                    steps.run("Cell lock") { unlock() }
                     steps.run("Network type") { technologies(command.state.openTechnologies.ifEmpty { setOf(Rat.LTE) }) }
                     steps.run("Bands") {
                         at(MediatekAt.bandCommand(hardware(), extended(), allWords))
@@ -460,7 +500,10 @@ class MediatekForcing(
     }
 
     companion object {
-        /** How often, and how far apart, [setNrOptions] reads the options back. */
+        /** The end of [wholeChannel]'s key, after the SIM. */
+        const val WHOLE_CHANNEL = ".channel"
+
+        /** How often, and how far apart, a change that doesn't show at once is read again. */
         private const val READ_BACKS = 5
         private const val READ_BACK_MS = 200L
 

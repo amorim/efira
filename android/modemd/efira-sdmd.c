@@ -21,7 +21,7 @@
  *                                 (metrics, common 0xF1 / 0xF2 numbered by their first word, as g 0x81 / 0x82, c = number;
  *                                 from v66 also "quiet": ms since the modem last sent an item, "asks" and "answers": sessions
  *                                 asked for and answered since the helper began, "dmd": the vendor's daemon runs)
- *   {"cmd":"l3","since":N}      → {"ok":true,"last":M,"msgs":[{"n":…,"t":<ms>,"k":<tick>,"r":1,"g":2,"c":82,"hex":"…"},…]}
+ *   {"cmd":"l3","since":N}      → {"ok":true,"pid":P,"last":M,"msgs":[{"n":…,"t":<ms>,"k":<tick>,"r":1,"g":2,"c":82,"hex":"…"},…]}
  *                                 (k, from v34: the modem's own packet time, the u32 of its SDM header in 1/32768 s;
  *                                 a fragmented RRC message has the last fragment's)
  *                                 (from v39 also "clock":{"t":<ms>,"k":<tick>}: the packet that arrived least after
@@ -35,6 +35,9 @@
  *                                 item of every group (0xFF, as the common group always is);
  *                                 {"cmd":"diag","on":false}, or no "diag" for STREAM_IDLE_MS, restores the usual
  *                                 selection.
+ *   {"cmd":"odd"}               → {"ok":true,"icd":"9.0","odd":[{"id":11,"len":40,"n":812,"fit":811,"hex":["…"]},…]}
+ *                                 (from v75: numbered records, common 0xF1, of a length no reader here knows: how many
+ *                                 came, how many of them fit the known layout, and a few samples, for the debug archive)
  *
  * From v38 also the modem's own service menu (band lists, NR mode, frequency locks), for phones without the vendor's
  * engineering interface (efira-engd's HAL); its screens come in efira-engd's shape, after the modem has drawn them
@@ -65,7 +68,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "71"
+#define VERSION "75"
 #define DMD_SERVICE "DM-daemon"
 #define IDLE_MS 20000
 #define RING 1024
@@ -870,6 +873,7 @@ typedef struct {
     uint32_t cc_cqi[NR_CCS];     /* v46: each carrier's last CQI, for item 12 */
     uint32_t cqi;                /* v43: the primary cell's last CQI, where 0xF2 28 has none (60-byte records) */
     uint32_t csi_rank, csi_cqi;  /* v55: fallback rank/CQI from 0xF1 29 (NR PHY CSI Report) */
+    uint32_t csi_word;           /* v74: the last such report whole, 0 without one */
     int older;                   /* v33: records from an older interface (see nr_power_record): 1 of 48 bytes, 2 of 60 */
     uint32_t cc_count[NR_CCS][3]; int32_t cc_sum[NR_CCS][3];
 } NrPower;
@@ -960,7 +964,8 @@ static void nr_power_record(int radio, const uint8_t *b, int len) {
     }
 }
 
-/* v55: 0xF1 29 (NR PHY CSI Report, 8 bytes): bitfield [RI:2, Layer:2, CQI:4, CSI_Res:4, PMI...].
+/* v55: 0xF1 29 (NR PHY CSI Report, 8 bytes): bitfield from bit 0: rank - 1 (2 bits), layer indicator (2), wideband CQI (4),
+ * CSI-RS resource (4), then the precoder: i1,1 (6), i1,2 (4), i1,3 (2), i2 (8). It names no carrier.
  * Provides fallback primary-cell rank and wideband CQI when 0xF1 1 / 0xF2 28 did not report them. */
 static void nr_csi_report_record(int radio, const uint8_t *b, int len) {
     if (radio < 0 || radio > 2 || len < 8) return;
@@ -973,6 +978,7 @@ static void nr_csi_report_record(int radio, const uint8_t *b, int len) {
     if (s->older == 0) s->older = 4;
     s->csi_rank = ri;
     s->csi_cqi = cqi;
+    s->csi_word = w;
 }
 
 /* v55: 0xF1 8 (NR PHY SSB SINR), aggregated per second as item 14 under 0x83:
@@ -1099,7 +1105,7 @@ static int32_t around(int64_t value, int32_t period) {
 }
 
 static void frame_clock_record(int radio, uint32_t id, const uint8_t *b, int len) {
-    if (radio < 0 || radio > 2 || len != (id == 11 ? 36 : 20)) return;
+    if (radio < 0 || radio > 2 || (id == 11 ? len < 36 : len != 20)) return;
     uint32_t w = rd32(b + 4), sfn = (w >> 4) & 0x3ff, sub = (w >> 14) & 0x0f, slot = w >> 18;
     if ((w & 0x0f) || sub > 9 || slot > 1) return;
     CsiResources *c = &csi_resources[radio];
@@ -1211,6 +1217,74 @@ static int older_widen(const uint8_t *b, int len, uint8_t *wide) {
     return len + 4;
 }
 
+/*
+ * v75: physical-layer records of a length no reader here knows (a newer interface's), by number and length: kept as
+ * they came, a few of each, for the debug archive. They name no subscriber and no cell.
+ */
+#define ODD_KINDS 16
+#define ODD_SAMPLES 4
+#define ODD_BYTES 128
+typedef struct {
+    uint32_t id;
+    int len;
+    uint32_t count, fit;
+    uint8_t sample[ODD_SAMPLES][ODD_BYTES];
+} OddRecord;
+static OddRecord odd_records[ODD_KINDS];
+static int odd_kinds;
+
+static int known_length(uint32_t id, int len) {
+    switch (id) {
+    case 1: return len == 48 || len == 52 || len == 56 || len == 60;
+    case 3: return len == 24 || len == 28;
+    case 5: return len == 28 || len == 32;
+    case 6: return len == 40 || len == 48 || len == 52;
+    case 8: return len == 12 || len == 16 || len == 20;
+    case 10: return len == 24 || len == 28 || len == 40 || len == 44;
+    case 11: return len == 24 || len == 36;
+    case 29: return len == 8;
+    case 30: return len == 22;
+    default: return 1;
+    }
+}
+
+static OddRecord *odd_record(uint32_t id, const uint8_t *b, int len) {
+    OddRecord *o = NULL;
+    for (int i = 0; i < odd_kinds && !o; i++) if (odd_records[i].id == id && odd_records[i].len == len) o = &odd_records[i];
+    if (!o) {
+        if (odd_kinds == ODD_KINDS) return NULL;
+        o = &odd_records[odd_kinds++];
+        o->id = id;
+        o->len = len;
+    }
+    /* The first few, then ever rarer ones: samples from different moments. */
+    uint32_t n = o->count++;
+    int at = n < ODD_SAMPLES ? (int)n : -1;
+    if (at < 0 && !(n & (n - 1))) at = __builtin_ctz(n) % ODD_SAMPLES;
+    if (at >= 0) memcpy(o->sample[at], b, (size_t)(len < ODD_BYTES ? len : ODD_BYTES));
+    return o;
+}
+
+/*
+ * v75: whether a transmission record (0xF1 11) longer than the 36 bytes known is the known one with more at its end:
+ * its modulation order, blocks, symbols, layers, size and power must all be possible, and the size must fit the
+ * resource elements. Records of interfaces 7.00 to 9.00 pass.
+ */
+static int pusch_plausible(const uint8_t *b) {
+    uint32_t w8 = rd32(b + 8), w12 = rd32(b + 12), bits = rd32(b + 28);
+    uint32_t order = (w8 >> 9) & 0x1f, first = (w8 >> 14) & 0x1ff, rbs = (w8 >> 23) & 0x1ff, symbols = (w12 >> 4) & 0x0f, layers = (w12 >> 25) & 7;
+    int32_t power = (int32_t)rd32(b + 32);
+    return (order == 1 || (order >= 2 && order <= 8 && !(order & 1))) && rbs >= 1 && first + rbs <= 275 && symbols >= 1 && symbols <= 14 &&
+           layers >= 1 && layers <= 4 && bits > 0 && !(bits & 7) && bits <= rbs * 12 * symbols * order * layers && power > -500 && power < 400;
+}
+
+/* Whether a longer transmission record is read: plausible itself, and nearly every one of its length so far. */
+static int longer_pusch(const uint8_t *b, OddRecord *odd) {
+    if (!odd || !pusch_plausible(b)) return 0;
+    odd->fit++;
+    return (odd->count - odd->fit) * 8 <= odd->fit;
+}
+
 static void sched_record(int radio, uint32_t id, const uint8_t *b, int len) {
     if (radio < 0 || radio > 2) return;
     Sched *s = &sched[radio];
@@ -1261,7 +1335,7 @@ static void sched_record(int radio, uint32_t id, const uint8_t *b, int len) {
         s->grant_set[k][process] = 1;
         s->cc_ul[k].grants++;
         s->cc_ul[k].mcs[mcs]++;
-    } else if (id == 11 && (len == 36 || len == 24)) {      /* its transmission: resource blocks, the block's bits, PUSCH power × 10 */
+    } else if (id == 11 && (len >= 36 || len == 24)) {      /* its transmission: resource blocks, the block's bits, PUSCH power × 10 */
         /* Interface <= 6.06 omits the 12-byte UCI block (24 bytes total, NumRB 8 bits at 22..29, TB size at +16,
          * TxPower at +20, no UL Layer). From 6.08 on it is 36 bytes: word at 8 has Msg3 (bit 0), new data (1),
          * antenna port, waveform, DMRS, modulation order (9–13), first RB, then the RB count (23–31); TB size at +28,
@@ -1472,7 +1546,7 @@ static void sched_turn(int64_t mono) {
     for (int radio = 0; radio <= 2; radio++) {
         NrPower *s = &nr_power[radio];
         if (!s->seen) continue;
-        uint8_t out[4 + 4 * 9 + 4 + 4 + 4];
+        uint8_t out[4 + 4 * 9 + 4 + 4 + 4 + 4];
         wr32(out, span);
         for (int i = 0; i < 3; i++) {
             wr32(out + 4 + 12 * i, s->count[i]);
@@ -1486,6 +1560,7 @@ static void sched_turn(int64_t mono) {
          * helpers before v43 took for the rank (the app ignores it). */
         wr32(out + 44, (uint32_t)s->older);
         wr32(out + 48, s->cqi ? s->cqi : s->csi_cqi);
+        wr32(out + 52, s->csi_word);   /* v74 */
         keep_item((radio << 16) | (0x83 << 8) | 6, out, sizeof out);
         memset(s->count, 0, sizeof s->count);
         memset(s->sum, 0, sizeof s->sum);
@@ -1493,6 +1568,7 @@ static void sched_turn(int64_t mono) {
         s->cqi = 0;
         s->csi_rank = 0;
         s->csi_cqi = 0;
+        s->csi_word = 0;
     }
     for (int radio = 1; radio <= 2; radio++) {
         LteMods *m = &lte_mods[radio];
@@ -1643,6 +1719,10 @@ static void packet(const uint8_t *p, int n) {
          * take turns under one key. NR-DC's PSCell has index 0 too, but not carrier 0 (byte 4): under 0x84 and 0 (v47). */
         /* NR random access step by step (0xF1 20 an attempt's steps, 12 the PRACH as sent, without a SIM; the C-RNTI
          * assigned): each record also goes to the ring, and the app reassembles the access. */
+        if (command == 0xf1 && !known_length(id, len)) {   /* v75 */
+            OddRecord *odd = odd_record(id, body, len);
+            if (id == 11 && (len < 36 || !longer_pusch(body, odd))) return;
+        }
         if ((command == 0xf1 && (id == 20 || id == 12)) || rnti) keep_msg((radio << 16) | (0x01 << 8) | command, body, len);
         if (command == 0xf1 && (id == 11 || id == 21 || id == 27)) frame_clock_record(radio, id, body, len);   /* v65 */
         if (wanted && command == 0xf2 && id == 28 && len > 7 && (body[7] != 0 || nr_cc(body) != 0)) keep_item((radio << 16) | (0x84 << 8) | body[7], body, len);
@@ -1770,7 +1850,8 @@ static int write_stream(int fd, const char *line) {
     stream_asked = real_mono();
     if (strstr(line, "\"on\":false")) {
         stream_set(0);
-        return write_all(fd, "{\"ok\":true,\"level\":0}\n", 23);
+        const char *off = "{\"ok\":true,\"level\":0}\n";
+        return write_all(fd, off, strlen(off));
     }
     stream_set(1);
     const char *number = strstr(line, "\"since\":");
@@ -2038,13 +2119,29 @@ static int answer(int fd, const char *line) {
             out_str(&o, "\"}");
             any = 1;
         }
-        snprintf(tmp, sizeof tmp, "],\"last\":%lld", (long long)(next_number - 1));
+        /* Numbers count from 1 in each process: a new pid tells the app to read from the beginning (v72). */
+        snprintf(tmp, sizeof tmp, "],\"pid\":%d,\"last\":%lld", (int)getpid(), (long long)(next_number - 1));
         out_str(&o, tmp);
         if (clock_set) {
             snprintf(tmp, sizeof tmp, ",\"clock\":{\"t\":%lld,\"k\":%u}", (long long)clock_at, (unsigned)clock_tick);
             out_str(&o, tmp);
         }
         out_str(&o, "}\n");
+    } else if (strstr(line, "\"odd\"")) {
+        snprintf(tmp, sizeof tmp, "{\"ok\":true,\"icd\":\"%d.%d\",\"odd\":[", icd_major, icd_minor);
+        out_str(&o, tmp);
+        for (int i = 0; i < odd_kinds; i++) {
+            const OddRecord *x = &odd_records[i];
+            snprintf(tmp, sizeof tmp, "%s{\"id\":%u,\"len\":%d,\"n\":%u,\"fit\":%u,\"hex\":[", i ? "," : "", (unsigned)x->id, x->len, (unsigned)x->count, (unsigned)x->fit);
+            out_str(&o, tmp);
+            for (uint32_t k = 0; k < x->count && k < ODD_SAMPLES; k++) {
+                out_str(&o, k ? ",\"" : "\"");
+                out_hex(&o, x->sample[k], x->len < ODD_BYTES ? x->len : ODD_BYTES);
+                out_str(&o, "\"");
+            }
+            out_str(&o, "]}");
+        }
+        out_str(&o, "]}\n");
     } else {
         out_str(&o, "{\"ok\":false,\"error\":\"unknown command\"}\n");
     }

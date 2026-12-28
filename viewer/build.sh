@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds efira-mlog.jar (one file, everything in it): the service (src/), its page (page.html), the app's own compiled
 # code — the classes of the last `:app:compileDebugKotlin` — the
-# libraries of the app's versions from the Gradle cache, the ASN.1 schemas (app/src/main/assets/asn1) and the facts'
+# libraries of the app's versions from the Gradle cache, the ASN.1 schemas (app/src/main/assets/asn1), the networks' names
+# (assets/plmn.tsv, its sources in its first line) and the facts'
 # texts (facts.properties, from ui/modem/SignallingFacts.kt and res/values/strings.xml).
 #
 # Also the page's static files (static/ in the jar, served by the service itself when it runs on its own: view.js,
@@ -120,6 +121,7 @@ cp -R "$classes/." "$out/jar/"
 cp -R "$out/classes/." "$out/jar/"
 mkdir -p "$out/jar/asn1"
 cp "$app/assets/asn1/"*.schema "$out/jar/asn1/"
+cp "$app/assets/plmn.tsv" "$out/jar/plmn.tsv"
 cp "$here/page.html" "$out/jar/page.html"
 mkdir -p "$out/jar/static/maplibre" "$out/jar/static/fonts"
 cp "$here/view.js" "$out/jar/static/view.js"

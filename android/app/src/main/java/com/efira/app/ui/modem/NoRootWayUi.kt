@@ -30,21 +30,52 @@ internal fun NoRootWayRow(services: EfiraApp.Services, way: NoRootWay) = when (w
     NoRootWay.SAMSUNG_LOG -> SamsungLogAccess(services.modem, services.settings)
     NoRootWay.SERVICE_MODE -> ServiceModeAccess(services.modem)
     NoRootWay.UNISOC_LOG -> UnisocLogAccess(services.modem)
+    NoRootWay.MOTO_LOG -> MediatekLogAccess(services.modem, services.settings)
+}
+
+/**
+ * A way without root for a line of the checks: whether it is switched on, how it goes in [words] (null while off), and what
+ * is left for the person to do in [steps], empty when there is nothing.
+ */
+internal class NoRootNow(val on: Boolean, val words: String?, val turnOn: () -> Unit, val steps: @Composable (Modifier) -> Unit)
+
+@Composable
+internal fun noRootNow(services: EfiraApp.Services, way: NoRootWay): NoRootNow = when (way) {
+    NoRootWay.SAMSUNG_LOG -> samsungLogNow(services.modem, services.settings)
+    NoRootWay.MEDIATEK_LOG, NoRootWay.MOTO_LOG -> mediatekLogNow(services.modem, services.settings)
+    NoRootWay.SERVICE_MODE -> serviceModeNow(services.modem)
+    NoRootWay.UNISOC_LOG -> {
+        val now = unisocLogNow(services.modem)
+        NoRootNow(
+            on = true,
+            words = when {
+                now.reads -> stringResource(R.string.mtk_log_reading)
+                now.problem != null -> stringResource(R.string.mtk_log_problem, now.problem)
+                else -> stringResource(R.string.mtk_log_starting)
+            },
+            turnOn = {},
+        ) {}
+    }
 }
 
 /** How following UNISOC's logger goes; [problem] in the reader's words. */
 private data class UnisocLogNow(val reads: Boolean, val problem: String?)
 
-/** UNISOC's logger is followed without a switch: only how that goes. */
 @Composable
-private fun UnisocLogAccess(modem: ModemMonitor) {
+private fun unisocLogNow(modem: ModemMonitor): UnisocLogNow {
     fun now() = UnisocLogNow(modem.shellSignalling, modem.unisocLogStatus?.removePrefix("UNISOC log: ").takeUnless { modem.shellSignalling })
-    val state by produceState(now(), modem) {
+    return produceState(now(), modem) {
         while (true) {
             value = now()
             delay(1_000)
         }
-    }
+    }.value
+}
+
+/** UNISOC's logger is followed without a switch: only how that goes. */
+@Composable
+private fun UnisocLogAccess(modem: ModemMonitor) {
+    val state = unisocLogNow(modem)
     AccessLine(
         R.drawable.ic_wave_square, stringResource(R.string.mtk_log_title), stringResource(R.string.modem_access_unisoc_log), lit = state.reads, onClick = null,
         below = {

@@ -1,6 +1,7 @@
 package com.efira.app.core
 
 import com.efira.app.modem.Geo
+import java.util.BitSet
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.floor
@@ -12,6 +13,8 @@ import kotlin.math.floor
  */
 class CellTable internal constructor(
     private val names: Array<String>,
+    /** The sites the file names; the other [names] are made of their cells'. */
+    private val named: BitSet,
     /** Null if the file has none. */
     private val addresses: Array<String?>?,
     /** Null if the file has none. */
@@ -36,6 +39,14 @@ class CellTable internal constructor(
     val cellCount: Int get() = firsts[siteCount]
 
     fun name(site: Int): String = names[site]
+
+    /** Whether the file has a name for the site, not only for its cells. */
+    fun isNamed(site: Int): Boolean = named[site]
+
+    /** Whether [name] is the site's, or one of its cells' where the file names only those. */
+    internal fun isCalled(site: Int, name: String): Boolean =
+        name(site) == name || !isNamed(site) && (firstCell(site) until firstCell(site + 1)).any { cellName(it) == name }
+
     fun address(site: Int): String? = addresses?.get(site)
     fun description(site: Int): String? = descriptions?.get(site)
     fun networkId(site: Int): Int = networkIds.int(site)
@@ -471,8 +482,10 @@ internal class CellTableBuilder(private val rows: Int) {
             azimuth = azimuths.take(order), gnbBits = gnbBits.take(order), width = widths.take(order), ports = ports.take(order),
             bands = arrayOfNulls<String>(1) + bandNames.all(), names = names?.let { all -> Array(count) { all[order[it]] } },
         )
+        val named = BitSet(sites)
         val siteNames = Array(sites) { site ->
             val name = groupName[groupAt[site]]
+            named[site] = name >= 0
             if (name >= 0) siteNames[name] else nameOf(columns, firsts[site], firsts[site + 1])
         }
         val siteAddresses = if (addresses.size == 0) null else Array(sites) { site -> groupAddress[groupAt[site]].let { if (it >= 0) addresses[it] else null } }
@@ -482,7 +495,7 @@ internal class CellTableBuilder(private val rows: Int) {
             SiteNetwork(mccs[network], mncs[network], if (name >= 0) operatorNames[name] else null)
         }
         val masts = Masts.of(siteLats, siteLons) { siteNetworks[networkIds.int(it)] }
-        return CellTable(siteNames, siteAddresses, siteDescriptions, networkIds, siteNetworks, siteLats, siteLons, siteAccuracies, masts, masks, firsts, columns)
+        return CellTable(siteNames, named, siteAddresses, siteDescriptions, networkIds, siteNetworks, siteLats, siteLons, siteAccuracies, masts, masks, firsts, columns)
     }
 
     /**
@@ -545,10 +558,10 @@ internal class CellTableBuilder(private val rows: Int) {
         return cells[a].compareTo(cells[b])
     }
 
-    /** Name for a site the file does not name: its cells' name, else its eNB or gNB, else its first cell. */
+    /** Name for a site the file does not name: what its cells' names share, else the first of them, else its eNB or gNB, else its first cell. */
     private fun nameOf(cells: CellColumns, from: Int, to: Int): String {
-        val names = cells.names
-        if (names != null) for (row in from until to) names[row]?.let { return it }
+        val names = cells.names?.let { all -> (from until to).mapNotNull { all[it] } }.orEmpty()
+        if (names.isNotEmpty()) return SharedName.of(names) ?: names[0]
         for ((tech, title) in listOf(CellTech.LTE to "eNB", CellTech.NR to "gNB")) {
             for (row in from until to) if (cells.tech.int(row) == tech.ordinal && cells.node[row] >= 0) return "$title ${cells.node[row]}"
         }
@@ -573,6 +586,42 @@ internal class CellTableBuilder(private val rows: Int) {
         private const val BY_PLACE = 1L shl 62
         private const val BY_BOTH = 2L shl 62
     }
+}
+
+/**
+ * What several names begin or end with, in whole parts: «[S1] Mill Lane» and «[S2] Mill Lane» are «Mill Lane», «MILL_1» and
+ * «MILL_2» are «MILL».
+ */
+internal object SharedName {
+    /** The longer of the two ends of [names]; null where neither says enough to be a name. */
+    fun of(names: List<String>): String? {
+        val first = names[0]
+        if (names.all { it == first }) return first
+        val shortest = names.minOf { it.length }
+        var head = 0
+        while (head < shortest && names.all { it[head] == first[head] }) head++
+        while (names.any { splits(it, head) }) head--
+        var tail = 0
+        while (tail < shortest && names.all { it[it.length - 1 - tail] == first[first.length - 1 - tail] }) tail++
+        while (names.any { splits(it, it.length - tail) }) tail--
+        val begin = first.substring(0, head).trimEnd { it.isWhitespace() || it in JOINTS || it in OPENING }
+        val end = first.substring(first.length - tail).trimStart { it.isWhitespace() || it in JOINTS || it in CLOSING }
+        return listOf(begin, end).maxBy(::telling).takeIf { telling(it) >= LEAST }
+    }
+
+    /** A cut at [at] would go through a word or a number. */
+    private fun splits(text: String, at: Int): Boolean = at in 1 until text.length && isWord(text[at - 1]) && isWord(text[at])
+
+    /** Halves of one character stay together too. */
+    private fun isWord(char: Char): Boolean = char.isLetterOrDigit() || char.isSurrogate()
+
+    private fun telling(text: String): Int = text.count(::isWord)
+
+    /** Letters and digits: fewer are a sector or a band. */
+    private const val LEAST = 3
+    private const val JOINTS = "_-/.,:;|\\#"
+    private const val OPENING = "([{"
+    private const val CLOSING = ")]}"
 }
 
 private val NO_BYTES = ByteArray(0)

@@ -206,10 +206,9 @@ static void b8d2(const uint8_t *p, int n) {
 
 /* ── B825, B823: what RRC configured ───────────────────────────────────────────────────────────────────────── */
 
-/* Where a B825 cell is stored. Its id is only a slot (cells are matched to carriers by identity), and a cell whose id
- * is past the table or taken (secondary group cells can be numbered so) gets the first free slot. NULL: none free. */
-static struct nr_cell *b825_place(unsigned id) {
-    if (id < NR_SLOTS && !S->nr_cfg[id].known) return &S->nr_cfg[id];
+/* Where a B825 cell is stored: at [slot], or in the first free one if that is past the table or taken. NULL: none free. */
+static struct nr_cell *b825_place(unsigned slot) {
+    if (slot < NR_SLOTS && !S->nr_cfg[slot].known) return &S->nr_cfg[slot];
     for (struct nr_cell *c = S->nr_cfg; c < S->nr_cfg + NR_SLOTS; c++)
         if (!c->known) return c;
     return NULL;
@@ -267,8 +266,8 @@ static void b825(const uint8_t *p, int n) {
         /* In every layout the word after the DL channel (nr_v3_layouts_test). */
         uint32_t ul = f_get(c, f_moved(L[B825_DL_ARFCN], 32));
         int cc = f_has(L[B825_CC]) ? (int)f_get(c, L[B825_CC]) : k;
-        /* A secondary group's cell may have a number the master group's has: it then takes the first free place. */
-        struct nr_cell *cell = b825_place((unsigned)cc);
+        /* The master group's by place in the list (struct nr_cell); the secondary group's by number, where it is free. */
+        struct nr_cell *cell = b825_place((unsigned)(k < cells ? k : cc));
         if (!cell) continue;
         *cell = (struct nr_cell){
             .known = 1,
@@ -431,7 +430,7 @@ static int nr_learn_ssb(uint32_t ssb, unsigned serving_pci) {
     }
     if (!nearest) return -1;
     nearest->ssb_channel = ssb;
-    return nr_cfg_carrier(nearest);
+    return (int)(nearest - S->nr_cfg);
 }
 
 /* The carrier for a layer that serves a cell while no cell is listed (idle, or a helper started mid-connection):
@@ -478,7 +477,7 @@ static int b97f_carrier(const int32_t *L, const uint8_t *layer, unsigned serving
     if (f_has(L[B97F_CC]) && f_get(layer, L[B97F_CC]) < NR_SLOTS) return (int)f_get(layer, L[B97F_CC]);
     if (!f_has(L[B97F_ARFCN])) return f_has(L[B97F_SERVING_PCI]) ? nr_carrier_by_pci(serving_pci, channel) : -1;
     for (int i = 0; i < NR_SLOTS; i++)
-        if (nr_cell_on(&S->nr_cfg[i], *channel)) return nr_cfg_carrier(&S->nr_cfg[i]);
+        if (nr_cell_on(&S->nr_cfg[i], *channel)) return i;
     int carrier = nr_learn_ssb(*channel, serving_pci);
     return carrier < 0 && serving_pci != 0xFFFF ? nr_idle_carrier(*channel) : carrier;
 }
@@ -953,11 +952,33 @@ static void nr_csf(unsigned number, unsigned quantity, unsigned ri, unsigned cqi
     w->have_csf = 1;
 }
 
+/* Fields of a B8A7 report at the same place in every version: its number (reportConfigId), the CSI-RS resource chosen
+ * (CRI), and the precoder. X1 packs i1,1, i1,2 and i1,3 as they are sent, i1,1 highest; their widths follow from the
+ * codebook in RRC (38.212 6.3.1.1.2), so the app takes them apart. X2 is i2. */
+#define CSF_REPORT FLD(8, 6)
+#define CSF_FAKED FLD(25, 1)            /* sent without a measurement */
+#define CSF_CRI FLD(64, 3)
+#define CSF_X1 FLD(73, 18)
+#define CSF_X2 FLD(91, 4)
+/* The quantity bits of a report with CRI, rank, PMI and CQI; another bit (8) adds the layer indicator. */
+#define CSF_WITH_PMI 0x17
+
+static void nr_precoder(const int32_t *L, const uint8_t *report, int room) {
+    int carrier = nr_log_carrier(f_get(report, L[B8A7_CARRIER]));
+    unsigned quantity = f_get(report, L[B8A7_QUANTITY]);
+    /* CQI 0 is "out of range": such a report's precoder stands for nothing. */
+    if (carrier < 0 || (quantity & CSF_WITH_PMI) != CSF_WITH_PMI || (quantity & 32) || !f_within(CSF_X2, room)) return;
+    if (f_get(report, CSF_FAKED) || !f_get(report, L[B8A7_CQI])) return;
+    S->nr[carrier].win.pmi = (struct nr_pmi){ 1, (int)f_get(report, L[B8A7_RI]) + 1, (int)f_get(report, CSF_CRI), (int)f_get(report, CSF_REPORT),
+                                              f_get(report, CSF_X1), f_get(report, CSF_X2) };
+}
+
 /* A B8A7 report, with `room` bytes of log from its start. False when its fields do not fit in the room. */
 static int b8a7_report(const int32_t *L, const uint8_t *report, int room) {
     for (int column = B8A7_CARRIER; column <= B8A7_CQI; column++)
         if (!f_within(L[column], room)) return 0;
     nr_csf(f_get(report, L[B8A7_CARRIER]), f_get(report, L[B8A7_QUANTITY]), f_get(report, L[B8A7_RI]), f_get(report, L[B8A7_CQI]));
+    nr_precoder(L, report, room);
     return 1;
 }
 _Static_assert(B8A7_QUANTITY > B8A7_CARRIER && B8A7_RI > B8A7_CARRIER && B8A7_QUANTITY < B8A7_CQI && B8A7_RI < B8A7_CQI,
@@ -1071,6 +1092,44 @@ static void b8c9(const uint8_t *p, int n) {
     int head = maj == 0 ? 4 : 12;
     if (n <= head) return;
     b8c9_walk((struct rest){ p + head, n - head }, maj, min, 0);
+}
+
+/* ── Whose log it is ───────────────────────────────────────────────────────────────────────────────────────── */
+
+/* The NR MAC's own logs: grants, DCIs, blocks, CSI reports. Every modem names their SIM. */
+static int nr_mac_log(uint16_t code) {
+    return code == 0xB883 || code == 0xB884 || code == 0xB885 || code == 0xB887 || code == 0xB8A7;
+}
+
+/* The cell a B8DD names (PCI and SSB channel); false in a version that has the carrier's number alone. */
+static int b8dd_cell(const uint8_t *p, int n, struct cell *cell) {
+    const int32_t *L = n < 4 ? NULL : LAYOUT(B8DD, nr_version(p));
+    if (!L || !f_has(L[B8D8_PCI]) || !f_within(L[B8D8_PCI], n) || !f_within(L[B8D8_ARFCN], n)) return 0;
+    *cell = (struct cell){ f_get(p, L[B8D8_ARFCN]), (int)f_get(p, L[B8D8_PCI]) };
+    return 1;
+}
+
+/* The SIM (from 1) of a log that came as SIM [given]'s. The firmware's transmit power (B8D2) and serving SNR (B8DD) come
+ * as SIM 1's on an SM8350 (X60) while NR serves SIM 2, the MAC's logs beside them as SIM 2's.
+ * B8DD is the SIM's that has its cell. B8D2 names none, nor does B8DD where both SIMs have the cell: the SIM's whose NR
+ * MAC was heard last, within HOLD_MS, else as given. A modem that gave either of them to SIM 2 once names SIMs itself. */
+static int nr_log_sim(uint16_t code, int given, const uint8_t *p, int n) {
+    static int named;
+    if (code != 0xB8D2 && code != 0xB8DD) return given;
+    if (given != 1) named = 1;
+    if (named) return given;
+    struct cell cell;
+    if (code == 0xB8DD && b8dd_cell(p, n, &cell)) {
+        int has[SIMS];
+        for (int i = 0; i < SIMS; i++) {
+            sim_select(i);
+            has[i] = nr_carrier_of(cell) >= 0;
+        }
+        if (has[0] != has[1]) return has[1] ? 2 : 1;
+        if (!has[0]) return given;
+    }
+    const long other = sims[1].nr_mac_at;
+    return other > sims[0].nr_mac_at && fresh(other, now_ms(), HOLD_MS) ? 2 : 1;
 }
 
 #endif

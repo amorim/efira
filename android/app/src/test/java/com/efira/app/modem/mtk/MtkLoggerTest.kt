@@ -29,6 +29,23 @@ class MtkLoggerTest {
         )
     }
 
+    /** ColorOS, OxygenOS, realme UI: the app's receiver takes SET_DEBUG_APP (shell has it), the folder is closed and pinned to /data. */
+    @Test
+    fun oplusPinnedClosed() {
+        val config = "mtklog_path = system_data\ncom.mediatek.log.modem.maxsize = 8000\n"
+        for (sdk in listOf(35, 37)) {
+            val logger = of(MtkLogger.CURRENT, sdk, config, pinned = "/data", version = "6.2.0")!!
+            assertEquals("/data/debuglogger/mdlog1", logger.folders.first())
+            assertNull(logger.public)
+            assertEquals(false, logger.asks)
+            assertEquals(null, logger.lends)
+            assertEquals(
+                listOf("-follow", "/data/debuglogger/mdlog1", "-follow", "/storage/emulated/0/debuglogger/mdlog1", "-follow", "/storage/*/debuglogger/mdlog1", "-logger", "com.debug.loggerui"),
+                logger.arguments,
+            )
+        }
+    }
+
     /** Android 10 and some of 11: moved to the closed folder, so there is nothing to ask the person. */
     @Test
     fun publicStorageMoved() {

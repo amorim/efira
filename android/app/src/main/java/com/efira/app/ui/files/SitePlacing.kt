@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import com.efira.app.R
+import com.efira.app.core.CellKey
 import com.efira.app.core.CollectedCell
 import com.efira.app.core.NodeKey
 import com.efira.app.core.SiteNetwork
@@ -43,10 +44,10 @@ import com.efira.app.ui.theme.appColors
 import kotlin.math.roundToInt
 
 /**
- * A site that no file has, being put where it stands: all the eNBs and gNBs [nodes] of its mast go there. [cell] is one of
- * them, with the place known so far.
+ * A site that no file has, being put where it stands: all the eNBs and gNBs [nodes] of its mast go there, or only its cells
+ * [split], to a mast of their own. [cell] is one of those that go, with the place known so far.
  */
-class PlacingSite(val nodes: Set<NodeKey>, val name: String, val cell: CollectedCell) {
+class PlacingSite(val nodes: Set<NodeKey>, val name: String, val cell: CollectedCell, val split: Set<CellKey> = emptySet()) {
     constructor(cell: CollectedCell) : this(setOf(cell.nodeKey), cell.site, cell)
 
     val network = SiteNetwork(cell.key.network / 1000, cell.key.network % 1000, cell.operator)
@@ -106,7 +107,7 @@ internal fun SitePlacingBar(site: PlacingSite, onCancel: () -> Unit, onDone: () 
         Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column {
                 Text(site.name, style = AppType.lg, color = colors.foreground, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(stringResource(R.string.file_place_hint), style = AppType.sm, color = colors.mutedForeground)
+                Text(stringResource(if (site.split.isEmpty()) R.string.file_place_hint else R.string.file_split_place_hint), style = AppType.sm, color = colors.mutedForeground)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SetButton(stringResource(R.string.file_cancel), onCancel, Modifier.weight(1f))

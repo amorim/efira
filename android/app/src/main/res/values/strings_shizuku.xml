@@ -77,6 +77,8 @@
     <string name="shizuku_gsm_1800_stayed_off">GSM 1800 stayed off: this phone\'s radio kept a band list without it after the release.</string>
     <string name="shizuku_blind_back">The phone found no cell on these bands, so the previous bands were restored.</string>
     <string name="shizuku_blind_stuck">The phone found no cell on these bands, and the previous bands couldn\'t be restored. «Clear all» brings service back.</string>
+    <string name="shizuku_bands_not_there">This phone\'s modem has no %1$s; the other bands are locked.</string>
+    <string name="shizuku_bands_none_there">This phone\'s modem has none of the chosen bands.</string>
     <string name="shizuku_bands_left_out">The radio refused the lock with %1$s in it; the other bands are locked.</string>
     <string name="shizuku_search_only">This modem follows the lock only while it searches for a network. In standby it may go back to a band the network prefers.</string>
     <string name="shizuku_with_channels">This phone needs the visible channels listed with the bands, so the lock was sent with them.</string>
@@ -85,6 +87,7 @@
     <!-- %1$s: EARFCN or ARFCN; %2$s: the channels, such as «3025» or «1500 and 3025». -->
     <string name="shizuku_mtk_channels">MediaTek\'s radio locks channels rather than bands, so the lock holds the channels seen on this network: %1$s %2$s.</string>
     <string name="shizuku_mtk_no_nr_lock">The radio refused the NR lock: MediaTek\'s radio takes LTE locks from Android, but not NR.</string>
+    <string name="shizuku_mtk_nr_not_held">The modem took the NR lock but doesn\'t report holding it.</string>
     <string name="shizuku_mtk_lock_ignored">MediaTek\'s radio took the %1$s lock but kept the phone on %2$s even after a radio restart: on this phone it doesn\'t follow locks sent from Android, so the lock was taken back. Without root, bands can\'t be locked here.</string>
     <string name="shizuku_mtk_ignores_locks">MediaTek\'s radio on this phone doesn\'t follow band locks sent from Android: an earlier lock left the phone on its cell even after a radio restart. Without root, bands can\'t be locked here.</string>
     <string name="shizuku_led_channels">With the bands alone the phone found no cell, so the lock holds the channels seen on this network: %1$s %2$s.</string>
@@ -97,6 +100,7 @@
     <string name="shizuku_channel_ignored">Android took the lock, but the phone is still on %1$s: this modem seems not to follow channel locks.</string>
     <string name="shizuku_old_nr_bands">If the phone sticks to its old NR bands, lock NR to the ones you need (%1$d at most): that replaces the old lock.</string>
     <string name="shizuku_kept_lock">The phone kept its old lock after the release and refused the all-bands lists too.</string>
+    <string name="shizuku_older_left_off">The radio takes this lock only without %1$s: off until you release it.</string>
     <string name="shizuku_named_every_band">The phone kept its old lock after the release, so all bands were sent to it again.</string>
     <string name="shizuku_nr_limit">It accepts %1$d NR bands at a time; on now: %2$s.</string>
     <string name="shizuku_plmn_not_registered">Could not register on %1$s: it is out of range, or does not take this SIM.</string>

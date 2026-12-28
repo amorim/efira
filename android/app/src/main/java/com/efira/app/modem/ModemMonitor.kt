@@ -4,7 +4,6 @@ import android.provider.Settings as SystemSettings
 import android.annotation.SuppressLint
 import android.content.Context
 import android.location.Location
-import android.telephony.CarrierConfigManager
 import android.telephony.SubscriptionManager
 import android.telephony.TelephonyManager
 import com.efira.app.BuildConfig
@@ -21,6 +20,7 @@ import android.os.SystemClock
 import java.util.TimeZone
 import com.efira.app.modem.qc.QualcommSource
 import com.efira.app.modem.qc.RootFailure
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -53,8 +53,11 @@ import java.io.File
 /** A cell on air with its match in the imported cell files ([file]) and that cell's azimuth. */
 class ResolvedCell(val cell: RadioCell, val azimuth: Azimuth?, val file: FileMatch? = null)
 
-/** Azimuth in degrees; [estimated] when computed rather than entered. */
+/** Azimuth in degrees, or [com.efira.app.core.FileCell.ALL_ROUND]; [estimated] when computed rather than entered. */
 class Azimuth(val degrees: Int, val estimated: Boolean) {
+    /** «~120°», «omni». */
+    val text: String get() = (if (estimated) "~" else "") + com.efira.app.core.FileCell.directionText(degrees)
+
     internal companion object {
         /** The file's azimuth of the cell [match] is, else what the phone has worked out ([details]); [network]: for a file that names none. */
         fun of(match: FileMatch?, network: Int?, details: Map<CellKey, CellDetails>): Azimuth? {
@@ -78,6 +81,10 @@ class ResolvedSim(
     val neighbours: List<ResolvedCell>,
 )
 
+/** The SIM alone, as a modem without service would give it: no cells, figures or mode. */
+fun ResolvedSim.withoutCells(): ResolvedSim =
+    ResolvedSim(SimRadio(sim.subscriptionId, sim.slot, sim.carrier, NetworkMode.NONE, emptyList()), operator, null, emptyList(), emptyList())
+
 data class ModemState(
     /** Nothing has been read yet. */
     val waiting: Boolean = true,
@@ -98,16 +105,32 @@ class ModemMonitor(
     private val android = AndroidSource(context)
     private val qualcomm = QualcommSource(context, memoryDevice = { settings.modemDiagMemoryDevice.value }, rawDiag = { settings.modemRawDiag.value.level })
     private val shannon = com.efira.app.modem.sec.ShannonSource(context, rawDiag = { settings.modemRawDiag.value.level })
-    /** Without root on Samsung: the modem's log out of the files of Samsung's own logger, read as the shell user. */
+    /** Without root on Samsung, and on a Motorola with a Qualcomm modem: the modem's log out of the files of the phone's own logger, read as the shell user. */
     private val samsungLog: com.efira.app.modem.shizuku.SilentLogSource by lazy {
         val raw = { settings.modemRawDiag.value.level }
-        if (com.efira.app.modem.sec.ShannonSource.likely()) com.efira.app.modem.sec.ShannonSource.logSource(context, shannon.decoding, raw)
-        else com.efira.app.modem.qc.QualcommLogSource(context, raw) { settings.modemRate.value.ms }
+        val rate = { settings.modemRate.value.ms }
+        if (pixelLogHere) com.efira.app.modem.pixel.PixelLogSource(context, scope)
+        else if (motoRecorderHere) com.efira.app.modem.moto.MotoLogSource(
+            // Its recorder is stopped by MotoRecorder, without Shizuku too.
+            com.efira.app.modem.qc.QualcommLogSource(
+                context, raw, rate, com.efira.app.modem.qc.QualcommLogSource.watching(context, com.efira.app.modem.moto.MotoRecorder.logs()), stopLogger = {},
+            ),
+            com.efira.app.modem.moto.MotoRecorder(context, scope), scope,
+        )
+        else if (xiaomiLogHere) com.efira.app.modem.shizuku.XiaomiLogSource(
+            context, com.efira.app.modem.qc.QualcommLogSource(context, raw, rate, xiaomiWay!!.arguments, stopLogger = { com.efira.app.modem.shizuku.XiaomiLog.stop(context) }),
+        )
+        else if (com.efira.app.modem.sec.ShannonSource.likely()) com.efira.app.modem.sec.ShannonSource.logSource(context, shannon.decoding, raw)
+        else com.efira.app.modem.qc.QualcommLogSource(context, raw, rate)
     }
     private val mediatek = com.efira.app.modem.mtk.MediatekSource(context, android, rawDiag = { settings.modemRawDiag.value.level })
     /** Without root: the modem's log out of the files of the phone's logger, read as the shell user. */
     private val mediatekLog = com.efira.app.modem.mtk.MediatekSource(
-        context, android, rawDiag = { settings.modemRawDiag.value.level }, shell = com.efira.app.modem.mtk.MediatekSource.logHelper(context),
+        context, android, rawDiag = { settings.modemRawDiag.value.level },
+        shell = com.efira.app.modem.mtk.MediatekSource.logHelper(context) {
+            if (motoLogHere) com.efira.app.modem.moto.MotoExtLog.liveFolder(context).absolutePath else null
+        },
+        pieceRead = { if (motoLogHere) motoLog.done(it) },
     )
     val remoteMediatek = com.efira.app.remotemtk.RemoteMediatekSource(
         context = context,
@@ -208,17 +231,162 @@ class ModemMonitor(
         shell.onSamsung = { reads -> if (reads) samsungWindow.wake() else samsungWindow.rest() }
         shell.samsungSlot = { samsungWindow.openOn }
         shell.calling = { android.inCall }
+        shell.modemLogRead = { readsWithoutRoot }
         unisoc.shell.calling = { android.inCall }
         shell.onSamsungScreen = { android.nudge() }
     }
 
     /** Whether the modem's log can be had without root on this phone ([Settings.modemMtkLog]). */
     val mediatekLogHere: Boolean by lazy { com.efira.app.modem.mtk.MediatekSource.loggerHere(context) }
-    val mediatekLogState: StateFlow<com.efira.app.modem.mtk.MediatekSource.LogState> get() = mediatekLog.logState
+    val mediatekLogState: StateFlow<com.efira.app.modem.mtk.MediatekSource.LogState> by lazy {
+        if (!motoLogHere) mediatekLog.logState
+        else combine(mediatekLog.logState, motoLog.problem) { reader, why ->
+            if (why == null || reader == com.efira.app.modem.mtk.MediatekSource.LogState.Off || reader == com.efira.app.modem.mtk.MediatekSource.LogState.NoShizuku) reader
+            else com.efira.app.modem.mtk.MediatekSource.LogState.Problem(why)
+        }.stateIn(scope, SharingStarted.Eagerly, com.efira.app.modem.mtk.MediatekSource.LogState.Off)
+    }
 
     /** Whether Samsung's own Silent log can be read without root here ([Settings.modemSamsungLog]). */
-    val samsungLogHere: Boolean by lazy { com.efira.app.modem.shizuku.SamsungSilentLog.available(context) }
+    /** A Motorola with a Qualcomm modem: read the way of [samsungLogHere], out of its own recorder's files. */
+    val motoRecorderHere: Boolean by lazy { com.efira.app.modem.moto.MotoRecorder.available(context) }
+    /** A Xiaomi with a Qualcomm modem: the same way, its logger told as Samsung's. */
+    private val xiaomiWay by lazy { com.efira.app.modem.shizuku.XiaomiLog.way(context) }
+    val xiaomiLogHere: Boolean get() = xiaomiWay != null
+
+    /** That logger where only the dialer's code turns it on and off; null elsewhere. */
+    private val loggerDial by lazy {
+        if (!dialsLogger) null
+        else com.efira.app.modem.shizuku.LoggerDial(context) {
+            scope.launch(Dispatchers.Main) { Toast.makeText(context, com.efira.app.R.string.logger_dial_star, Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    /** The logger is turned on and off through the dialer: said beforehand, as it comes up over the app. */
+    val dialsLogger: Boolean get() = xiaomiWay == com.efira.app.modem.shizuku.XiaomiLog.Way.DIAL
+
+    /** The dialer is open to turn the logger on or off. */
+    val loggerDialing: StateFlow<Boolean> get() = loggerDial?.dialing ?: MutableStateFlow(false)
+
+    /** It is on, and to be started anew for the raw log's other level. */
+    val loggerRedial: StateFlow<Boolean> get() = samsungLog.redial
+
+    /** Once for each opening of the app, and when its reading is switched on: [dialByItself]. */
+    @Volatile
+    private var dialDue = true
+
+    @Volatile
+    private var dialAsked = false
+
+    /** Reading that log has just been switched on by the user: the dialer's code is sent without another tap. */
+    fun dialWhenReady() {
+        dialAsked = true
+        dialDue = true
+    }
+
+    /** One restart for each change of the level: the button is there for the next. */
+    @Volatile
+    private var redialed = false
+
+    /**
+     * The app is in front, and the logger [waits] for the code or is to be started [anew]: it is sent by itself where that has gone
+     * without the user's hand before.
+     */
+    fun dialByItself(waits: Boolean, anew: Boolean) {
+        val dial = loggerDial ?: return
+        val first = anew && !redialed
+        redialed = anew
+        if (anew) {
+            if (first && dial.byItself) startDialedLogger()
+            return
+        }
+        if (!waits || !dialDue || !(dialAsked || dial.byItself)) return
+        startDialedLogger()
+    }
+
+    /** Starts it by the dialer's code, or has it take what is wanted of it now, and comes back to the app. */
+    fun startDialedLogger() {
+        val dial = loggerDial ?: return
+        dialDue = false
+        dialAsked = false
+        scope.launch { dial.turn(on = true, anew = samsungLog.redial.value) }
+    }
+
+    /** Stops it the same way, where it records for this app. */
+    fun stopDialedLogger() {
+        val dial = loggerDial?.takeIf { samsungLog.records } ?: return
+        scope.launch { dial.turn(on = false) }
+    }
+
+    /**
+     * [stopDialedLogger] as the app closes; [then] closes it, at once where there is nothing to stop or it stops without the app.
+     * Null: the app is being closed already (from the recent apps).
+     */
+    fun leaveDialedLogger(then: (() -> Unit)?) {
+        dialDue = true
+        val dial = loggerDial?.takeIf { samsungLog.records }
+        if (dial == null) {
+            then?.invoke()
+            return
+        }
+        val stopping = kotlin.concurrent.thread(name = "efira-logger-stop") {
+            val left = dial.stopAndLeave()
+            if (then != null) scope.launch(Dispatchers.Main) {
+                if (!left) dial.turn(on = false, back = false)
+                then()
+            }
+        }
+        if (then == null) stopping.join(LEAVE_MS)
+    }
+    /** A Pixel with an Exynos modem: switched the same way, its signalling comes out of bug reports and its figures stay Android's. */
+    val pixelLogHere: Boolean by lazy { com.efira.app.modem.pixel.PixelLog.available() }
+    private val pixelLog get() = if (pixelLogHere) samsungLog as? com.efira.app.modem.pixel.PixelLogSource else null
+
+    /** Whether the messages are looked at: a Pixel's are then asked for as fast as they come. */
+    fun watchSignalling(on: Boolean) {
+        pixelLog?.watched = on
+    }
+
+    /** A page lies over the messages: [watchSignalling] rests. */
+    fun coverSignalling(on: Boolean) {
+        pixelLog?.covered = on
+    }
+    fun pixelReport(): String? = pixelLog?.report()
+    val samsungLogHere: Boolean by lazy { com.efira.app.modem.shizuku.SamsungSilentLog.available(context) || motoRecorderHere || xiaomiLogHere || pixelLogHere }
+
+    /** That logger is not Samsung's: the pages name it otherwise. */
+    val phoneLoggerHere: Boolean get() = motoRecorderHere || xiaomiLogHere || pixelLogHere
     val samsungLogState: StateFlow<com.efira.app.modem.shizuku.SamsungSilentLog.State> get() = samsungLog.logState
+
+    /** The same where Motorola's log service hands it out ([MotoExtLog]): that logger has no app of its own there. */
+    val motoLogHere by lazy {
+        !mediatekLogHere && com.efira.app.modem.mtk.MediatekSource.likely() && com.efira.app.modem.moto.MotoExtLog.available(context)
+    }
+    internal val motoLog by lazy { com.efira.app.modem.moto.MotoExtLog(context, scope, busy = { android.inCall.isNotEmpty() }, rateMs = { settings.modemRate.value.ms }, nudge = android::nudge) }
+
+    private val awaitsShizuku = com.efira.app.modem.shizuku.ShizukuAway {
+        ModemJournal.add("The modem's log without root waits for Shizuku: ${com.efira.app.modem.shizuku.ShizukuAccess.summary(context)}")
+    }
+
+    /** The modem's log is wanted without root, and Shizuku, which it is read through, is not running or does not let the app in. */
+    val shizukuAway: StateFlow<Boolean> get() = awaitsShizuku.shown
+    fun putOffShizuku() = awaitsShizuku.putOff()
+
+    /** Meanwhile the phone's logger may go on with a recording this app began; stopped at the person's word. */
+    val loggerGoesOn: StateFlow<Boolean> get() = mediatekLog.loggerGoesOn
+    fun stopLogger() { scope.launch(Dispatchers.IO) { mediatekLog.stopLogger() } }
+
+    private suspend fun watchShizuku() {
+        val waits = when {
+            samsungLogHere -> combine(samsungLogState, settings.modemSamsungLog.state) { state, on ->
+                com.efira.app.modem.shizuku.ShizukuAway.waits(on, state == com.efira.app.modem.shizuku.SamsungSilentLog.State.Off, state == com.efira.app.modem.shizuku.SamsungSilentLog.State.NoShizuku)
+            }
+            mediatekLogHere || motoLogHere -> combine(mediatekLogState, settings.modemMtkLog.state) { state, on ->
+                com.efira.app.modem.shizuku.ShizukuAway.waits(on, state == com.efira.app.modem.mtk.MediatekSource.LogState.Off, state == com.efira.app.modem.mtk.MediatekSource.LogState.NoShizuku)
+            }
+            else -> return
+        }
+        awaitsShizuku.follow(waits)
+    }
 
     /**
      * How the modem itself can be read here without root; null where only Android's readings are to be had, and until that
@@ -232,12 +400,17 @@ class ModemMonitor(
                 mediatekApp = { com.efira.app.modem.mtk.MediatekSource.loggerScreen(context) != null },
                 samsungLog = samsungLogHere,
                 serviceMode = samsungWindow::available,
+                motoLog = motoLogHere,
             )
         }.flowOn(Dispatchers.IO).stateIn(scope, SharingStarted.Lazily, null)
     }
 
     /** Samsung's one-time code has been taken: its logger is started at once. */
     fun startSamsungLog() = samsungLog.startLogAgain()
+
+    /** How the recorder of a Motorola or a Xiaomi keeps up, for the debug archive. */
+    fun loggerPace(): String? = if (!phoneLoggerHere) null else (samsungLog as? com.efira.app.modem.moto.MotoLogSource)?.paceReport()
+        ?: (samsungLog as? com.efira.app.modem.shizuku.XiaomiLogSource)?.paceReport()
 
     val mediatekFilter: StateFlow<com.efira.app.modem.mtk.LogFilter> get() = mediatekLog.filterState
     val mediatekNvram: StateFlow<com.efira.app.modem.mtk.LogFilter.Nvram> get() = mediatekLog.nvramWay
@@ -269,6 +442,9 @@ class ModemMonitor(
     /** True while the shell follows a UNISOC modem log: its RRC and NAS messages fill the Signalling page. */
     val shellSignalling: Boolean get() = shellNow.unisocLogLive
 
+    /** RRC and NAS messages come beside Android's figures. */
+    val messagesWithoutRoot: Boolean get() = shellSignalling || pixelLog?.reads == true
+
     /** Bands seen in readings; without root, the only hint of the modem's bands. */
     private val seenBands = SeenBands(context)
 
@@ -293,11 +469,18 @@ class ModemMonitor(
     val forcingByAndroid: StateFlow<Boolean> get() = menuless
 
     /**
+     * The menu over the diagnostic port is not one the app knows (NoMenu with [menuOverPort] on): Forcing keeps to
+     * Android's radio interface despite the switch. Kept per process.
+     */
+    @Volatile
+    private var portMenuUnknown = false
+
+    /**
      * [menuless] as it holds now: with the menu over the diagnostic port ([menuOverPort]) the menu is there after all,
-     * so the flag is cleared and Forcing goes through it.
+     * so the flag is cleared and Forcing goes through it, unless that menu proved unknown ([portMenuUnknown]).
      */
     private fun menulessNow(): Boolean {
-        if (menuless.value && menuOverPort()) menuless.value = false
+        if (menuless.value && menuOverPort() && !portMenuUnknown) menuless.value = false
         return menuless.value
     }
 
@@ -360,7 +543,7 @@ class ModemMonitor(
     val gnbLengths = GnbLengths(context)
 
     /** Interprets readings and logs; shared across sessions so a new log keeps the known bearers. */
-    private val processor = ModemProcessor(decoder, gnbLengths)
+    private val processor = ModemProcessor(decoder, gnbLengths, com.efira.app.modem.qc.TddAdvanceMemory(context).advance())
     private val sessionLock = Any()
 
     /** Set by [halt]; declared before [state], whose initializer reads it. */
@@ -400,6 +583,9 @@ class ModemMonitor(
         if (com.efira.app.modem.mtk.MediatekSource.likely()) scope.launch(Dispatchers.IO) { mediatekCombos.recall() }
         mediatek.combos = mediatekCombos
         mediatekLog.combos = mediatekCombos
+        scope.launch(Dispatchers.IO) { watchShizuku() }
+        scope.launch(Dispatchers.IO) { if (motoLogHere && !settings.modemMtkLog.value) com.efira.app.modem.moto.MotoExtLog.endLeft(context) }
+        scope.launch(Dispatchers.IO) { if (motoRecorderHere && !settings.modemSamsungLog.value) com.efira.app.modem.moto.MotoRecorder.endLeft(context) }
         qualcomm.onLogs = signals
         shannon.onLogs = signals
         // Raw diagnostics (Settings.modemRawDiag) go into the current log in chunks of their own.
@@ -587,7 +773,33 @@ class ModemMonitor(
             val now = ImsVoice.read(context, sim.subscriptionId, sim.slot)
             if (sim.slot in imsNoted && imsNoted[sim.slot] == now) return@mapNotNull null
             imsNoted[sim.slot] = now
-            com.efira.app.modem.qc.ShellLogs.imsVoice(dataNumbers.incrementAndGet(), at, sim.slot + 1, now)
+            com.efira.app.modem.qc.ShellLogs.imsVoice(dataNumbers.incrementAndGet(), at, sim.slot + 1, now, told = ImsVoice.readable)
+        }
+        if (logs.isNotEmpty()) session.addSignals(logs)
+    }
+
+    /** Networks last written to [networksNotedIn], by slot. */
+    private val networksNoted = HashMap<Int, AndroidNetwork>()
+    private var networksNotedIn: ModemSession? = null
+    private var networksCheckedAt = 0L
+
+    /**
+     * Logs what Android says of each SIM's network ([com.efira.app.modem.qc.AndroidNetLog]) at the start and on change,
+     * beside the root sources that read nothing from Android: roaming, a network chosen by hand, and what the network
+     * told at a registration the log has not seen.
+     */
+    private fun noteNetworks(session: ModemSession, at: Long, snapshot: RadioSnapshot) {
+        if (snapshot.source != SourceKind.QUALCOMM && snapshot.source != SourceKind.SHANNON) return
+        if (session === networksNotedIn && at - networksCheckedAt < NETWORK_CHECK_MS) return
+        networksCheckedAt = at
+        if (session !== networksNotedIn) {
+            networksNoted.clear()
+            networksNotedIn = session
+        }
+        val sims = snapshot.sims.filter { it.slot >= 0 && it.subscriptionId >= 0 }.map { AndroidExtras.Sim(it.subscriptionId, it.slot, it.primary) }
+        val logs = android.extras.networks(sims).mapNotNull { (slot, now) ->
+            if ((networksNoted.put(slot, now) ?: AndroidNetwork()) == now) null
+            else com.efira.app.modem.qc.ShellLogs.network(dataNumbers.incrementAndGet(), at, slot + 1, now)
         }
         if (logs.isNotEmpty()) session.addSignals(logs)
     }
@@ -598,8 +810,8 @@ class ModemMonitor(
     private var linksCheckedAt = 0L
 
     /**
-     * Logs a SIM's data connections ([com.efira.app.modem.qc.ShellLinks]) while it is on 5G SA and NAS has named no PDU
-     * session: the modem logs no 5G NAS, or the SIM registered before the app listened. Only for the root sources that
+     * Logs a SIM's data connections ([com.efira.app.modem.qc.ShellLinks]) while it is on 5G SA, from when NAS has named no
+     * PDU session: the modem logs no 5G NAS, or the SIM registered before the app listened. Only for the root sources that
      * read nothing from Android. Android hides the DNN from apps, so each change is looked up once in telephony's
      * registry with root.
      */
@@ -611,7 +823,13 @@ class ModemMonitor(
             linksNoted.clear()
             linksNotedIn = session
         }
-        val sims = snapshot.sims.filter { it.slot >= 0 && it.primary?.rat == Rat.NR && processor.sessionsOf(it.slot)?.pduSessions.isNullOrEmpty() }
+        // Off 5G SA they are no longer followed, and would stay as they were.
+        val left = snapshot.sims.filter { sim -> sim.primary?.rat != Rat.NR && linksNoted.remove(sim.slot)?.isNotEmpty() == true }
+        if (left.isNotEmpty()) session.addSignals(left.map { com.efira.app.modem.qc.ShellLogs.links(dataNumbers.incrementAndGet(), at, it.slot + 1, emptyList()) })
+        // Connections once told of are followed on: NAS may have named only one of them.
+        val sims = snapshot.sims.filter {
+            it.slot >= 0 && it.primary?.rat == Rat.NR && (processor.sessionsOf(it.slot)?.pduSessions.isNullOrEmpty() || !linksNoted[it.slot].isNullOrEmpty())
+        }
         if (sims.isEmpty()) return
         val all = android.extras.connections()
         val changed = sims.mapNotNull { sim ->
@@ -637,8 +855,14 @@ class ModemMonitor(
         }
     }
 
+    private val pace = ReadingPace()
+
+    /** How far apart new figures really come ([ReadingPace]). */
+    val stepMs: StateFlow<Long?> get() = pace.stepMs
+
     /** Logs [reading] and returns it as the session shows it. */
     private fun record(reading: Reading): Reading {
+        pace.saw(reading)
         var shown = reading
         when (reading) {
             is Reading.Cells -> {
@@ -652,6 +876,7 @@ class ModemMonitor(
                 if (settings.activeRemoteDevice == null) {
                     noteDataSim(session, at)
                     noteImsVoice(session, at, reading.snapshot.sims)
+                    noteNetworks(session, at, reading.snapshot)
                 }
                 noteLinks(session, at, reading.snapshot)
                 if (reading.raw != null && session.sampleDue(at)) scope.launch(Dispatchers.IO) { sampleRaws(session) }
@@ -864,7 +1089,7 @@ class ModemMonitor(
                             noModem?.let { throw it }
                             // Debug builds read a rooted phone without root after
                             // `adb shell setprop debug.efira.noroot 1` and [recheckRoot].
-                            if (BuildConfig.DEBUG && noRootForTests()) throw RootFailure(RootFailure.Reason.NO_ROOT, "root left out for testing (debug.efira.noroot)")
+                            if (com.efira.app.modem.qc.RootShell.leftOut()) throw RootFailure(RootFailure.Reason.NO_ROOT, "root left out for testing (debug.efira.noroot)")
                             // A timed retry keeps the problem set until it works; any other start clears it.
                             val off = rootProblem.value?.takeIf { it.reason.passing }
                             if (off == null) {
@@ -890,7 +1115,9 @@ class ModemMonitor(
                                         off?.let { ModemJournal.add("Root reading back (it was off: ${it.message})") }
                                         rootProblem.value = null
                                     }
-                                },
+                                }
+                                    // The listeners [noteNetworks] set.
+                                    .onCompletion { android.extras.stop() },
                             )
                             AfterRootFailure.GIVE_UP
                         } catch (caught: RootFailure) {
@@ -927,13 +1154,27 @@ class ModemMonitor(
 
     /** Android's readings with what the shell user adds: telephony's own, or the modem's log on MediaTek or Samsung. */
     private fun withoutRoot(): Flow<Reading> {
-        if (samsungLogHere || !mediatekLogHere) {
+        if (samsungLogHere || (!mediatekLogHere && !motoLogHere)) {
             val base = shell.readings(android.readings(cellPush) { if (shell.unisocLogSays) com.efira.app.modem.unisoc.UnisocSource.BESIDE_LOG_MS else cellPush.interval ?: ANDROID_MS })
             if (!samsungLogHere) return base
             return samsungLog.overShell(base, allowed = com.efira.app.modem.shizuku.ShizukuAccess::allowed, wanted = { settings.modemSamsungLog.value }).map(shell::withCall)
         }
-        val base = android.readings { if (mediatekLog.readsLog) settings.modemRate.value.ms else ANDROID_MS }
-        return shell.readings(mediatekLog.overShell(base, rateMs = { settings.modemRate.value.ms }, allowed = com.efira.app.modem.shizuku.ShizukuAccess::allowed, wanted = { settings.modemMtkLog.value }))
+        val moto = if (motoLogHere) motoLog else null
+        val base = android.readings(if (moto != null) cellPush else null) {
+            when {
+                mediatekLog.readsLog -> settings.modemRate.value.ms
+                moto != null -> cellPush.interval ?: ANDROID_MS
+                else -> ANDROID_MS
+            }
+        }
+        val readings = mediatekLog.overShell(
+            base, rateMs = { settings.modemRate.value.ms }, allowed = com.efira.app.modem.shizuku.ShizukuAccess::allowed,
+            wanted = { settings.modemMtkLog.value },
+        )
+        if (moto == null) return shell.readings(readings)
+        return shell.readings(readings)
+            .onEach { moto.turn(settings.modemMtkLog.value && com.efira.app.modem.shizuku.ShizukuAccess.allowed()) }
+            .onCompletion { moto.leave() }
     }
 
     /** What each SIM is forced to (by slot) as last read; absent until read. */
@@ -1117,7 +1358,9 @@ class ModemMonitor(
                 val answer = shannonForcing.control(slot, command, hold)
                 // No menu here: Android's radio interface from now on. Never on a Pixel, whatever its helper says.
                 if (answer.first == null && com.efira.app.modem.sec.saysNoMenu(answer.second) && !com.efira.app.modem.sec.ShannonNv.pixel) {
-                    ModemJournal.add("Forcing: this phone's modem has no engineering menu — through Android's radio interface, as the shell user root lends", slot)
+                    val port = menuOverPort()
+                    if (port) portMenuUnknown = true
+                    ModemJournal.add("Forcing: ${if (port) "the menu on the modem's diagnostic port is not one the app knows" else "this phone's modem has no engineering menu"} — through Android's radio interface, as the shell user root lends", slot)
                     menuless.value = true
                     return@withContext forceWithoutRoot(slot, command)
                 }
@@ -1284,10 +1527,6 @@ class ModemMonitor(
         }
         return true
     }
-
-    private fun noRootForTests(): Boolean = runCatching {
-        Class.forName("android.os.SystemProperties").getMethod("get", String::class.java).invoke(null, "debug.efira.noroot") == "1"
-    }.getOrDefault(false)
 
     /**
      * [force] through Shizuku, or with root lending the shell user ([rootShellForcing]). A change is kept in [held] and
@@ -1724,7 +1963,7 @@ class ModemMonitor(
         val registry = shellNow.linksOf(slot)
         val androidLinks = subscription?.let { id -> android.extras.connections()[id].orEmpty() }.orEmpty()
         val links = if (androidLinks.isNotEmpty()) androidLinks.namedBy(registry) else registry
-        val config = subscription?.let(::carrierFacts)
+        val config = subscription?.let(android.extras::config)
         com.efira.app.modem.unisoc.UnisocDetails(
             chip = shellNow.unisocLogChip,
             firmware = shellNow.unisocLogFirmware ?: unisoc.status?.firmware?.takeIf { it.isNotEmpty() },
@@ -1747,17 +1986,9 @@ class ModemMonitor(
         )
     }
 
-    /** Android's carrier-config switches for this subscription, as [AndroidExtras] reads them. */
-    private fun carrierFacts(subscription: Int): CarrierFacts? {
-        val bundle = runCatching { context.getSystemService(CarrierConfigManager::class.java)?.getConfigForSubId(subscription) }.getOrNull() ?: return null
-        val nr = bundle.getIntArray("carrier_nr_availabilities_int_array")
-        fun flag(key: String) = if (bundle.containsKey(key)) bundle.getBoolean(key) else null
-        fun ims(key: String) = flag(key)?.takeIf { it || !Build.MANUFACTURER.equals("samsung", ignoreCase = true) }
-        return CarrierFacts(
-            nsa = nr?.let { 1 in it }, sa = nr?.let { 2 in it },
-            volte = ims("carrier_volte_available_bool"),
-            vonr = ims("vonr_enabled_bool"), vowifi = ims("carrier_wfc_ims_available_bool"),
-        ).takeIf { it != CarrierFacts() }
+    /** What the operator's configuration on the phone allows the SIM in [slot]; null where Android gives none. */
+    suspend fun carrierFacts(slot: Int): CarrierFacts? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching { subscriptionOf(slot) }.getOrNull()?.let(android.extras::config)
     }
 
     /** Modem, IMS and SIM file details (root, Qualcomm; read-only). */
@@ -2395,6 +2626,7 @@ class ModemMonitor(
     /** Stops everything: readings end, root helpers quit (the vendor's DM daemon comes back), the log is flushed. */
     fun halt(): Job? {
         halted.value = true
+        if (motoLogHere) motoLog.stop()
         serving = false
         shannon.shutdown()
         if (samsungLogHere) samsungLog.shutdown()
@@ -2498,6 +2730,13 @@ class ModemMonitor(
     val unisocStatus: com.efira.app.modem.unisoc.UnisocStatus? get() = unisoc.status
     fun unisocState(): String? = if (state.value.source == SourceKind.UNISOC) unisoc.stateJson() else null
 
+    /** Shannon records of a length the helper does not know, for the debug archive; null when there were none. */
+    fun shannonOddRecords(): String? {
+        if (state.value.source != SourceKind.SHANNON) return null
+        val source = if (samsungLogHere && samsungLog.readsLog) samsungLog as? com.efira.app.modem.sec.ShannonSource else shannon
+        return runCatching { source?.oddRecords() }.getOrNull()
+    }
+
     /** Shannon firmware as its diagnostic monitor names it; null until read. */
     val shannonFirmware: String? get() = shannon.firmware
 
@@ -2571,7 +2810,7 @@ class ModemMonitor(
 
     /** How long the gNB ids of [cell]'s network are: as chosen, else as learned. */
     fun gnbBits(cell: RadioCell): Int =
-        settings.gnbLength.all.value.takeIf { it != Settings.GNB_LENGTH_AUTO } ?: GnbLengths.key(cell.mcc, cell.mnc)?.let { gnbLengths.state.value[it]?.bits } ?: NciSplit.DEFAULT
+        settings.gnbLength.all.value.takeIf { it != Settings.GNB_LENGTH_AUTO } ?: GnbLengths.bits(cell.mcc, cell.mnc, gnbLengths.state.value)
 
     /** Passes the serving cells to the spoofing check ([SpoofGuard]). */
     private fun tellPlace(state: ModemState) {
@@ -2592,6 +2831,9 @@ class ModemMonitor(
     }
 
     private companion object {
+        /** The app, closed from the recent apps, waits this long for the logger's stop to be on its way. */
+        const val LEAVE_MS = 1_200L
+
         /** How long no-root Forcing waits for a reading newer than its lock. */
         const val FRESH_CELLS_MS = 4_000L
 
@@ -2653,6 +2895,9 @@ class ModemMonitor(
 
         /** Gap between IMS voice checks; the registration changes only on a move between Wi-Fi, LTE and NR. */
         const val IMS_CHECK_MS = 1_000L
+
+        /** Gap between checks of what Android says of the networks ([noteNetworks]). */
+        const val NETWORK_CHECK_MS = 2_000L
 
         /** Gap between checks of the data connections ([noteLinks]); and how long the registry may take to answer. */
         const val LINKS_CHECK_MS = 2_000L

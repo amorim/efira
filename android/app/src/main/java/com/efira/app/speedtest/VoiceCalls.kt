@@ -17,6 +17,7 @@ import android.telephony.TelephonyManager
 import com.efira.app.modem.SimSlots
 import com.efira.app.modem.qc.RootAccess
 import com.efira.app.modem.qc.RootShell
+import com.efira.app.modem.shizuku.Running
 import com.efira.app.modem.shizuku.ShizukuAccess
 import com.efira.app.modem.shizuku.ShizukuShell
 import kotlinx.coroutines.Dispatchers
@@ -486,9 +487,10 @@ class VoiceCalls(private val context: Context) {
 
     /**
      * Precise call states of every SIM, printed every 250 ms by one root shell from the telephony registry dump (apps
-     * may not request them). [open] returns null without root.
+     * may not request them). The shell is one of [RootShell]'s, kept for the next call: a `su` of its own would be a new
+     * request to the root manager at every call. [open] returns null without root.
      */
-    internal class PreciseWatch private constructor(private val process: Process) : AutoCloseable {
+    internal class PreciseWatch private constructor(private val loop: Running) : AutoCloseable {
         private val states = AtomicReference<Map<Int, PreciseCall>>(emptyMap())
 
         /** Each SIM's last CS disconnect cause and IMS reason; [baseline] as they were when the watch began. */
@@ -504,7 +506,7 @@ class VoiceCalls(private val context: Context) {
                 val block = LinkedHashMap<Int, PreciseCall>()
                 val blockCauses = LinkedHashMap<Int, Pair<Int, String?>>()
                 var phone = 0
-                process.inputStream.bufferedReader().forEachLine { line ->
+                loop.output.bufferedReader().forEachLine { line ->
                     when {
                         line.startsWith("==") -> {
                             states.set(HashMap(block))
@@ -547,10 +549,8 @@ class VoiceCalls(private val context: Context) {
             return inCall?.value ?: now[busy] ?: now.values.firstOrNull()
         }
 
-        override fun close() {
-            runCatching { process.destroy() }
-            reader.interrupt()
-        }
+        /** Ends the loop, and with it [reader], which is not interrupted: it may be the one to end a loop closed at once. */
+        override fun close() = loop.stop()
 
         companion object {
             private val PHONE = Regex("""Phone Id=(\d+)""")
@@ -602,10 +602,11 @@ class VoiceCalls(private val context: Context) {
 
             fun open(): PreciseWatch? {
                 if (RootShell.ask() != RootAccess.GRANTED) return null
-                val loop = "while true; do dumpsys telephony.registry | grep -E 'Phone Id=|mPreciseCallState=|mCallDisconnectCause=|mImsCallDisconnectCause='; echo ==; sleep 0.25; done"
-                val process = runCatching { ProcessBuilder("su", "-c", loop).redirectErrorStream(true).start() }.getOrNull() ?: return null
-                process.outputStream.close()
-                return PreciseWatch(process).also { Thread.sleep(400) }
+                // The trap: told to end, the loop finishes its pipeline first in any sh. A grep left behind would write into the
+                // shell's next command.
+                val loop = "trap exit TERM; while true; do dumpsys telephony.registry | grep -E 'Phone Id=|mPreciseCallState=|mCallDisconnectCause=|mImsCallDisconnectCause='; echo ==; sleep 0.25; done"
+                val running = runCatching { RootShell.stream(arrayOf("sh", "-c", loop)) }.getOrNull() ?: return null
+                return PreciseWatch(running).also { Thread.sleep(400) }
             }
         }
     }

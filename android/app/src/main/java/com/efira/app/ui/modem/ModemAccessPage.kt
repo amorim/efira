@@ -2,6 +2,7 @@ package com.efira.app.ui.modem
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -137,6 +138,10 @@ internal enum class ModemAccess(@DrawableRes val icon: Int, @StringRes val title
      */
     fun needed(): Boolean = this != SHIZUKU || RootShell.access.value != RootAccess.GRANTED || com.efira.app.modem.mtk.MediatekSource.likely()
 
+    /** Android no longer prompts for it: denied twice, or for good. Before the first request it says the same. */
+    fun silenced(screen: Activity?): Boolean =
+        permissions.isNotEmpty() && screen != null && permissions.none { screen.shouldShowRequestPermissionRationale(it) }
+
     /** Requestable now: Shizuku only while it runs, and only without root. */
     fun askable(context: Context): Boolean = found(context) && needed() && (this != SHIZUKU || ShizukuAccess.running())
 
@@ -147,6 +152,51 @@ internal enum class ModemAccess(@DrawableRes val icon: Int, @StringRes val title
         /** Whether anything is left to request; the battery only if never asked (it is often left on deliberately). */
         fun missing(context: Context, batteryAsked: Boolean): Boolean =
             listed().any { it.android && !it.granted(context) && (it != BATTERY || !batteryAsked) }
+    }
+}
+
+/** Requests one access; [answered] follows each answer, and at once where the phone has no such request. */
+@SuppressLint("BatteryLife") // a drive-test tool: background reading is its purpose
+@Composable
+internal fun rememberAccessRequest(services: EfiraApp.Services, answered: () -> Unit): (ModemAccess) -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val done by rememberUpdatedState(answered)
+    val runtime = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { done() }
+    val battery = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { done() }
+    return { access ->
+        val launched = when (access) {
+            ModemAccess.ROOT, ModemAccess.SHIZUKU -> runCatching {
+                scope.launch {
+                    if (access == ModemAccess.ROOT) {
+                        withContext(Dispatchers.IO) {
+                            // Denied before: request again, and restart the readings to pick up root once granted.
+                            if (RootShell.access.value == RootAccess.DENIED) services.modem.recheckRoot()
+                            RootShell.ask()
+                        }
+                    } else {
+                        runCatching { ShizukuAccess.ask() }
+                    }
+                    done()
+                }
+                Unit
+            }
+            ModemAccess.BATTERY -> {
+                services.settings.modemBatteryAsked.set(true)
+                runCatching { battery.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))) }
+            }
+            else -> runCatching { runtime.launch(access.permissions) }
+        }
+        if (launched.isFailure) done()
+    }
+}
+
+/** The app's own page in Android's settings. */
+internal fun openAppSettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 }
 
@@ -179,55 +229,14 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
     var walking by remember { mutableStateOf(false) }
     var answers by remember { mutableIntStateOf(0) }
     var leaving by remember { mutableStateOf(false) }
-    val runtime = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        reads++
-        answers++
-    }
-    val battery = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+    val request = rememberAccessRequest(services) {
         reads++
         answers++
     }
 
-    @SuppressLint("BatteryLife") // a drive-test tool: background reading is its purpose
     fun ask(access: ModemAccess) {
         asked = asked + access
-        if (access == ModemAccess.ROOT || access == ModemAccess.SHIZUKU) {
-            scope.launch {
-                if (access == ModemAccess.ROOT) {
-                    withContext(Dispatchers.IO) {
-                        // Denied before: request again, and restart the readings to pick up root once granted.
-                        if (RootShell.access.value == RootAccess.DENIED) services.modem.recheckRoot()
-                        RootShell.ask()
-                    }
-                } else {
-                    runCatching { ShizukuAccess.ask() }
-                }
-                reads++
-                answers++
-            }
-            return
-        }
-        val launched = if (access == ModemAccess.BATTERY) {
-            services.settings.modemBatteryAsked.set(true)
-            runCatching { battery.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))) }
-        } else {
-            runCatching { runtime.launch(access.permissions) }
-        }
-        // This phone has no such request: move on to the next.
-        if (launched.isFailure) answers++
-    }
-
-    fun openSettings() {
-        runCatching {
-            context.startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-        }
-    }
-
-    /** Opens Shizuku's app: to start it, or to grant access there once Shizuku stops prompting. */
-    fun openShizuku() {
-        runCatching { context.packageManager.getLaunchIntentForPackage(ShizukuAccess.PACKAGE)?.let { context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } }
+        request(access)
     }
 
     fun leave() {
@@ -236,10 +245,7 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
         onDone()
     }
 
-    /** Android stops asking: denied twice, or denied for good. */
-    fun refused(access: ModemAccess): Boolean =
-        access.permissions.isNotEmpty() && access in asked && access !in granted &&
-            activity?.let { screen -> access.permissions.none { screen.shouldShowRequestPermissionRationale(it) } } == true
+    fun refused(access: ModemAccess): Boolean = access in asked && access !in granted && access.silenced(activity)
 
     val scroll = rememberScrollState()
     val unasked = listed.any { it !in granted && it !in asked && it in askable }
@@ -289,20 +295,21 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
                     val status = when {
                         access in granted -> AccessStatus.ALLOWED
                         !access.needed() -> AccessStatus.NOT_NEEDED
-                        access !in found -> AccessStatus.NOT_FOUND
+                        access !in found -> if (access == ModemAccess.SHIZUKU) AccessStatus.TO_INSTALL else AccessStatus.NOT_FOUND
                         !running -> AccessStatus.NOT_RUNNING
                         else -> AccessStatus.WAITING
                     }
                     val tap = when {
                         walking || status == AccessStatus.ALLOWED || status == AccessStatus.NOT_FOUND || status == AccessStatus.NOT_NEEDED -> null
+                        status == AccessStatus.TO_INSTALL -> { { openShizukuStore(context) } }
                         // Shizuku stopped, or no longer prompting: its own app starts it and grants access.
-                        access == ModemAccess.SHIZUKU && (!running || access in asked) -> ::openShizuku
-                        refused(access) -> ::openSettings
+                        access == ModemAccess.SHIZUKU && (!running || access in asked) -> { { openShizuku(context) } }
+                        refused(access) -> { { openAppSettings(context) } }
                         else -> { { ask(access) } }
                     }
                     // How far the shell user gets on this phone is known before access is given.
                     val text = when (way?.log.takeIf { access == ModemAccess.SHIZUKU && root != RootAccess.GRANTED }) {
-                        true -> R.string.modem_access_shizuku_log
+                        true -> if (services.modem.pixelLogHere) R.string.modem_access_shizuku_pixel else R.string.modem_access_shizuku_log
                         false -> R.string.modem_access_shizuku_service
                         null -> access.text
                     }
@@ -328,8 +335,8 @@ internal fun ModemAccessPage(services: EfiraApp.Services, onDone: () -> Unit) {
     }
 }
 
-/** A row's state: granted, pending, or (root, Shizuku) absent, not running, or Shizuku not needed with root. */
-private enum class AccessStatus { ALLOWED, WAITING, NOT_FOUND, NOT_RUNNING, NOT_NEEDED }
+/** A row's state: granted, pending, or root absent, Shizuku to be installed, not running, or not needed with root. */
+private enum class AccessStatus { ALLOWED, WAITING, NOT_FOUND, TO_INSTALL, NOT_RUNNING, NOT_NEEDED }
 
 @Composable
 private fun AccessRow(access: ModemAccess, @StringRes text: Int, status: AccessStatus, onClick: (() -> Unit)?) {
@@ -344,16 +351,19 @@ private fun AccessMark(status: AccessStatus) {
     when (status) {
         AccessStatus.ALLOWED -> AppIcon(R.drawable.ic_check_circle, tint = colors.emerald, size = 22.dp, description = stringResource(R.string.modem_access_granted))
         AccessStatus.WAITING -> AppIcon(R.drawable.ic_dashed_circle, tint = colors.mutedForeground.copy(alpha = 0.6f), size = 22.dp)
-        AccessStatus.NOT_FOUND, AccessStatus.NOT_RUNNING, AccessStatus.NOT_NEEDED -> Text(
+        AccessStatus.NOT_FOUND, AccessStatus.TO_INSTALL, AccessStatus.NOT_RUNNING, AccessStatus.NOT_NEEDED -> Text(
             stringResource(
                 when (status) {
+                    AccessStatus.TO_INSTALL -> R.string.modem_access_install
                     AccessStatus.NOT_FOUND -> R.string.modem_access_not_found
                     AccessStatus.NOT_RUNNING -> R.string.modem_access_not_running
                     else -> R.string.modem_access_not_needed
                 },
             ),
-            style = AppType.xsMedium, color = colors.mutedForeground, maxLines = 1,
-            modifier = Modifier.border(1.dp, colors.mutedForeground.copy(alpha = 0.45f), CircleShape).padding(horizontal = 10.dp, vertical = 4.dp),
+            // The one that the row acts on.
+            style = AppType.xsMedium, color = if (status == AccessStatus.TO_INSTALL) colors.primary else colors.mutedForeground, maxLines = 1,
+            modifier = Modifier.border(1.dp, (if (status == AccessStatus.TO_INSTALL) colors.primary else colors.mutedForeground).copy(alpha = 0.45f), CircleShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 }

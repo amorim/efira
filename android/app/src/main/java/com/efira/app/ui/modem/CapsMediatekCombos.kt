@@ -40,7 +40,8 @@ private enum class ComboStage { READING, FAILED, NONE, LISTS }
 
 /**
  * MediaTek band combinations out of the modem's log ([MtkComboLists]). What to look for there is read from the modem's
- * database when this first opens on a firmware; a modem without the logging agent (Helio) has no such lists. Beside them the
+ * database when this first opens on a firmware; a modem without the logging agent (Helio) has no such lists, and a logger that
+ * keeps the database to itself leaves them unread on a modem branch without a format of its own. Beside them the
  * bands alone, from the last UE Capability Information the SIM in [slot] sent in the live session; [onBands] gets its time, 0 without one.
  */
 @Composable
@@ -60,9 +61,10 @@ internal fun ColumnScope.MediatekCombosPart(
         }
     }
     LaunchedEffect(agent) { if (agent == true) modem.readMediatekCombos() }
+    val closed = (state as? MtkComboLists.State.Failed)?.closed == true
     val stage = when {
         set != null && !set.empty || bands.isNotEmpty() -> ComboStage.LISTS
-        agent == false && looked || state is MtkComboLists.State.Ready -> ComboStage.NONE
+        agent == false && looked || state is MtkComboLists.State.Ready || closed && looked -> ComboStage.NONE
         state is MtkComboLists.State.Failed -> ComboStage.FAILED
         else -> ComboStage.READING
     }
@@ -83,7 +85,7 @@ internal fun ColumnScope.MediatekCombosPart(
                 val fold = rememberComboFold()
                 Column(Modifier.fillMaxWidth().folding(fold)) {
                     if (sent != null && lists == null) {
-                        CardNote(stringResource(if (agent == false) R.string.modem_caps_mtk_bands_only else R.string.modem_caps_mtk_bands_first, remember(sent) { SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date(sent.message.at)) }))
+                        CardNote(stringResource(if (agent == false) R.string.modem_caps_mtk_bands_only else if (closed) R.string.modem_caps_mtk_bands_closed else R.string.modem_caps_mtk_bands_first, remember(sent) { SimpleDateFormat("dd.MM HH:mm", Locale.US).format(Date(sent.message.at)) }))
                     }
                     if (!waiting) for (short in lists?.partial.orEmpty()) Problem(stringResource(R.string.modem_caps_partial, short.name, short.got, short.total))
                     // The database names the NR lists, but none has come.
@@ -103,7 +105,7 @@ internal fun ColumnScope.MediatekCombosPart(
                         AppButton(stringResource(R.string.modem_caps_reread), { modem.readMediatekCombos() }, Modifier.fillMaxWidth().padding(16.dp))
                     }
                     else -> {
-                        CardNote(stringResource(if (agent == false) R.string.modem_caps_mtk_none_helio else R.string.modem_caps_mtk_none))
+                        CardNote(stringResource(if (agent == false) R.string.modem_caps_mtk_none_helio else if (closed) R.string.modem_caps_mtk_none_closed else R.string.modem_caps_mtk_none))
                         AppButton(stringResource(R.string.modem_caps_refresh), onRefresh, Modifier.fillMaxWidth().padding(16.dp), enabled = !waiting)
                     }
                 }

@@ -1,9 +1,15 @@
 /*
- * efira-qlogd: a Qualcomm modem of a Samsung phone without root, as the shell user. It has Samsung's own modem logger
- * record what the app reads (samsung_logger.h), takes the DIAG packets out of the trace that writes (qdss_log.h), and puts
- * them through the readers of the DIAG helper (efira-diagd.c, taken in whole): the same figures as with root.
+ * efira-qlogd: a Qualcomm modem without root, as the shell user, out of what the phone's own modem logger records. It takes
+ * the DIAG packets out of the trace that writes (qdss_log.h), and puts them through the readers of the DIAG helper
+ * (efira-diagd.c, taken in whole): the same figures as with root.
  *
- *   efira-qlogd -follow <folder>          the logger's folder, /sdcard/log/cp
+ *   efira-qlogd -follow <folder>          a Samsung: its logger is had record what the app reads (samsung_logger.h);
+ *                                         the logger's folder, /sdcard/log/cp
+ *   efira-qlogd -follow <folder> -watch [-gone <component>]
+ *                                         another phone: the app has the logger started and stopped, its files are only read.
+ *                                         [component]: a receiver called once this helper is gone, to stop it
+ *   efira-qlogd -xiaomi                   a Xiaomi: as a Samsung, through its modem test app (xiaomi_logger.h),
+ *               [-catchlog | -dial]       ... or on older firmware its "catch log" app; -dial: started and stopped by the dialer's code
  *
  * One JSON object per line each way, on stdin and stdout:
  *   {"cmd":"stats","sim":1,"wait":700}    the DIAG helper's "stats"; "same" instead where the modem's time has not moved on
@@ -53,7 +59,7 @@ struct ucred { int pid, uid, gid; };
 #include <time.h>
 #include <unistd.h>
 
-#define LOG_VERSION "4"
+#define LOG_VERSION "12"
 
 /* ── The clock ────────────────────────────────────────────────────────── */
 
@@ -307,8 +313,10 @@ static void follow_joined(int64_t size) {
 static int mask_failed;                  /* nothing was traced with this helper's own; 2: nor with Samsung's */
 static int mask_change;                  /* the logger was stopped for another one */
 static int64_t mask_since;               /* real ms from which the trace is expected; 0: it came */
-static int legacy_logger;                /* builds before diag_mdlog_system use one mask, Diag_default.cfg, and ignore the profile extra */
-static int legacy_all;                   /* that mask is the raw stream's level 2, rewritten before a restart */
+static int legacy_logger;                /* one mask of a fixed name, rewritten before a restart: builds before diag_mdlog_system, whose
+                                          * receiver ignores the profile extra (Diag_default.cfg), and Xiaomi's (Diag.cfg) */
+static int legacy_all;                   /* what it is: 0 the app's, 1 the raw stream's level 2, -1 none there, the phone's own then */
+static int mask_theirs;                  /* Xiaomi's folder has a mask someone put there: it stays, and is what is recorded */
 
 /* Has the modem send its diagnostics into the trace buffer, [u16 module][u16 levels, a bit each] for each module of text
  * traces: the modules of Samsung's own masks. Without the command the file stays at its head. The modem hands the buffer
@@ -356,16 +364,29 @@ static void mask_logs(FILE *f, int equipment, const uint8_t *bits, int items) {
     mask_frame(f, p, 16 + (items + 7) / 8);
 }
 
-/* The DIAG commands the logger is to send at its start, into <folder>/Diag_<name>.cfg. */
-static int mask_write(const char *name, int all) {
-    char path[300];
-    snprintf(path, sizeof path, "%s/Diag_%s.cfg", follow_dir, name);
+/* [u8 0x82][u8 0][u16 0][u16 bits][the bits] */
+static void mask_events(FILE *f, const uint8_t *bits, int count) {
+    static uint8_t p[6 + MASK_EVENTS / 8];
+    memset(p, 0, sizeof p);
+    p[0] = 0x82;
+    p[4] = (uint8_t)count;
+    p[5] = (uint8_t)(count >> 8);
+    memcpy(p + 6, bits, (size_t)(count + 7) / 8);
+    if (count & 7) p[6 + count / 8] &= (uint8_t)((1 << (count & 7)) - 1);
+    mask_frame(f, p, 6 + (count + 7) / 8);
+}
+
+/* The DIAG commands the logger is to send at its start, into the file [path]. */
+static int mask_texts;                   /* the text traces go into it: what is written comes sooner (xiaomi_slow()) */
+
+static int mask_write_to(const char *path, int all) {
     FILE *f = fopen(path, "w");
     if (!f) return 0;
-    static const uint8_t version[] = { 0 }, build[] = { 0x7C }, texts_off[] = { 0x7D, 5, 0, 0, 0, 0, 0, 0 }, logs_off_[] = { 0x73, 0, 0, 0, 0, 0, 0, 0 };
+    const uint8_t texts[] = { 0x7D, 5, 0, 0, mask_texts ? 0x1F : 0, 0, 0, 0 };
+    static const uint8_t version[] = { 0 }, build[] = { 0x7C }, logs_off_[] = { 0x73, 0, 0, 0, 0, 0, 0, 0 };
     mask_frame(f, version, sizeof version);
     mask_frame(f, build, sizeof build);
-    mask_frame(f, texts_off, sizeof texts_off);
+    mask_frame(f, texts, sizeof texts);
     mask_frame(f, logs_off_, sizeof logs_off_);
     for (int equipment = 0; equipment < 16; equipment++) {
         uint8_t bits[512] = { 0 };
@@ -382,23 +403,25 @@ static int mask_write(const char *name, int all) {
         if (items) mask_logs(f, equipment, bits, items);
     }
     static const uint8_t events_on[] = { 0x60, 1 };
-    static uint8_t events[4 + MASK_EVENTS / 8];
+    static uint8_t events[MASK_EVENTS / 8];
     memset(events, 0, sizeof events);
-    events[0] = 0x82;
     int last = 0;
     for (int id = 0; id < MASK_EVENTS; id++) {
         int wanted = all || in_events(id);
         for (int i = 0; i < N_STANDARD_EVENTS && !wanted; i++) wanted = STANDARD_EVENTS[i] == id;
         if (!wanted) continue;
-        events[4 + (id >> 3)] |= (uint8_t)(1 << (id & 7));
+        events[id >> 3] |= (uint8_t)(1 << (id & 7));
         last = id + 1;
     }
-    events[2] = (uint8_t)last;
-    events[3] = (uint8_t)(last >> 8);
     mask_frame(f, events_on, sizeof events_on);
-    mask_frame(f, events, 4 + (last + 7) / 8);
+    /* A file cannot ask how many events the modem has, and it may refuse a mask for more: shorter ones go first (3000, a
+     * diag-router's answer; 3450, the phones' own masks'), and the last one taken stands. */
+    static const int shorter[] = { 3000, 3450 };
+    for (int i = 0; i < 2; i++) if (shorter[i] < last) mask_events(f, events, shorter[i]);
+    mask_events(f, events, last);
     uint8_t trace_on[TRACE_HEAD + 4 * TRACES];
     mask_frame(f, trace_on, trace_command(trace_on));
+    mark_made(path);
     return fclose(f) == 0;
 }
 
@@ -411,6 +434,14 @@ static void sizes_write(void) {
     if (fd < 0) return;
     if (write(fd, "2\n1", 3) != 3) unlink(path);
     close(fd);
+    mark_made(path);
+}
+
+/* ... into <folder>/Diag_<name>.cfg. */
+static int mask_write(const char *name, int all) {
+    char path[300];
+    snprintf(path, sizeof path, "%s/Diag_%s.cfg", follow_dir, name);
+    return mask_write_to(path, all);
 }
 
 /* A SIM is on a network of the modem's: only then is something traced for certain. */
@@ -438,20 +469,79 @@ static int logger_is_legacy(void) {
     return 0;
 }
 
+/* Puts [legacy_all] in the place of the one mask. */
+static void mask_put(void) {
+    if (!log_xiaomi) { mask_write(MASK_PHONE, legacy_all); return; }
+    for (int i = 0; i < 2; i++) {
+        char path[300];
+        snprintf(path, sizeof path, "%s/Diag.cfg", xiaomi_dirs[i]);
+        if (legacy_all < 0 || !mask_write_to(path, legacy_all)) unlink(path);
+    }
+    mark_line("all", legacy_all == 1 ? "1" : "0");
+}
+
+/* Which of the two masks the run gone on with was begun with; -1: neither. */
+static int mask_marked(void) {
+    char line[500];
+    int all = -1;
+    FILE *f = fopen(mark_path(), "r");
+    while (f && fgets(line, sizeof line, f)) if (!strncmp(line, "all ", 4)) all = line[4] == '1';
+    if (f) fclose(f);
+    return all;
+}
+
+/* A logger started by the dialer's code that brings nothing of the modem on a network: a modem whose DIAG hangs, or a recorder that
+ * hung on its way out, over which init starts no other. Nothing without root ends either. */
+#ifndef DIAL_WAIT_MS
+#define DIAL_WAIT_MS 20000
+#endif
+#define DIAL_WHY "the modem gives its logger nothing, restart the phone"
+static int dial_silent, dial_hung;
+static int64_t dial_since;               /* real ms since when follow_logs stands at */
+static long long dial_logs;
+
+/* A recorder told to end is gone in four seconds. */
+static void dial_watch(void) {
+    static int64_t looked, ends;
+    const int64_t now = real_mono();
+    if (!xiaomi_dialed() || (looked && now - looked < 500)) return;
+    looked = now;
+    if (logger_on() || logger_process() != 1) ends = dial_hung = 0;
+    else if (!ends) ends = now;
+    else if (now - ends > XIAOMI_ENDS_MS) dial_hung = 1;
+}
+
 /* The mask the app needs now, and the logger stopped for it when another is in force. */
 static void mask_turn(void) {
-    if (log_joined || !log_asked) return;
+    if (log_joined || log_watch || mask_theirs || !log_asked) return;
+    if (xiaomi_dialed()) {               /* only the user stops it: until then the mask in force is read on */
+        if (!dial_since || log_phase != LOG_READING || follow_logs != dial_logs || !on_network()) {
+            dial_since = real_mono();
+            dial_logs = follow_logs;
+            dial_silent = 0;
+        } else if (real_mono() - dial_since > DIAL_WAIT_MS) {
+            dial_silent = 1;
+        }
+        const int all = stream_level == 2;
+        mask_change = all != legacy_all && log_phase == LOG_READING;
+        if (all == legacy_all || mask_change) return;
+        legacy_all = all;
+        mask_put();
+        return;
+    }
     if (mask_failed == 2 && log_phase == LOG_STOPPED) {
         log_phase = log_outcome = LOG_FAILED;
         log_asked = INT64_MAX / 2;       /* not by itself any more */
         return;
     }
     if (legacy_logger) {
-        int want_all = stream_level == 2;
         if (mask_change) {
-            if (log_phase == LOG_READING) return;
+            if (log_phase == LOG_READING) {
+                if (log_xiaomi) xiaomi_stop_again();
+                return;
+            }
             mask_change = 0;
-            mask_write(MASK_PHONE, want_all);
+            mask_put();
             log_asked = 0;
             log_start();
             return;
@@ -464,6 +554,7 @@ static void mask_turn(void) {
             logger_broadcast("STOP");
         }
         if (mask_failed == 2) return;
+        const int want_all = mask_failed && log_xiaomi ? -1 : stream_level == 2;
         if (want_all != legacy_all) {
             legacy_all = want_all;
             mask_change = 1;
@@ -498,7 +589,7 @@ static void mask_turn(void) {
 #define PHONE_LOG_MS 20000
 static void phone_log_clear(void) {
     static int64_t at;
-    if (log_joined || real_mono() - at < PHONE_LOG_MS) return;
+    if (log_joined || log_watch || log_xiaomi || !follow_since || real_mono() - at < PHONE_LOG_MS) return;
     at = real_mono();
     char dir[300];
     snprintf(dir, sizeof dir, "%s/ap_silentlog", follow_root);
@@ -555,10 +646,10 @@ static int say_log_stats(int fd, const char *line) {
     }
     char why[sizeof log_why];
     int k = 0;
-    for (const char *c = log_why; *c; c++) if (*c != '"' && *c != '\\') why[k++] = *c;
+    for (const char *c = dial_silent || dial_hung ? DIAL_WHY : log_why; *c; c++) if (*c != '"' && *c != '\\') why[k++] = *c;
     why[k] = 0;
-    n += snprintf(text + n, sizeof text - (size_t)n, ",\"log\":\"%s\",\"why\":\"%s\",\"joined\":%s,\"own\":%s,\"rate\":%.0f,\"behind\":%lld,\"lag\":[%lld,%lld],\"clock\":%lld,\"now\":%lld}\n",
-                  mask_change && log_phase != LOG_READING ? LOG_WORDS[LOG_STARTING] : log_word(), why, log_joined ? "true" : "false",
+    n += snprintf(text + n, sizeof text - (size_t)n, ",\"log\":\"%s\",\"why\":\"%s\",\"joined\":%s,\"redial\":%s,\"own\":%s,\"rate\":%.0f,\"behind\":%lld,\"lag\":[%lld,%lld],\"clock\":%lld,\"now\":%lld}\n",
+                  dial_silent || dial_hung ? LOG_WORDS[LOG_FAILED] : mask_change && log_phase != LOG_READING ? LOG_WORDS[LOG_STARTING] : log_word(), why, log_joined ? "true" : "false", xiaomi_dialed() && mask_change ? "true" : "false",
                   !log_joined && !mask_failed ? "true" : "false", follow_rate, (long long)(real_mono() - log_mono), (long long)lag_least, (long long)lag_most, (long long)clock_late, (long long)(log_mono + log_wall));
     if (!slot) {                         /* the first of a round */
         lag_least = -1;
@@ -583,6 +674,41 @@ static int log_answer(int fd, const char *line) {
     return say(fd, "{\"ok\":false,\"error\":\"not without root\"}\n");
 }
 
+/* The masks and the sizes, before the logger's start. */
+static void log_set_up(void) {
+    if (log_xiaomi) {
+        mkdir(XIAOMI_ABOVE, 0770);
+        mask_theirs = 0;
+        for (int i = 0; i < 2; i++) {
+            char path[300];
+            mkdir(xiaomi_dirs[i], 0770);
+            snprintf(path, sizeof path, "%s/Diag.cfg", xiaomi_dirs[i]);
+            mask_theirs |= !access(path, F_OK);
+        }
+        legacy_logger = 1;
+        legacy_all = 0;
+        if (log_taken) {                 /* the mask is of the helper before, and in force */
+            legacy_all = mask_marked();
+            mask_theirs = legacy_all < 0;
+        }
+        mask_texts = xiaomi_slow();
+        if (!log_taken && !mask_theirs) mask_put();
+        return;
+    }
+    mkdir(follow_root, 0770);
+    mkdir(follow_dir, 0770);
+    legacy_logger = logger_is_legacy();
+    if (legacy_logger) {
+        mask_name = MASK_PHONE;
+        legacy_all = 0;
+        if (!mask_write(MASK_PHONE, 0)) mask_failed = 1;
+    } else if (!mask_write(MASK_OWN, 0) || !mask_write(MASK_ALL, 1)) {
+        mask_failed = 1;
+        mask_name = MASK_PHONE;
+    }
+    sizes_write();
+}
+
 static int log_main(void) {
     /* Whatever a child prints must not get among the answers. */
     int in = fcntl(0, F_DUPFD_CLOEXEC, 3), out = fcntl(1, F_DUPFD_CLOEXEC, 3), null = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -593,12 +719,8 @@ static int log_main(void) {
     follow_buf = malloc(FOLLOW_BUF);
     if (!follow_buf) return 3;
     snprintf(follow_root, sizeof follow_root, "%s", follow_dir);
-    char *slash = strrchr(follow_root, '/');
+    char *slash = log_xiaomi ? NULL : strrchr(follow_root, '/');   /* Xiaomi's folder has others' beside it */
     if (slash && slash != follow_root) *slash = 0;
-    struct stat st;
-    log_folder_was = stat(follow_root, &st) == 0;
-    log_joined = logger_records();
-    follow_since = time(NULL);
 #ifdef __linux__
     follow_events = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
 #endif
@@ -609,22 +731,7 @@ static int log_main(void) {
     lib_route = "none";
     modem_up.on = 1;
     follow_fresh();
-    if (!log_joined) {
-        start_guard(follow_since);
-        mkdir(follow_root, 0770);
-        mkdir(follow_dir, 0770);
-        legacy_logger = logger_is_legacy();
-        if (legacy_logger) {
-            mask_name = MASK_PHONE;
-            legacy_all = 0;
-            if (!mask_write(MASK_PHONE, 0)) mask_failed = 1;
-        } else if (!mask_write(MASK_OWN, 0) || !mask_write(MASK_ALL, 1)) {
-            mask_failed = 1;
-            mask_name = MASK_PHONE;
-        }
-        sizes_write();
-    }
-    log_start();
+    log_open();
     static char line[4096];
     int len = 0, over = 0;
     int64_t last_request = real_mono();
@@ -636,6 +743,7 @@ static int log_main(void) {
         while (log_turn()) { }
         clock_on();
         mask_turn();
+        dial_watch();
         phone_log_clear();
         stream_idle(now_ms());
         if (ready <= 0 || !pf[0].revents) continue;
@@ -663,10 +771,18 @@ static int log_main(void) {
 #ifndef EFIRA_TEST
 int main(int argc, char **argv) {
     const char *folder = helper_option(argc, argv, "-follow");
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-watch")) log_watch = 1;
+        if (!strcmp(argv[i], "-xiaomi")) log_xiaomi = 1;
+        if (!strcmp(argv[i], "-catchlog")) xiaomi_way = XIAOMI_CATCHLOG;
+        if (!strcmp(argv[i], "-dial")) xiaomi_way = XIAOMI_DIAL;
+    }
+    if (log_xiaomi) folder = xiaomi_dirs[0];
     if (!folder) {
-        fprintf(stderr, "usage: %s -follow <folder>\n", argv[0]);
+        fprintf(stderr, "usage: %s -follow <folder> [-watch [-gone <component>]] | -xiaomi [-catchlog | -dial]\n", argv[0]);
         return 2;
     }
+    if (log_watch) log_gone_to = helper_option(argc, argv, "-gone");
     signal(SIGPIPE, SIG_IGN);
     struct sigaction on_end;
     memset(&on_end, 0, sizeof on_end);

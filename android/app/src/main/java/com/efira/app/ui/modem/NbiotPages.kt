@@ -20,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.efira.app.core.Lengths
 import com.efira.app.modem.AHEAD_MS
 import com.efira.app.modem.HISTORY_MS
 import com.efira.app.modem.LatLon
@@ -322,10 +323,12 @@ private fun SatelliteCard(satellite: ServingSatellite, band: Int?, mhz: Double?,
 }
 
 private fun nbYesNo(value: Boolean): String = if (value) "Yes" else "No"
-private fun nbKilometres(metres: Double): String = String.format(Locale.US, "%,.0f km", metres / 1000).replace(',', ' ')
+private fun nbKilometres(metres: Double): String = nbFar(metres, "%,.0f")
+private fun nbFar(metres: Double, format: String): String =
+    (if (Lengths.imperial) String.format(Locale.US, "$format mi", Lengths.feet(metres) / 5_280) else String.format(Locale.US, "$format km", metres / 1000)).replace(',', ' ')
 
 /** A way that changes as one looks: "38 846.2 km". */
-private fun nbWay(metres: Double): String = String.format(Locale.US, "%,.1f km", metres / 1000).replace(',', ' ')
+private fun nbWay(metres: Double): String = nbFar(metres, "%,.1f")
 private fun nbWholeDegrees(value: Double): String = "${value.roundToInt()}°".replace('-', '−')
 private fun nbSigned(value: Int): String = String.format(Locale.US, "%+d", value).replace('-', '−').replace("+0", "0")
 private fun nbSigned(value: Double): String = String.format(Locale.US, "%+.1f", value).replace('-', '−')

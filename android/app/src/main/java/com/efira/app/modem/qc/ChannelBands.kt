@@ -57,8 +57,17 @@ fun satelliteBandForEarfcn(earfcn: Int): Int? = SATELLITE_CHANNELS.of(earfcn)?.b
 /** The centre frequency of a downlink EARFCN, in MHz. */
 fun lteDownlinkMhz(earfcn: Int): Double? = (lteChannels(earfcn) ?: SATELLITE_CHANNELS.of(earfcn))?.let { it.firstMhz + (earfcn - it.first) / 10.0 }
 
+/** Whether two downlink EARFCNs are one carrier: overlapping bands number it each in their own range. */
+fun sameLteCarrier(a: Int, b: Int): Boolean =
+    a == b || lteDownlinkMhz(a)?.let { mhz -> lteDownlinkMhz(b)?.let { kotlin.math.abs(it - mhz) < 0.05 } } == true
+
 /** Every LTE band in the table, in numeric order. */
 val LTE_BANDS: List<Int> = LTE_CHANNELS.map { it.band }
+
+private val LTE_TDD_BANDS = 33..53
+
+/** Whether a downlink EARFCN is of a band without a paired uplink (TS 36.101, table 5.5-1). */
+fun isLteTdd(earfcn: Int): Boolean = lteBandForEarfcn(earfcn).let { it != null && it in LTE_TDD_BANDS }
 
 /**
  * How far below its downlink a paired band's uplink lies, in 0.1 MHz (above when negative); 0 for TDD. Bands missing
@@ -69,7 +78,7 @@ private val LTE_DUPLEX = mapOf(
     12 to 300, 13 to -310, 14 to -300, 17 to 300, 18 to 450, 19 to 450, 20 to -410, 21 to 480, 22 to 1000, 23 to 1800,
     24 to -1015, 25 to 800, 26 to 450, 27 to 450, 28 to 550, 30 to 450, 31 to 100, 65 to 1900, 66 to 4000, 68 to 550,
     70 to 3000, 71 to -460, 72 to 100, 73 to 100, 74 to 480, 85 to 300, 87 to 100, 88 to 100, 103 to -300, 106 to 390,
-) + (33..53).associateWith { 0 }
+) + LTE_TDD_BANDS.associateWith { 0 }
 
 /** Paired bands' uplink channels (TS 36.101, table 5.7.3-1). */
 private val LTE_UPLINK_CHANNELS = mapOf(
@@ -114,15 +123,23 @@ fun lteBandsForEarfcn(earfcn: Int): List<Int> {
 
 // ── WCDMA and GSM ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Bands' general downlink channels (TS 25.101, table 5.2), without the few additional channels some bands have. */
+/** Bands' general downlink channels (TS 25.101, table 5.2). */
 private val WCDMA_CHANNELS = listOf(
     1 to 10562..10838, 2 to 9662..9938, 3 to 1162..1513, 4 to 1537..1738, 5 to 4357..4458, 7 to 2237..2563, 8 to 2937..3088,
     9 to 9237..9387, 10 to 3112..3388, 11 to 3712..3787, 12 to 3842..3903, 13 to 4017..4043, 14 to 4117..4143,
     19 to 712..763, 20 to 4512..4638, 21 to 862..912, 22 to 4662..5038, 25 to 5112..5413, 26 to 5762..5913,
 )
 
-/** The band of a downlink UARFCN; null outside the general channels. Band 6 lies within band 5 and reads as 5. */
-fun wcdmaBandForUarfcn(uarfcn: Int): Int? = WCDMA_CHANNELS.firstOrNull { uarfcn in it.second }?.first
+/** Additional downlink channels, 100 kHz off the general raster (TS 25.101, table 5.2). Band 6's two are band 5's too. */
+private val WCDMA_ADDITIONAL = mapOf(
+    2 to (412..687 step 25), 4 to (1887..2087 step 25), 5 to listOf(1007, 1012, 1032, 1037, 1062, 1087), 7 to (2587..2912 step 25),
+    10 to (3412..3687 step 25), 12 to listOf(3932, 3957, 3962, 3987, 3992), 13 to listOf(4067, 4092), 14 to listOf(4167, 4192),
+    19 to listOf(787, 812, 837), 25 to (6292..6592 step 25),
+    26 to listOf(5937, 5962, 5987, 5992, 6012, 6017, 6037, 6042, 6062, 6067, 6087),
+).flatMap { (band, channels) -> channels.map { it to band } }.toMap()
+
+/** The band of a downlink UARFCN, general or additional; null for other numbers. Band 6 lies within band 5 and reads as 5. */
+fun wcdmaBandForUarfcn(uarfcn: Int): Int? = WCDMA_CHANNELS.firstOrNull { uarfcn in it.second }?.first ?: WCDMA_ADDITIONAL[uarfcn]
 
 /** Offset of each band's general downlink channels: UARFCN = 5 × (MHz − offset) (TS 25.101, table 5.2). */
 private val WCDMA_DOWNLINK_OFFSETS = mapOf(
@@ -130,24 +147,32 @@ private val WCDMA_DOWNLINK_OFFSETS = mapOf(
     12 to -37.0, 13 to -55.0, 14 to -63.0, 19 to 735.0, 20 to -109.0, 21 to 1326.0, 22 to 2580.0, 25 to 910.0, 26 to -291.0,
 )
 
+/** The same for the additional channels (TS 25.101, table 5.1A). */
+private val WCDMA_ADDITIONAL_OFFSETS = mapOf(
+    2 to 1850.1, 4 to 1735.1, 5 to 670.1, 7 to 2105.1, 10 to 1430.1, 12 to -54.9, 13 to -64.9, 14 to -72.9, 19 to 720.1, 25 to 674.1,
+    26 to -325.9,
+)
+
 /**
  * The downlink UARFCN of a 3G carrier at [mhz], from the first band whose general channels hold it; null if none.
- * Overlapping bands number it differently (1 and 4, 2 and 25…); the first one wins.
+ * Overlapping bands number it differently (1 and 4, 2 and 25…); the first one wins. Never an additional channel: the
+ * midpoint of two DC-HSDPA carriers can fall on one.
  */
 fun wcdmaUarfcnForMhz(mhz: Double): Int? = WCDMA_CHANNELS.firstNotNullOfOrNull { (band, channels) ->
     WCDMA_DOWNLINK_OFFSETS[band]?.let { Math.round(5 * (mhz - it)).toInt() }?.takeIf { it in channels }
 }
 
-/** The downlink frequency of a general downlink UARFCN, MHz; null for other channels. */
-fun wcdmaDownlinkMhz(uarfcn: Int): Double? = wcdmaBandForUarfcn(uarfcn)?.let { WCDMA_DOWNLINK_OFFSETS[it] }?.let { it + uarfcn / 5.0 }
+/** The downlink frequency of a downlink UARFCN, MHz; null for a number of no band. */
+fun wcdmaDownlinkMhz(uarfcn: Int): Double? =
+    (WCDMA_ADDITIONAL[uarfcn]?.let { WCDMA_ADDITIONAL_OFFSETS[it] } ?: wcdmaBandForUarfcn(uarfcn)?.let { WCDMA_DOWNLINK_OFFSETS[it] })?.let { it + uarfcn / 5.0 }
 
-/** Offset between each band's general downlink and uplink channel numbers (TS 25.101, tables 5.1 and 5.2). */
+/** Offset between each band's downlink and uplink channel numbers, general and additional (TS 25.101, table 5.2). */
 private val WCDMA_DUPLEX = mapOf(
     1 to 950, 2 to 400, 3 to 225, 4 to 225, 5 to 225, 7 to 225, 8 to 225, 9 to 475, 10 to 225, 11 to 225, 12 to 225, 13 to 225,
     14 to 225, 19 to 400, 20 to 225, 21 to 400, 22 to 225, 25 to 225, 26 to 225,
 )
 
-/** The uplink UARFCN paired with a general downlink one; null for other channels. */
+/** The uplink UARFCN paired with a downlink one; null for a number of no band. */
 fun wcdmaUplinkForDownlink(downlink: Int): Int? = wcdmaBandForUarfcn(downlink)?.let { WCDMA_DUPLEX[it] }?.let { downlink - it }
 
 /** The downlink UARFCN paired with a general uplink one; null for other channels. */
@@ -155,9 +180,10 @@ fun wcdmaDownlinkForUplink(uplink: Int): Int? = WCDMA_CHANNELS.firstNotNullOfOrN
     WCDMA_DUPLEX[band]?.let { uplink + it }?.takeIf { it in channels }
 }
 
-/** Every band whose general downlink channels hold a UARFCN (band 6 alongside band 5, which contains it). */
+/** Every band whose downlink channels hold a UARFCN (band 6 alongside band 5, which contains it). */
 fun wcdmaBandsForUarfcn(uarfcn: Int): List<Int> =
-    WCDMA_CHANNELS.filter { uarfcn in it.second }.map { it.first } + listOfNotNull(6.takeIf { uarfcn in 4387..4413 })
+    WCDMA_CHANNELS.filter { uarfcn in it.second }.map { it.first } + listOfNotNull(WCDMA_ADDITIONAL[uarfcn]) +
+        listOfNotNull(6.takeIf { uarfcn in 4387..4413 || uarfcn == 1037 || uarfcn == 1062 })
 
 /**
  * The GSM band of an ARFCN: 850, 900 or 1800. Channels 512–810 exist in both 1800 and 1900 MHz and the number alone

@@ -256,6 +256,36 @@ class ShellTextTest {
     }
 
     @Test
+    fun aCarrierOfZerosIsTheOnlyNrCellListedEvenAsANeighbour() {
+        val blank = listOf(ShellCarrier(true, Rat.LTE, 215, 6350, null, 10_000), ShellCarrier(false, Rat.NR, null, null, null, null))
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 215, arfcn = 6350, band = 20, rsrp = -73.0)
+        val listed = RadioCell(Rat.NR, CellRole.NEIGHBOUR, arfcn = 649_920, band = 78)
+        val merged = sim(serving, listed).withCarriers(blank)
+        assertEquals(NetworkMode.NR_NSA, merged.mode)
+        assertEquals(listOf(listed.copy(role = CellRole.SECONDARY)), merged.secondary)
+        assertTrue(merged.neighbours.isEmpty())
+        // Of two nothing tells which.
+        val other = listed.copy(arfcn = 641_760)
+        val two = sim(serving, listed, other).withCarriers(blank)
+        assertEquals(listOf(RadioCell(Rat.NR, CellRole.SECONDARY)), two.secondary)
+        assertEquals(listOf(listed, other), two.neighbours)
+    }
+
+    @Test
+    fun anScellOnTheServingCellsChannelHasNoneOfItsOwn() {
+        // B7 3175 aggregates B3 1575 and B1 225, and the radio gives both the channel 3175.
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 332, arfcn = 3175, band = 7, bandwidthKhz = 15_000, rsrp = -96.0)
+        val b3 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 326, arfcn = 1575, band = 3, rsrp = -87.0)
+        val carriers = listOf(332, 326, 419).mapIndexed { index, pci -> ShellCarrier(index == 0, Rat.LTE, pci, 3175, null, 15_000) }
+        val merged = sim(serving, b3).withCarriers(carriers)
+        assertEquals(serving, merged.primary)
+        assertEquals(
+            listOf(b3.copy(role = CellRole.SECONDARY, bandwidthKhz = 15_000), RadioCell(Rat.LTE, CellRole.SECONDARY, pci = 419, bandwidthKhz = 15_000)),
+            merged.secondary,
+        )
+    }
+
+    @Test
     fun levelsWithoutACellAreTheOnlyNrCarriers() {
         val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 154, arfcn = 100, band = 1, rsrp = -98.0)
         val levels = RadioCell(Rat.NR, CellRole.SECONDARY, rsrp = -97.0, sinr = 2.0)
@@ -322,6 +352,96 @@ class ShellTextTest {
         // A list without its own aggregated LTE cells (Snapdragon 750G): the radio's carriers define the aggregation.
         val bare = sim(serving, heard, mode = NetworkMode.LTE).withCarriers(listOf(ShellCarrier(true, Rat.LTE, 429, 1300, 3, 20_000), ShellCarrier(false, Rat.LTE, 386, 1444, 3, 10_000)))
         assertEquals(listOf(heard.copy(role = CellRole.SECONDARY, band = 3, bandwidthKhz = 10_000)), bare.secondary)
+    }
+
+    /** Five carriers of one site, all PCI 217: the serving B7 and, by level, the three of the others Android hears. */
+    private val oneSite = sim(
+        RadioCell(Rat.LTE, CellRole.PRIMARY, mcc = "262", mnc = "03", pci = 217, arfcn = 3150, band = 7, bandwidthKhz = 20_000, rsrp = -95.0),
+        RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 217, arfcn = 1801, band = 3, rsrp = -84.0),
+        RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 31, arfcn = 9360, band = 28, rsrp = -85.0),
+        RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 217, arfcn = 9360, band = 28, rsrp = -86.0),
+        RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 217, arfcn = 500, band = 1, rsrp = -97.0),
+    )
+
+    /** The same as a Snapdragon's radio lists them: no channel and no band. */
+    private val unnamed = RegistryDump.carriers(
+        listOf(20_000, 10_000, 20_000, 20_000, 10_000).withIndex().joinToString(", ", "[", "]") { (index, khz) ->
+            "{mConnectionStatus=${if (index == 0) "PrimaryServing" else "SecondaryServing"},mCellBandwidthDownlinkKhz=$khz,mCellBandwidthUplinkKhz=0,mNetworkType=LTE_CA," +
+                "mFrequencyRange=UNKNOWN,mDownlinkChannelNumber=0,mUplinkChannelNumber=0,mContextIds=[0],mPhysicalCellId=217,mBand=0,mDownlinkFrequency=0,mUplinkFrequency=0}"
+        },
+    )
+
+    private fun widths(sim: SimRadio) = sim.secondary.map { it.band to it.bandwidthKhz }
+
+    @Test
+    fun widthsOfCarriersNothingTellsApartAreNotGuessed() {
+        val merged = oneSite.withCarriers(unnamed)
+        assertEquals(20_000, merged.primary!!.bandwidthKhz)
+        assertEquals(listOf(3 to null, 28 to null, 1 to null, null to null), widths(merged))
+        assertEquals(listOf(31), merged.neighbours.map { it.pci })
+    }
+
+    @Test
+    fun widthsLearntWhileServingTellTheCarriersApart() {
+        // Served on B3 and B1 before: both 20 MHz, so what is left is 10 MHz for B28 and for the carrier without a cell.
+        val learnt = LteWidths()
+        fun serve(earfcn: Int, khz: Int?, at: Long, slot: Int = 0) =
+            learnt.note(SimRadio(1, slot, "Test", NetworkMode.LTE, listOf(RadioCell(Rat.LTE, CellRole.PRIMARY, mcc = "262", mnc = "03", pci = 217, arfcn = earfcn, bandwidthKhz = khz))), at)
+        serve(1801, 20_000, 0)
+        serve(1801, 20_000, 3_000)
+        serve(500, 20_000, 4_500)
+        serve(500, 20_000, 7_500)
+        val merged = oneSite.withCarriers(unnamed) { learnt.of(oneSite, it) }
+        assertEquals(listOf(3 to 20_000, 28 to 10_000, 1 to 20_000, null to 10_000), widths(merged))
+        // One width left over for two cells is still no guess.
+        val b3 = LteWidths().also { one -> listOf(0L, 3_000L).forEach { one.note(sim(oneSite.primary!!.copy(arfcn = 1801)), it) } }
+        assertEquals(listOf(3 to 20_000, 28 to null, 1 to null, null to null), widths(oneSite.withCarriers(unnamed) { b3.of(oneSite, it) }))
+        // The previous cell's width, given for one reading after a handover, is not the channel's.
+        serve(9360, 20_000, 9_000)
+        serve(9360, 10_000, 10_500)
+        val b28 = oneSite.cells.first { it.arfcn == 9360 }
+        assertNull(learnt.of(oneSite, b28))
+        serve(9360, 10_000, 13_500)
+        assertEquals(10_000, learnt.of(oneSite, b28))
+        // Another operator's channel is another carrier.
+        assertNull(learnt.of(sim(oneSite.primary!!.copy(mnc = "01")), b28))
+    }
+
+    @Test
+    fun aCellOfAnotherWidthIsNotTheCarrier() {
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 217, arfcn = 3150, band = 7)
+        val b3 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 217, arfcn = 1801, band = 3, rsrp = -84.0)
+        val b28 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 217, arfcn = 9360, band = 28, rsrp = -86.0)
+        val carriers = listOf(ShellCarrier(true, Rat.LTE, 217, null, null, 20_000), ShellCarrier(false, Rat.LTE, 217, null, null, 10_000))
+        val known: (RadioCell) -> Int? = { if (it.band == 3) 20_000 else null }
+        assertEquals(listOf(28 to 10_000), widths(sim(serving, b3, b28).withCarriers(carriers, known)))
+        // Its own cell not heard: the carrier as the radio describes it.
+        val alone = sim(serving, b3).withCarriers(carriers, known)
+        assertEquals(listOf(RadioCell(Rat.LTE, CellRole.SECONDARY, pci = 217, bandwidthKhz = 10_000)), alone.secondary)
+        assertEquals(listOf(b3), alone.neighbours)
+    }
+
+    @Test
+    fun equalWidthsNeedNoTellingApart() {
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 143, arfcn = 1300, band = 3)
+        val b1 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 143, arfcn = 300, band = 1, rsrp = -90.0)
+        val carriers = List(3) { ShellCarrier(it == 0, Rat.LTE, 143, null, null, 15_000) }
+        assertEquals(listOf(1 to 15_000, null to 15_000), widths(sim(serving, b1).withCarriers(carriers)))
+    }
+
+    @Test
+    fun aCarrierNamedByItsBandAloneIsTheCellOfThatBand() {
+        // Galaxy S26 Ultra: the radio gives the band and no channel.
+        val carriers = RegistryDump.carriers(
+            listOf(Triple(438, 7, 20_000), Triple(256, 3, 20_000), Triple(256, 1, 15_000)).withIndex().joinToString(", ", "[", "]") { (index, carrier) ->
+                "{mConnectionStatus=${if (index == 0) "PrimaryServing" else "SecondaryServing"},mCellBandwidthDownlinkKhz=${carrier.third},mNetworkType=LTE_CA," +
+                    "mDownlinkChannelNumber=0,mPhysicalCellId=${carrier.first},mBand=${carrier.second}}"
+            },
+        )
+        val serving = RadioCell(Rat.LTE, CellRole.PRIMARY, pci = 438, arfcn = 3048, band = 7)
+        val b1 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 256, arfcn = 375, band = 1, rsrp = -80.0)
+        val b3 = RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 256, arfcn = 1602, band = 3, rsrp = -90.0)
+        assertEquals(setOf(3 to 20_000, 1 to 15_000), widths(sim(serving, b1, b3).withCarriers(carriers)).toSet())
     }
 
     // ── The radio interface's log ───────────────────────────────────────
@@ -557,6 +677,9 @@ class ShellTextTest {
         assertEquals(90_000 to null, RegistryDump.capacity("[{mType=0, mDownlinkCapacityKbps=50000, mUplinkCapacityKbps=7000}, {mType=2, mDownlinkCapacityKbps=90000, mUplinkCapacityKbps=-1}]"))
         assertNull(RegistryDump.capacity("[]"))
         assertNull(RegistryDump.capacity("[{mType=2, mDownlinkCapacityKbps=-1, mUplinkCapacityKbps=-1}]"))
+        // The largest number stands for none too.
+        assertNull(RegistryDump.capacity("[{mType=0, mDownlinkCapacityKbps=2147483647, mUplinkCapacityKbps=2147483647}, {mType=1, mDownlinkCapacityKbps=-1, mUplinkCapacityKbps=-1}]"))
+        assertEquals(21_320 to null, RegistryDump.capacity("[{mType=2, mDownlinkCapacityKbps=21320, mUplinkCapacityKbps=2147483647}]"))
         val phones = RegistryDump.parse("Phone Id=0\n  mLinkCapacityEstimateList=[{mType=2, mDownlinkCapacityKbps=21320, mUplinkCapacityKbps=13}]\nPhone Id=1\n  mLinkCapacityEstimateList=[]")
         assertEquals(21_320 to 13, phones.getValue(0).capacity)
         assertNull(phones.getValue(1).capacity)
@@ -660,6 +783,21 @@ class ShellTextTest {
     }
 
     @Test
+    fun aVoiceBearersRateGivenInBits() {
+        fun flow(qci: Int, max: Int, guaranteed: Int) = DataCallQos.parse(
+            "[SetupDataCallResult{cause: NONE, cid: 2, defaultQos: Qos.nr(NrQos{fiveQi: 5, downlink: QosBandwidth{maxBitrateKbps: 0, guaranteedBitrateKbps: 0}}), " +
+                "qosSessions: [QosSession{qosSessionId: 7, qos: Qos.nr(NrQos{fiveQi: $qci, downlink: QosBandwidth{maxBitrateKbps: $max, guaranteedBitrateKbps: $guaranteed}, " +
+                "uplink: QosBandwidth{maxBitrateKbps: $max, guaranteedBitrateKbps: $guaranteed}, qfi: 0, averagingWindowMs: 0})}]}]",
+        ).single().flows.single().let { listOf(it.maxDownKbps, it.guaranteedDownKbps, it.maxUpKbps, it.guaranteedUpKbps) }
+        // A VoNR call with EVS 24.4: the voice, and the signalling beside it, which has no guaranteed rate.
+        assertEquals(listOf(null, 53, null, 53), flow(1, 0, 53_000))
+        assertEquals(listOf(null, null, null, null), flow(5, 0, 8))
+        // In kbps as named; and a video's rate may be that high.
+        assertEquals(listOf(64, 41, 64, 41), flow(1, 64, 41))
+        assertEquals(listOf(null, 2_000, null, 2_000), flow(2, 0, 2_000))
+    }
+
+    @Test
     fun theQualityOfServiceOfEachDataCall() {
         val calls = DataCallQos.parse(
             "[DataCallResponse: { cause=NONE retry=-1 cid=1 linkStatus=2 protocolType=2 ifname=rmnet1 addresses=[192.0.2.7/29] dnses=[] gateways=[] pcscf=[] mtu=1410 mtuV4=1410 mtuV6=1410 " +
@@ -686,6 +824,69 @@ class ShellTextTest {
         assertEquals(emptyList<Any>(), DataCallQos.parse("cid = 1 reason = 1"))
     }
 
+    private fun call(cid: Int, iface: String, qci: Int) =
+        "DataCallResponse: { cause=NONE(0x0) retry=-1 cid=$cid linkStatus=2 protocolType=1 ifname=$iface addresses=[] defaultQos=EpsQos { qosClassId=$qci downlink=Bandwidth { maxBitrateKbps=0 guaranteedBitrateKbps=0}} qosBearerSessions=[]}"
+
+    private fun told(name: String, phone: Int, vararg calls: String) =
+        RadioLog.parse("1798189924.986  4402  5357 D RILJ    : [UNSL]< $name ${if (name == DataCallQos.LIST) calls.joinToString(", ", "[", "]") else calls.single()} [PHONE$phone]")!!
+
+    private fun link(id: Int, iface: String) = com.efira.app.modem.DataLink(id, "CONNECTED", "internet", null, iface = iface)
+
+    @Test
+    fun aCallMadeBeforeTheLogIsFollowedHasItsClass() {
+        val qos = CallQos()
+        qos.anew()
+        assertNull(qos.named(0, link(403, "ccmni3")).qci)
+        qos.past(listOf(told(DataCallQos.LIST, 0, call(302, "ccmni2", 5)), told("SETUP_DATA_CALL", 0, call(403, "ccmni3", 9)), told(DataCallQos.LIST, 1, call(1, "ccmni9", 6))))
+        assertEquals(listOf("9", "5"), listOf(link(403, "ccmni3"), link(302, "ccmni2")).map { qos.named(0, it).qci })
+        assertEquals(false, qos.named(0, link(403, "ccmni3")).nrQos)
+        // Each SIM has its own; a registry without ids tells the call by its interface.
+        assertNull(qos.named(1, link(403, "ccmni3")).qci)
+        assertEquals("9", qos.named(0, link(-1, "ccmni3")).qci)
+        assertNull(qos.named(0, link(-1, "ccmni7")).qci)
+        // A connection over Wi-Fi may have the same id.
+        assertNull(qos.named(0, link(403, "ipsec1")).qci)
+        // What the registry names itself stays.
+        assertEquals("8", qos.named(0, link(403, "ccmni3").copy(qci = "8", nrQos = false)).qci)
+    }
+
+    @Test
+    fun anInterfaceWrittenTogetherWithItsAddresses() {
+        // Xiaomi's text: "ifname=ccmni319x.x.x.x/32,200x:db8x::x/64] dnses=[…".
+        fun joined(cid: Int, text: String, qci: Int) = call(cid, "ccmni0", qci).replace("ifname=ccmni0 addresses=[]", "ifname=$text]")
+        val qos = CallQos()
+        qos.anew()
+        qos.past(listOf(told(DataCallQos.LIST, 0, joined(5, "ccmni319x.x.x.x/32,200x:dbx::x/64", 9), joined(6, "ccmni200x:dbx:x::1x/64", 5))))
+        assertEquals("9", qos.named(0, link(-1, "ccmni3").copy(ipv4 = "192.0.2.7")).qci)
+        assertEquals("5", qos.named(0, link(-1, "ccmni").copy(ipv6 = "2001:db8:1::10")).qci)
+        // Another address, or an interface whose name only begins the same: not told without an id, no objection with one.
+        assertNull(qos.named(0, link(-1, "ccmni3").copy(ipv4 = "198.51.100.7")).qci)
+        assertNull(qos.named(0, link(-1, "ccmni31").copy(ipv4 = "192.0.2.7")).qci)
+        assertNull(qos.named(0, link(-1, "ccmni3")).qci)
+        assertEquals("9", qos.named(0, link(5, "ccmni3")).qci)
+        assertNull(qos.named(0, link(5, "ipsec1")).qci)
+    }
+
+    @Test
+    fun whatCameWhileThePastWasReadHolds() {
+        val qos = CallQos()
+        qos.anew()
+        // The interface goes to a new call, heard live; the past, read meanwhile, ends before it.
+        qos.on(told("SETUP_DATA_CALL", 0, call(5, "ccmni0", 7)))
+        qos.past(listOf(told(DataCallQos.LIST, 0, call(4, "ccmni0", 9), call(3, "ccmni1", 5))))
+        assertEquals(listOf("7", "5"), listOf(link(-1, "ccmni0"), link(-1, "ccmni1")).map { qos.named(0, it).qci })
+        // Heard twice, in the past and live, is the same.
+        qos.anew()
+        val list = told(DataCallQos.LIST, 0, call(6, "ccmni0", 8))
+        qos.on(list)
+        qos.past(listOf(told("SETUP_DATA_CALL", 0, call(5, "ccmni0", 7)), list))
+        assertEquals(listOf("8", null), listOf(link(-1, "ccmni0"), link(-1, "ccmni1")).map { qos.named(0, it).qci })
+        // A past that could not be read takes nothing away.
+        qos.anew()
+        qos.past(emptyList())
+        assertEquals("8", qos.named(0, link(6, "ccmni0")).qci)
+    }
+
     // ── Into the log and back ───────────────────────────────────────────
 
     @Test
@@ -702,9 +903,9 @@ class ShellTextTest {
         assertEquals(listOf(sa), (QcDecode.log(ShellLogs.links(4, 6_000, 1, listOf(sa))) as ShellLinks).links)
         // The processor keeps each SIM's newest and reports it once.
         val processor = com.efira.app.modem.ModemProcessor(com.efira.app.modem.asn1.MessageDecoder { throw java.io.IOException() })
-        val changes = processor.onLogs(listOfNotNull(QcDecode.log(ShellLogs.stats(4, 7_000, 1, stats)), QcDecode.log(ShellLogs.stats(5, 7_000, 2, bare))))
+        val changes = processor.onLogs(listOfNotNull(QcDecode.log(ShellLogs.stats(4, 7_000, 1, stats)), QcDecode.log(ShellLogs.stats(5, 7_000, 2, bare)))).single()
         assertEquals(mapOf(0 to stats, 1 to bare), changes.shell)
-        assertNull(processor.onLogs(listOfNotNull(QcDecode.log(ShellLogs.event(6, 8_000, 1, "NITZ", null)))).shell)
+        assertNull(processor.onLogs(listOfNotNull(QcDecode.log(ShellLogs.event(6, 8_000, 1, "NITZ", null)))).single().shell)
     }
 
     @Test

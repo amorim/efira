@@ -39,7 +39,10 @@ class GsmCellSelection(
     val temporaryOffsetDb: Int? = null,
     /** PENALTY_TIME code (0–31): (code + 1) × 20 s; 31 = the offset is subtracted with no temporary one. */
     val penaltyTime: Int? = null,
-)
+) {
+    /** [t3212] as the decoders write a timer. */
+    val periodicUpdate: String get() = if (t3212 == 0) "deactivated" else "${t3212 * 6} min"
+}
 
 /** SI 13's GPRS cell options (TS 44.060 §12.24) and routing area. */
 class GsmGprsOptions(

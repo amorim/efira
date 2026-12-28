@@ -185,6 +185,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+                // After the launch animation: the dialer in the middle of it would have it end over the page once more.
+                if (!splashUp && !held) com.efira.app.ui.modem.DialOnOpening(app.services.modem)
                 if ((splashUp || held) && (!systemTilde || tildeFallback)) {
                     val caption = (status as? UpdateStatus.Installing)?.takeIf { held }?.let { getString(R.string.update_installing_at_launch, it.release.label) }
                     key(splashRound) {

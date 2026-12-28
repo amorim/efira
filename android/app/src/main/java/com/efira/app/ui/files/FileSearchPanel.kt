@@ -57,6 +57,7 @@ import com.efira.app.core.CellTech
 import com.efira.app.core.FileCell
 import com.efira.app.core.FileFound
 import com.efira.app.core.FileSearchResult
+import com.efira.app.core.Lengths
 import com.efira.app.modem.LatLon
 import com.efira.app.ui.components.GlassBox
 import com.efira.app.ui.components.AppIcon
@@ -303,6 +304,7 @@ internal fun nodeTitle(tech: CellTech): String = when (tech) {
 
 @Composable
 internal fun distanceText(metres: Double): String = when {
+    Lengths.imperial -> Lengths.imperialWay(metres).let { (unit, number) -> stringResource(unit, number) }
     metres < 1_000 -> stringResource(R.string.modem_map_m, metres.toInt())
     else -> stringResource(R.string.modem_map_km, String.format(Locale.getDefault(), if (metres < 100_000) "%.1f" else "%.0f", metres / 1_000))
 }

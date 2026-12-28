@@ -141,8 +141,9 @@ private const val TRIES = 12
  * ([lastSentCapability]), under a note that they are only what the network asked about. With the series' files read
  * ([files]) and the answer confirming the phone's variant, EN-DC and NR CA come from the file instead
  * ([variantCombos]). LTE CA comes from the modem's own NV list where it was read ([modemLte]): shown at once, before
- * any answer. Looked for again every [LOOK_MS] while shown, so an answer sent meanwhile (after airplane mode) takes the
- * place of the lists. [onSent] and [onVariant] get what is shown, for sharing; [onShown] the list as filtered.
+ * any answer. Looked for again every [LOOK_MS] while shown, so an answer sent meanwhile takes the place of the lists;
+ * [onRefresh] registers the SIM again for one ([refreshing] while it does). [onSent] and [onVariant] get what is shown,
+ * for sharing; [onShown] the list as filtered.
  */
 @Composable
 internal fun ColumnScope.SentCombos(
@@ -151,6 +152,8 @@ internal fun ColumnScope.SentCombos(
     series: Boolean,
     files: ShannonCombos.Series?,
     modemLte: ModemLteCa?,
+    refreshing: Boolean,
+    onRefresh: () -> Unit,
     onSent: (SentCapability?) -> Unit,
     onVariant: (VariantCombos?) -> Unit,
     onShown: (ComboShown) -> Unit,
@@ -191,7 +194,10 @@ internal fun ColumnScope.SentCombos(
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                 Spacer(Modifier.height(8.dp))
                 AnimatedVisibility(looked, enter = fadeIn(tween(200)), exit = fadeOut(tween(150))) {
-                    CardNote(stringResource(if (series) R.string.modem_caps_shannon_series_files else R.string.modem_caps_shannon_no_files, (slot ?: 0) + 1))
+                    Column(Modifier.fillMaxWidth()) {
+                        CardNote(stringResource(if (series) R.string.modem_caps_shannon_series_files else R.string.modem_caps_shannon_no_files, (slot ?: 0) + 1))
+                        AppButton(stringResource(R.string.modem_caps_refresh), onRefresh, Modifier.fillMaxWidth().padding(16.dp), enabled = !refreshing && slot != null)
+                    }
                 }
             }
         } else {

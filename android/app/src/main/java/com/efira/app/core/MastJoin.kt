@@ -56,12 +56,13 @@ object MastJoin {
     /**
      * [collected] with [nodes] on the mast of [others]: at the place of those that stand exactly, of [others] first; if none
      * does, at [found], worked out for all of them, or at the surest there is. They are all called what the person calls
-     * [others], or else [nodes].
+     * [others], or else [nodes]. Parts of one eNB or gNB that meet there are one part again ([NodeSplit]).
      */
     fun join(collected: Map<CellKey, CollectedCell>, nodes: Set<NodeKey>, others: Set<NodeKey>, found: WorkedOutPlace?): Map<CellKey, CollectedCell> {
+        val collected = NodeSplit.together(collected, nodes, others)
         val cells = collected.values.filter { it.nodeKey in nodes || it.nodeKey in others }
         val surest = cells.filter { it.placed }.minWithOrNull(compareBy({ it.accuracyM }, { it.nodeKey !in others })) ?: return collected
-        val joined = surest.nodeKey.text
+        val joined = if (cells.all { it.nodeKey == surest.nodeKey }) null else surest.nodeKey.text
         val place = found?.takeIf { it.usable && !surest.exact }
         val name = cells.sortedBy { it.nodeKey !in others }.firstNotNullOfOrNull { it.named }
         return collected + cells.associate { cell ->

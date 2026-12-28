@@ -1,6 +1,7 @@
 package com.efira.app.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.cos
@@ -305,6 +306,7 @@ class CellFileParserTest {
             CellFileParser.parse("tech;lat;lon;cell;azimuth\n".replace(';', separator) + written.withIndex().joinToString("\n") { (at, text) -> "LTE;50.1;30.1;$at;$text".replace(';', separator) })
                 .sites.single().cells.map { it.azimuth }
         assertEquals(listOf(0, 350, 120, 0, -1, -1, -1), azimuths(';', "0", "-10", "120,5", "360", "999", "", "north"))
+        assertEquals(List(3) { FileCell.ALL_ROUND }, azimuths(';', "omni", "Omnidirectional", "\"OMNI\""))
         val clf = CellFileParser.parse("25501;5;1;0;50.1;30.1;0;A_G, AZ: 999;0\n25501;6;1;0;50.1;30.1;0;A_G, az:  45;0").sites.single()
         assertEquals(listOf(-1, 45), clf.cells.map { it.azimuth })
     }
@@ -420,5 +422,26 @@ class CellFileParserTest {
         assertEquals(listOf(20_000 to 4, 1_400 to 2, 3_000 to -1, -1 to -1), read("bandwidth;ports", "20;4", "1,4;2", "3.0;", ";"))
         assertEquals("kHz too, and no fillers", listOf(15_000 to 1, -1 to -1), read("BW;Tx ports", "15000;1", "0;255"))
         assertEquals("a file without them", listOf(-1 to -1), read("pci", "17"))
+    }
+
+    /** Files with a name for each cell and none for the site. */
+    @Test
+    fun aSiteWithoutANameIsCalledWhatItsCellsNamesShare() {
+        fun site(vararg names: String) = CellFileParser.parse("earfcn,cellname,lon,lat\n" + names.joinToString("\n") { "375,\"$it\",-0.5,46.5" }).sites.single()
+        assertEquals("12 Mill Lane, Old Town", site("[S1] 12 Mill Lane, Old Town", "[S2] 12 Mill Lane, Old Town", "[S3] 12 Mill Lane, Old Town").name)
+        assertEquals("MILL", site("MILL_1", "MILL_2", "MILL_11").name)
+        assertEquals("SITE_0001", site("SITE_0001_L18", "SITE_0001_L21").name)
+        assertEquals("SITE_0001", site("SITE_0001", "SITE_0001_L21").name)
+        assertEquals("Mill", site("Mill (S1)", "Mill (S2)").name)
+        assertEquals("the longer end", "Mill Lane", site("Sector 1 Mill Lane", "Sector 2 Mill Lane").name)
+        assertEquals("Mill 1", site("Mill 1", "Mill 1").name)
+        // Not through a number or a word, and no name of a sector alone.
+        assertEquals("10021", site("10021", "10022").name)
+        assertEquals("North", site("North", "Northern").name)
+        assertEquals("[S1] Mill", site("[S1] Mill", "[S1] Lane").name)
+        assertFalse(site("MILL_1", "MILL_2").isNamed)
+        assertEquals(listOf("MILL_1", "MILL_2"), site("MILL_1", "MILL_2").cells.map { it.name })
+        val named = CellFileParser.parse("tech;site;name;lat;lon\nLTE;Mill;Mill_1;50;10\nLTE;;Lane_1;51;10\nLTE;;;52;10")
+        assertEquals(listOf("Mill" to true, "Lane_1" to false, "LTE" to false), named.sites.map { it.name to it.isNamed })
     }
 }

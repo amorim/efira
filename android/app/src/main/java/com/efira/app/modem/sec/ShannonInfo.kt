@@ -2,6 +2,7 @@ package com.efira.app.modem.sec
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.os.Build
 import android.os.Process
 import com.efira.app.modem.qc.RootShell
 import java.io.File
@@ -35,11 +36,15 @@ class ShannonModemInfo(
  * runs per SIM (`vendor.ril.modem.cfg.carrier_id<N>`, the SIM's match `vendor.ril.sim.carrier_id<N>`) from the pack in
  * `/vendor/firmware/carrierconfig/cfg.db` (the Qualcomm MBN counterpart; a carrier without one runs
  * "wildcard"), and temperatures of the modem chip (cp_on_chip_*) and radio (rf1/rf2, power amplifier). The RIL picks
- * the configuration by SIM; nothing here changes it.
+ * the configuration by SIM; nothing here changes it. All but the firmware and the RIL is the Pixel firmware's: other
+ * phones give those two, which any app may read, without root.
  */
 object ShannonInfo {
     @Synchronized
     fun read(context: Context): ShannonModemInfo {
+        if (!ShannonNv.pixel) {
+            return ShannonModemInfo(firmware(Build.getRadioVersion().orEmpty()), property("gsm.version.ril-impl"), null, emptyList(), emptyList(), emptyList())
+        }
         val copy = File(context.cacheDir, "shannon_cfg.db")
         copy.delete()
         val uid = Process.myUid()
@@ -83,9 +88,17 @@ object ShannonInfo {
                 copy.delete()
             }
         }
-        // One firmware name per SIM, the same for both.
-        val baseband = lines.firstOrNull { it.startsWith("baseband ") }?.removePrefix("baseband ").orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(", ")
+        val baseband = firmware(lines.firstOrNull { it.startsWith("baseband ") }?.removePrefix("baseband ").orEmpty())
         val ril = lines.firstOrNull { it.startsWith("ril ") }?.removePrefix("ril ")?.trim()?.ifEmpty { null }
         return ShannonModemInfo(baseband, ril, confpack, sims, temperatures, configs)
     }
+
+    /** The property lists one firmware name per SIM, the same for both: each is named once. */
+    private fun firmware(listed: String): String = listed.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(", ")
+
+    /** A system property as this app may read it; null where it is empty or closed. */
+    private fun property(name: String): String? = runCatching {
+        val process = ProcessBuilder("getprop", name).redirectErrorStream(true).start()
+        process.inputStream.bufferedReader().use { it.readText() }.trim().ifEmpty { null }
+    }.getOrNull()
 }

@@ -1,10 +1,7 @@
 package com.efira.app.modem.shizuku
 
 import android.os.Build
-import com.efira.app.modem.CallLink
-import com.efira.app.modem.CellRole
 import com.efira.app.modem.ModemJournal
-import com.efira.app.modem.NetworkMode
 import com.efira.app.modem.Rat
 import com.efira.app.modem.Reading
 import com.efira.app.modem.SimRadio
@@ -32,30 +29,15 @@ import java.util.concurrent.ConcurrentHashMap
  * More than [MOST_DBM] can only be tenths; until such a figure comes, the power is kept for the archive and not shown.
  * An idle SIM's is left out in any case: it sends nothing, and the service still answers with a figure.
  *
- * The modem's reports the service passes on ([MotoReport]) are heard as well: NR's transmit power, RRC state, carrier and
- * beam go to the SIM, a call's round trip too, and what happened goes to [onEvent].
+ * Only while the modem's log is not read ([logRead]): that has all of it and more.
  */
 internal class ShellMoto(
     private val service: MotoLteSource,
     private val clock: () -> Long = System::currentTimeMillis,
     /** The slots a call is on. */
     private val calling: () -> Set<Int> = { emptySet() },
-    /** Slot (from 0), time, title and detail of an event reported. */
-    private val onEvent: (Int, Long, String, String?) -> Unit = { _, _, _, _ -> },
+    private val logRead: () -> Boolean = { false },
 ) {
-    /** The last of each NR report, and when; the beam with the PCI it was reported on. */
-    private class Nr(
-        val power: Pair<Int, Long>? = null, val state: MotoReport.NrState? = null, val beam: Pair<Int, Int?>? = null, val rtcp: Pair<MotoReport.Rtcp, Long>? = null,
-    ) {
-        fun with(power: Pair<Int, Long>? = this.power, state: MotoReport.NrState? = this.state, beam: Pair<Int, Int?>? = this.beam, rtcp: Pair<MotoReport.Rtcp, Long>? = this.rtcp) =
-            Nr(power, state, beam, rtcp)
-    }
-
-    private val nr = ConcurrentHashMap<Int, Nr>()
-
-    /** By slot: the PCI of the NR cell the readings last had. */
-    private val nrPci = ConcurrentHashMap<Int, Int>()
-
     private data class Served(val subId: Int, val earfcn: Int, val rsrp: Double?)
 
     private data class Taken(val earfcn: Int, val power: Int?, val rrc: String?, val at: Long)
@@ -65,16 +47,14 @@ internal class ShellMoto(
     private val taken = ConcurrentHashMap<Int, Taken>()
     private val spoken = ConcurrentHashMap<Int, Pair<String, Long>>()
 
-    /** By slot: the subscription whose NR reports are heard. */
+    /** By slot: the SIM's subscription. */
     private val subscriptions = ConcurrentHashMap<Int, Int>()
-    private val heard = HashMap<Int, Pair<Int, AutoCloseable?>>()
 
     /** The power has been more than dBm could be. */
     @Volatile
     private var tenths = false
 
     private val asked = ArrayDeque<String>()
-    private val events = ArrayDeque<String>()
 
     /** One-line status for the debug archive; null before the first try. */
     @Volatile
@@ -85,8 +65,6 @@ internal class ShellMoto(
     fun observe(reading: Reading.Cells) {
         for (sim in reading.snapshot.sims) {
             if (sim.subscriptionId >= 0) subscriptions[sim.slot] = sim.subscriptionId else subscriptions.remove(sim.slot)
-            val pci = nrCell(sim)?.let { sim.cells[it].pci }
-            if (pci == null) nrPci.remove(sim.slot) else nrPci[sim.slot] = pci
             val cell = sim.primary?.takeIf { it.rat == Rat.LTE }
             val earfcn = cell?.arfcn
             if (earfcn == null || sim.subscriptionId < 0) {
@@ -109,47 +87,12 @@ internal class ShellMoto(
             return
         }
         try {
-            while (currentCoroutineContext().isActive && withContext(Dispatchers.IO) { listen(); round() }) delay(POLL_MS)
+            while (currentCoroutineContext().isActive && (logRead() || withContext(Dispatchers.IO) { round() })) delay(POLL_MS)
         } finally {
             taken.clear()
             spoken.clear()
         }
     }
-
-    /** Hears the reports for each SIM: once per subscription, whatever comes of it. */
-    internal fun listen() = synchronized(heard) {
-        for ((slot, subId) in subscriptions) {
-            if (heard[slot]?.first == subId) continue
-            heard.remove(slot)?.second?.let { runCatching { it.close() } }
-            nr.remove(slot)
-            val open = runCatching { service.listen(subId) { event, value -> reported(slot, event, value) } }
-            heard[slot] = subId to open.getOrNull()
-            val how = open.exceptionOrNull()?.let { "refused, ${it.javaClass.simpleName}: ${it.message}" } ?: if (open.getOrNull() == null) "none here" else "heard"
-            keep(events, "${time()} SIM ${slot + 1} reports: $how")
-        }
-    }
-
-    private fun reported(slot: Int, event: String, value: Any?) {
-        val now = clock()
-        val report = MotoReport.of(event, value)
-        // A SIP message's parcel holds the parties' numbers: only what is read of it is kept.
-        keep(events, "${time()} SIM ${slot + 1} $event: " + if (event == SIP) "$report" else describeValue(value, 600))
-        when (report) {
-            null -> Unit
-            is MotoReport.NrPower -> note(slot) { it.with(power = report.dbm to now) }
-            is MotoReport.NrState -> note(slot) { it.with(state = report) }
-            is MotoReport.NrBeam -> note(slot) { it.with(beam = report.index to nrPci[slot]) }
-            is MotoReport.Rtcp -> note(slot) { it.with(rtcp = report to now) }
-            is MotoReport.Event -> onEvent(slot, MotoReport.at(value)?.takeIf { it in now - LATE_MS..now } ?: now, report.title, report.detail)
-        }
-    }
-
-    private fun note(slot: Int, change: (Nr) -> Nr) {
-        nr.compute(slot) { _, before -> change(before ?: Nr()) }
-    }
-
-    /** The index of the SIM's serving NR cell: the only one, or the first listed. */
-    private fun nrCell(sim: SimRadio): Int? = sim.cells.indexOfFirst { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR }.takeIf { it >= 0 }
 
     /** Asks once for each SIM served on LTE; false once the service has given nothing [GIVE_UP] times in a row. */
     internal fun round(): Boolean {
@@ -160,7 +103,7 @@ internal class ShellMoto(
             val rrc = service.lteRrcState(now.subId)
             if (lte == null && rrc != null) {
                 refused = 0
-                keep(asked, "${time()} SIM ${slot + 1} EARFCN ${now.earfcn}, RSRP ${now.rsrp ?: "–"}: RRC $rrc, no LTE data, ${why ?: "nothing"}")
+                keep("${time()} SIM ${slot + 1} EARFCN ${now.earfcn}, RSRP ${now.rsrp ?: "–"}: RRC $rrc, no LTE data, ${why ?: "nothing"}")
                 taken[slot] = Taken(now.earfcn, null, rrc, clock())
                 say("Motorola: its telephony service gives the RRC state")
                 continue
@@ -174,7 +117,7 @@ internal class ShellMoto(
                 continue
             }
             refused = 0
-            keep(asked, "${time()} SIM ${slot + 1} EARFCN ${lte.dlChannel}, RSRP ${now.rsrp ?: "–"}: RRC ${rrc ?: "–"}, txPower ${lte.txPower ?: "–"}")
+            keep("${time()} SIM ${slot + 1} EARFCN ${lte.dlChannel}, RSRP ${now.rsrp ?: "–"}: RRC ${rrc ?: "–"}, txPower ${lte.txPower ?: "–"}")
             // Measured for another cell than the SIM is on now (a handover between the two): not taken.
             if (lte.dlChannel != served[slot]?.earfcn) {
                 taken.remove(slot)
@@ -188,7 +131,7 @@ internal class ShellMoto(
     }
 
     /** A figure taken while the reading of [now] was made is the newer of the two, and fresh. */
-    fun hasFresh(now: Long = clock()): Boolean = nr.isNotEmpty() || taken.values.any { now - it.at <= FRESH_MS } || spoken.values.any { now - it.second <= FRESH_MS }
+    fun hasFresh(now: Long = clock()): Boolean = taken.values.any { now - it.at <= FRESH_MS } || spoken.values.any { now - it.second <= FRESH_MS }
 
     /** [reading] with what is fresh, where the SIM's serving cell is the one asked for. */
     fun apply(reading: Reading.Cells): Reading.Cells {
@@ -201,80 +144,35 @@ internal class ShellMoto(
         val before = sim.diag
         if (before?.ratesMeasured == true) return sim
         val figure = taken[sim.slot]?.takeIf { now - it.at <= FRESH_MS && sim.primary?.rat == Rat.LTE && sim.primary?.arfcn == it.earfcn }
-        val told = nr[sim.slot]
-        // The modem names a leg before Android's mode turns NSA.
-        val onNr = sim.primary?.rat == Rat.NR || sim.mode == NetworkMode.NR_NSA || sim.primary?.rat == Rat.LTE && told?.state?.let { !it.standalone && it.carriers.isNotEmpty() } == true
-        val state = told?.state?.takeIf { onNr && it.standalone == (sim.primary?.rat == Rat.NR) }
-        val nrPower = told?.power?.takeIf { onNr && state?.rrc != "IDLE" && now - it.second <= NR_FRESH_MS }?.first?.toDouble()
-        val rtcp = told?.rtcp?.takeIf { sim.slot in calling() && now - it.second <= RTCP_FRESH_MS }?.first
-        val codec = spoken[sim.slot]?.takeIf { now - it.second <= FRESH_MS }?.first ?: rtcp?.codec
+        val codec = spoken[sim.slot]?.takeIf { now - it.second <= FRESH_MS }?.first
         val power = figure?.power?.takeIf { tenths }?.let { it / 10.0 }?.takeIf { it in TX_DBM }
         val own = before ?: DiagStats(1_000L, emptyList(), ratesMeasured = false)
         val totals = own.totals ?: SourceTotals()
         val filled = own.copy(
-            totals = totals.copy(lteTxPower = totals.lteTxPower ?: power, nrTxPower = totals.nrTxPower ?: nrPower).orNone(),
+            totals = totals.copy(lteTxPower = totals.lteTxPower ?: power).orNone(),
             lteRrcState = own.lteRrcState ?: figure?.rrc,
-            nrRrcState = own.nrRrcState ?: state?.rrc?.takeIf { state.standalone },
-            callLink = own.callLink ?: rtcp?.roundTripMs?.let { CallLink(it, null, null) },
             speech = own.speech ?: codec?.let { SpeechCodecs(it, it) },
         )
-        val placed = if (onNr) withNr(sim, state, told?.beam) else sim
-        return if (filled == own) placed else placed.copy(diag = filled)
+        return if (filled == own) sim else sim.copy(diag = filled)
     }
 
-    /**
-     * The SIM with the NR carriers the modem names, all of them, and the beam reported on its NR cell. In SA the list
-     * must be of the serving cell. Cells Android lists take only what they lack; its cells without a PCI are matched by
-     * channel and band first, so that none stands twice.
-     */
-    private fun withNr(sim: SimRadio, state: MotoReport.NrState?, beam: Pair<Int, Int?>?): SimRadio {
-        val named = state?.carriers.orEmpty().filter { it.pci != null }
-        val serving = sim.primary?.takeIf { it.rat == Rat.NR }
-        val carriers = if (serving?.pci != null && named.firstOrNull()?.pci != serving.pci) emptyList() else named
-        var full = sim
-        if (carriers.isNotEmpty()) {
-            val left = carriers.filter { carrier -> sim.cells.none { it.rat == Rat.NR && it.role != CellRole.NEIGHBOUR && it.pci == carrier.pci } }.toMutableList()
-            val cells = sim.cells.map { cell ->
-                if (cell.rat != Rat.NR || cell.role == CellRole.NEIGHBOUR || cell.pci != null) return@map cell
-                val own = left.firstOrNull { (cell.arfcn == null || it.ssbArfcn == null || cell.arfcn == it.ssbArfcn) && (cell.band == null || it.band == null || cell.band == it.band) } ?: return@map cell
-                left -= own
-                cell.copy(pci = own.pci)
-            }
-            full = sim.copy(cells = cells).withCarriers(
-                carriers.mapIndexed { index, it -> ShellCarrier(primary = index == 0 && serving != null, Rat.NR, it.pci, it.ssbArfcn, it.band, it.widthMhz?.let { mhz -> mhz * 1000 }) },
-            )
-            if (full == sim) full = sim
-        }
-        val at = beam?.let { nrCell(full) } ?: return full
-        val cell = full.cells[at]
-        if (cell.beam != null || beam.second != null && beam.second != cell.pci) return full
-        return full.copy(cells = full.cells.toMutableList().also { it[at] = cell.copy(beam = beam.first) })
-    }
-
-    /** What was asked and heard lately, for the debug archive. */
+    /** What was asked lately, for the debug archive. */
     fun report(): String = buildString {
+        appendLine(status ?: "Motorola: its telephony service is not asked")
         appendLine("Power in tenths of dBm: ${if (tenths) "yes" else "not known"}")
-        for ((name, lines) in listOf("Asked" to asked, "Reported" to events)) {
-            appendLine("$name:")
-            synchronized(lines) { lines.toList() }.forEach { appendLine("  $it") }
-        }
+        synchronized(asked) { asked.toList() }.forEach { appendLine("  $it") }
     }
 
     fun stop() {
-        synchronized(heard) {
-            heard.values.forEach { (_, open) -> open?.close() }
-            heard.clear()
-        }
         served.clear()
         taken.clear()
         spoken.clear()
-        nr.clear()
         service.close()
     }
 
-    private fun keep(lines: ArrayDeque<String>, line: String) = synchronized(lines) {
-        lines.addLast(line)
-        while (lines.size > KEPT) lines.removeFirst()
+    private fun keep(line: String) = synchronized(asked) {
+        asked.addLast(line)
+        while (asked.size > KEPT) asked.removeFirst()
     }
 
     private fun time(): String = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date(clock()))
@@ -298,15 +196,6 @@ internal class ShellMoto(
         /** What an LTE phone transmits at, dBm: from the lowest it may be told to use to a high-power class's. */
         const val MOST_DBM = 33
         private val TX_DBM = -50.0..MOST_DBM.toDouble()
-
-        /** NR power comes with the uplink's own reports, RTCP every few seconds of a call. */
-        private const val NR_FRESH_MS = 10_000L
-        private const val RTCP_FRESH_MS = 15_000L
-
-        /** How long after the modem a report may come. */
-        private const val LATE_MS = 30_000L
-
-        private const val SIP = "onImsSignalling"
 
         fun likely(): Boolean = Build.MANUFACTURER.equals("motorola", ignoreCase = true) || Build.BRAND.equals("motorola", ignoreCase = true)
     }

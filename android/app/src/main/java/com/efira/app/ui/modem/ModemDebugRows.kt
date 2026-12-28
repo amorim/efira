@@ -21,7 +21,6 @@ import com.efira.app.modem.Rat
 import com.efira.app.modem.ResolvedSim
 import com.efira.app.modem.qc.DebugCarrier
 import com.efira.app.modem.qc.DebugDrx
-import com.efira.app.modem.qc.DebugIms
 import com.efira.app.modem.qc.DiagNrCarrier
 import com.efira.app.modem.qc.ModemDebug
 import com.efira.app.ui.settings.Card
@@ -121,10 +120,11 @@ private const val UNFOLD_MS = 220
 
 @Composable
 internal fun DrxCard(drx: DebugDrx) {
+    PageHeading("DRX", under = true)
     fun ms(value: Int?): String? = value?.let { "$it ms" }
     fun slots(value: Int?): String? = value?.let { if (it == 1) "1 slot" else "$it slots" }
     Card {
-        Section("DRX")
+        Spacer(Modifier.height(4.dp))
         // Samsung's service mode has this timer alone.
         if (drx == DebugDrx(onDurationMs = drx.onDurationMs)) {
             Facts("On Duration", drx.onDurationMs?.let { "${trim(it)} ms" }, null, null)
@@ -139,18 +139,6 @@ internal fun DrxCard(drx: DebugDrx) {
         Facts("Retx DL", slots(drx.retransmissionDown), "Retx UL", slots(drx.retransmissionUp), "", "")
         Spacer(Modifier.height(4.dp))
     }
-}
-
-/** IMS registration across its sessions. */
-@Composable
-internal fun ImsCard(ims: DebugIms) {
-    Card {
-        Section("IMS")
-        Facts("Registration", ims.state, "Time Left", ims.leftSeconds?.let(::leftText))
-        Facts("P-CSCF", ims.proxy, null, null, copies = CopyFirst)
-        Spacer(Modifier.height(4.dp))
-    }
-    Spacer(Modifier.height(10.dp))
 }
 
 /** The PA mode as text. */
@@ -169,10 +157,4 @@ internal fun bytesText(bytes: Long): String = when {
     bytes < 1_000 -> "$bytes B"
     bytes < 1_000_000 -> String.format(Locale.US, "%.1f KB", bytes / 1e3)
     else -> String.format(Locale.US, "%.1f MB", bytes / 1e6)
-}
-
-internal fun leftText(seconds: Long): String = when {
-    seconds < 60 -> "$seconds s"
-    seconds < 3_600 -> "${seconds / 60} min"
-    else -> "${seconds / 3_600} h ${seconds % 3_600 / 60} min"
 }

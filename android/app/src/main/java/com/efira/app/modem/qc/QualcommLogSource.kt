@@ -30,13 +30,15 @@ class QualcommLogSource internal constructor(
     private val rawDiag: () -> Int,
     private val intervalMs: () -> Long,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
+    stopLogger: () -> Unit = {},
 ) : SilentLogSource {
-    constructor(context: Context, rawDiag: () -> Int, intervalMs: () -> Long) : this(
-        ShellHelper(
-            context, asset = "modem/efira-qlogd", process = "efira-qlogd", version = HELPER_VERSION,
-            arguments = { listOf("-follow", SamsungSilentLog.FOLDER) },
-        ),
-        rawDiag, intervalMs,
+    /** [arguments]: whose files the helper reads; by default Samsung's logger's, which it also starts and stops. [stopLogger]: how the app does, once Shizuku is gone. */
+    constructor(
+        context: Context, rawDiag: () -> Int, intervalMs: () -> Long, arguments: List<String> = listOf("-follow", SamsungSilentLog.FOLDER),
+        stopLogger: () -> Unit = { SamsungSilentLog.stop(context) },
+    ) : this(
+        ShellHelper(context, asset = "modem/efira-qlogd", process = "efira-qlogd", version = HELPER_VERSION, arguments = { arguments }),
+        rawDiag, intervalMs, stopLogger = stopLogger,
     )
 
     @Volatile
@@ -45,9 +47,19 @@ class QualcommLogSource internal constructor(
     @Volatile
     override var onDiag: ((com.efira.app.modem.log.DiagRecord) -> Unit)? = null
 
-    private val silentLog = SilentLogFollow(helper, ::fresh, ::round)
+    /** Each answer about the first SIM, with how the log moves on in it. */
+    @Volatile
+    internal var onStats: ((JSONObject) -> Unit)? = null
+
+    /** A new helper began: it counts its logs from nothing. */
+    @Volatile
+    internal var onFresh: (() -> Unit)? = null
+
+    private val silentLog = SilentLogFollow(helper, ::fresh, stopLogger, clock, ::round)
     override val logState: StateFlow<SamsungSilentLog.State> get() = silentLog.state
     override val readsLog: Boolean get() = silentLog.reads
+    override val redial: StateFlow<Boolean> get() = silentLog.redial
+    override val records: Boolean get() = silentLog.records
 
     private val rawStream = RawStream(com.efira.app.modem.log.DiagRecord.QUALCOMM)
     private val combos = ComboDrain { since -> helper.request(JSONObject().put("cmd", "combos").put("since", since)) }
@@ -76,6 +88,7 @@ class QualcommLogSource internal constructor(
         shown = null
         roundAt = 0
         names.clear()
+        onFresh?.invoke()
     }
 
     /** One reading of both SIMs, [intervalMs] after the last; null while the log has nothing to show. */
@@ -88,6 +101,7 @@ class QualcommLogSource internal constructor(
             // The first waits for the log to move on, and with it the second.
             val reply = helper.request(JSONObject().put("cmd", "stats").put("sim", sim).put("wait", if (sim == 1) WAIT_MS else 0))
             if (sim == 1) {
+                onStats?.invoke(reply)
                 if (!silentLog.follows(reply)) return null
                 // The logger is on, and nothing has come of it yet.
                 if (reply.optLong("logs") == 0L) {
@@ -120,8 +134,12 @@ class QualcommLogSource internal constructor(
 
     companion object {
         /** modemd/efira-qlogd.c's LOG_VERSION and the DIAG helper's, whose readers it has. */
-        const val LOG_VERSION = "4"
+        const val LOG_VERSION = "12"
         const val HELPER_VERSION = LOG_VERSION + "/" + DIAG_HELPER_VERSION
+
+        /** The files in [folder] are read, whoever writes them; the app is called when the helper is gone ([com.efira.app.modem.moto.MotoLogEnd]). */
+        internal fun watching(context: Context, folder: String) =
+            listOf("-follow", folder, "-watch", "-gone", "${context.packageName}/${com.efira.app.modem.moto.MotoLogEnd::class.java.name}")
 
         private const val SIMS = 2
 
@@ -155,10 +173,17 @@ class QualcommLogSource internal constructor(
             return Reading.Cells(RadioSnapshot(SourceKind.QUALCOMM, at, sims), stats = stats.filterKeys { slot -> sims.any { it.slot == slot } })
         }
 
+        /** An LTE cell the log has not told the width of yet (it does as the modem camps on it, not after) with Android's, and the RSSI by it. */
+        private fun widened(cell: RadioCell, phone: SimRadio): RadioCell {
+            if (cell.rat != Rat.LTE || cell.bandwidthKhz != null || cell.arfcn == null || cell.pci == null) return cell
+            val width = phone.cells.firstOrNull { it.rat == Rat.LTE && it.arfcn == cell.arfcn && it.pci == cell.pci }?.bandwidthKhz ?: return cell
+            return cell.copy(bandwidthKhz = width, rssi = cell.rssi ?: com.efira.app.modem.rssiOf(cell.rsrp, cell.rsrq, width / 1000.0))
+        }
+
         /** [sim] with the SIM's names and the identities Android gives its cells, or last gave: of the same channel and PCI alone. */
         private fun named(sim: SimRadio, phone: SimRadio, names: CellNames): SimRadio = sim.copy(
             subscriptionId = phone.subscriptionId, carrier = phone.carrier, limited = phone.limited,
-            cells = sim.cells.map { cell ->
+            cells = sim.cells.map { widened(it, phone) }.map { cell ->
                 val same = phone.cells.firstOrNull { it.cellId != null && it.rat == cell.rat && it.arfcn == cell.arfcn && it.pci == cell.pci }
                     ?: names.of(sim.slot, cell)
                 if (cell.cellId != null || cell.arfcn == null || cell.pci == null || same == null) cell

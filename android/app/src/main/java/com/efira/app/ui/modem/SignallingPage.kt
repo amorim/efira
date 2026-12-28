@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.input.ImeAction
+import com.efira.app.core.HighlightPlace
 import com.efira.app.core.MessagePane
 import com.efira.app.core.Stored
 import com.efira.app.ui.components.AppIcon
@@ -89,6 +90,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import com.efira.app.ui.settings.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -556,6 +558,8 @@ internal fun SignallingPage(
             open(match)
         }
     }
+    // The main screen draws the sheet, outside ModemSized, so the page hands its highlights over.
+    val highlights = LocalHighlights.current.at(HighlightPlace.CAPS)
     GlassModalSheet(opened != null, ::close, cornerRadius = 14.dp, tall = true) {
         val view = shown.value ?: return@GlassModalSheet
         val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
@@ -593,9 +597,11 @@ internal fun SignallingPage(
             }
         }
         AnimatedContent(view, Modifier.weight(1f, fill = false), transitionSpec = { screenChange(forward) }, label = "message") { open ->
-            Column(Modifier.fillMaxWidth()) {
-                MessageBody(open, tab, { tab = it }, searching, query, { query = it }, focusAsked, { focusAsked = false }, zoom, bytes, stations, openStation) { text ->
-                    copy(open.message, text, R.string.modem_signalling_bytes_copied)
+            CompositionLocalProvider(LocalHighlights provides highlights) {
+                Column(Modifier.fillMaxWidth()) {
+                    MessageBody(open, tab, { tab = it }, searching, query, { query = it }, focusAsked, { focusAsked = false }, zoom, bytes, stations, openStation) { text ->
+                        copy(open.message, text, R.string.modem_signalling_bytes_copied)
+                    }
                 }
             }
         }

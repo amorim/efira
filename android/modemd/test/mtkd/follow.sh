@@ -10,12 +10,14 @@ bin="$(ls -d "$ndk"/toolchains/llvm/prebuilt/*/bin | head -1)"
 out="$(mktemp -d)"
 # A folder of its own: two runs on one phone would delete each other's.
 d=/data/local/tmp/efira-follow-$$
-trap 'rm -rf "$out"; adb shell "rm -rf $d"' EXIT
-"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DFILTER_SECTION_MS=3000 -DFILTER_EXTRACT_MS=4000 -DNR_MODEM=1 -DLOGCAT="\"$d/logcat\"" -DPLS_HELD_EVERY_MS=5000 -o "$out/helper" "$here/../../efira-mtkd.c" -ldl
+# With whatever of it still runs: a recording begun by hand goes on for good.
+finish() { rm -rf "$out"; adb shell "kill -9 \$(pgrep -f '[e]fira-follow-$$/') 2>/dev/null; sleep 0.5; rm -rf $d"; }
+trap finish EXIT
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -include "$here/stand.h" -DRUN_FOLDER="\".\"" -DBOOT_ID="\"boot\"" -DASKED_S=6 -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DFILTER_SECTION_MS=3000 -DFILTER_EXTRACT_MS=4000 -DNR_MODEM=1 -DLOGCAT="\"$d/logcat\"" -DPLS_HELD_EVERY_MS=5000 -o "$out/helper" "$here/../../efira-mtkd.c" -ldl
 # The same for a modem without the agent.
-"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DORDER_AGAIN_MS=5000 -DORDER_LISTEN_MS=4000 -DLEND_ASK_MS=9000 -DNR_MODEM=0 -DQUIET_APP="\"none\"" -o "$out/helper0" "$here/../../efira-mtkd.c" -ldl
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -include "$here/stand.h" -DRUN_FOLDER="\".\"" -DBOOT_ID="\"boot\"" -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DORDER_AGAIN_MS=5000 -DORDER_LISTEN_MS=4000 -DLEND_ASK_MS=9000 -DNR_MODEM=0 -DQUIET_APP="\"none\"" -o "$out/helper0" "$here/../../efira-mtkd.c" -ldl
 # And with the order through the daemon's memory mode.
-"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DORDER_AGAIN_MS=5000 -DNR_MODEM=0 -DLOGCAT="\"$d/logcat\"" -o "$out/helper1" "$here/../../efira-mtkd.c" -ldl
+"$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -include "$here/stand.h" -DRUN_FOLDER="\".\"" -DBOOT_ID="\"boot\"" -DLOGGER_AM="\"$d/am\"" -DFILTER_FOLDER="\"menu\"" -DFILTER_AUTO_DIR="\".\"" -DFILTER_AUTO_MS=4000 -DORDER_AGAIN_MS=5000 -DNR_MODEM=0 -DLOGCAT="\"$d/logcat\"" -o "$out/helper1" "$here/../../efira-mtkd.c" -ldl
 # The logger daemon's socket, for the case where the folder is closed to this user.
 "$bin/aarch64-linux-android29-clang" -O1 -Wall -Wextra -o "$out/fake_emd" "$here/fake_emd.c"
 python3 -I "$here/follow.py" make "$out"
@@ -28,6 +30,7 @@ cat > "$out/am" <<'AM'
 #!/system/bin/sh
 d=${0%/*}; t=$d/$CASE; p=catcher_filter_1_ulwctg_n_
 all="$*"; name=${all#*cmd_name }; name=${name%% *}
+case "$all" in *" -n gone/"*) echo "$all" >> $t/gone.log; exit 0 ;; esac
 # The logger's daemon closes a flush's file once the log has been silent (2.3 s after the flush; "paced" is that long), copies it
 # under another name and renames it, if a path was told since the file before; without one it stays in /data. It is through with it 13 ms later.
 if [ "$1" = -copies ]; then
@@ -76,7 +79,9 @@ if [ -f $t/daemon ]; then
 fi
 # A Helio's daemon told through its app to keep the log in memory: it sends the modem what is chosen under the path told before.
 # "unread": it may not read there.
+# "lost": none of these gets through, and the recording before goes on.
 if [ -f $t/quiet ]; then
+  if [ -f $t/lost ]; then case "$name" in silent_log_path,*|deep_pause|deep_start,3) exit 0 ;; esac; fi
   case "$name" in
   silent_log_path,*) echo path >> $t/am.log; printf %s "${name#*,}" > $t/quiet.path; echo "Broadcast completed: result=0"; exit 0 ;;
   deep_pause) echo pause >> $t/am.log; touch $t/stop; echo "Broadcast completed: result=0"; exit 0 ;;
@@ -161,7 +166,9 @@ case "$*" in
     exit 0
   fi
   [ -f $t/warns ] || [ -f $t/samsung ] && [ ! -f $t/silent ] && mkdir -p $conf && [ ! -e $conf/filter_config ] && : > $conf/filter_config
-  [ -f $t/never ] && exit 0; [ -f $t/memory ] && exit 0; [ -f $t/pls ] && exit 0; rm -f $t/stop; mkdir -p $log/MDLog1_x; cd $log/MDLog1_x
+  [ -f $t/never ] && exit 0; [ -f $t/memory ] && exit 0; [ -f $t/pls ] && exit 0; rm -f $t/stop
+  # "dated": its folders are named by the time, one for each start, as a logger's are.
+  to=MDLog1_x; [ -f $t/dated ] && to=MDLog1_$(date +%Y_%m%d_%H%M%S); mkdir -p $log/$to; cd $log/$to
   # The dump of a modem that stopped, newer than the log.
   [ -f $t/dump ] && ( while [ ! -f $t/stop ]; do echo dump >> MDLog1_x_data.muxz; sleep 0.2; done ) >/dev/null 2>&1 &
   play="a b"; [ -f $t/held ] && play=h; config=$conf/filter_config; ours=$t/menu/${p}Efira.bin
@@ -206,9 +213,10 @@ case "$*" in
     if [ -f $t/inject_size ] && [ "$size" = "$(cat $t/inject_size)" ]; then echo inject >> $t/inject.log; cp $t/menu/${p}Efira.bin $t/sent.inject; play=inject; fi ;;
   esac
   ( for f in $play; do i=0; : > $f.muxz.tmp
-      while [ $i -lt 40 ]; do [ -f $t/stop ] && break; dd if=$d/$f$of.muxz bs=100003 skip=$i count=1 2>/dev/null >> $f.muxz.tmp; i=$((i+1)); if [ -f $t/slow ]; then sleep 0.7; else sleep 0.1; fi; done
+      while [ $i -lt 40 ]; do [ -f $t/cut ] && exit; [ -f $t/stop ] && break; dd if=$d/$f$of.muxz bs=100003 skip=$i count=1 2>/dev/null >> $f.muxz.tmp; i=$((i+1)); if [ -f $t/slow ]; then sleep 0.7; else sleep 0.1; fi; done
       mv $f.muxz.tmp $f.muxz; [ -f $t/stop ] && break; done ) >/dev/null 2>&1 & ;;
-*"cmd_name stop"*) echo stop >> $t/am.log; touch $t/stop
+# "misses": the first stop does not get through.
+*"cmd_name stop"*) echo stop >> $t/am.log; if [ -f $t/misses ]; then rm $t/misses; exit 0; fi; touch $t/stop
   # It answers once it has stopped.
   if [ -f $t/warns ]; then sleep 1.5; [ $log = $t/shared ] && echo left >> $t/am.log; fi ;;
 *"cmd_name switch_logpath_"*) echo $name >> $t/am.log; echo ${name#switch_logpath_} > $t/storage; [ -f $t/refused ] && echo "java.lang.SecurityException: not today" ;;

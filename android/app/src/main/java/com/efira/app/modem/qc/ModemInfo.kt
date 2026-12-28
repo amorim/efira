@@ -394,7 +394,8 @@ data class SimFiles(
         /**
          * EF.ECC: a USIM record is the code (3 bytes of BCD, F-filled), an alpha identifier, and the service category
          * as its last byte (TS 31.102 §4.2.21); a GSM SIM's list holds bare 3-byte codes, passed here one by one
-         * (TS 51.011 §10.3.27). Unused records (code FF FF FF) are skipped, and so are repeats.
+         * (TS 51.011 §10.3.27). Unused records (code FF FF FF) are skipped, and so are repeats. A name without a letter
+         * or digit is filler: a lone byte 11 decodes to "_".
          */
         internal fun emergencyNumbers(records: List<ByteArray>): List<SimEmergencyNumber> = records.mapNotNull { record ->
             if (record.size < 3) return@mapNotNull null
@@ -402,7 +403,8 @@ data class SimFiles(
             if (record.size < 4) return@mapNotNull SimEmergencyNumber(number, null, null)
             // An unwritten category byte (FF) is taken as none.
             val category = (record.last().toInt() and 0xFF).takeIf { it != 0xFF }?.and(0x7F)
-            SimEmergencyNumber(number, alpha(record.copyOfRange(3, record.size - 1)).ifEmpty { null }, category)
+            val label = alpha(record.copyOfRange(3, record.size - 1)).takeIf { it.any(Char::isLetterOrDigit) }
+            SimEmergencyNumber(number, label, category)
         }.distinct()
 
         /**
@@ -615,7 +617,10 @@ data class SimFiles(
             bytes.forEachIndexed { index, b -> for (bit in 0 until 8) if ((b.toInt() shr bit) and 1 == 1) add(index * 8 + bit + 1) }
         }
 
-        /** PLMN lists: 3 bytes per PLMN (TS 24.008 order), plus 2 of access technologies in the "with ACT" files. */
+        /**
+         * PLMN lists: 3 bytes per PLMN (TS 24.008 order), plus 2 of access technologies in the "with ACT" files. Unused
+         * entries are FF, but some cards leave them 00: MCC 000 is assigned to nobody, so those are skipped too.
+         */
         private fun plmns(bytes: ByteArray, stride: Int): List<SimPlmn> = (0 until bytes.size / stride).mapNotNull { index ->
             val o = index * stride
             if ((bytes[o].toInt() and 0xFF) == 0xFF) return@mapNotNull null
@@ -625,6 +630,7 @@ data class SimFiles(
             d[3] = bytes[o + 2].toInt() and 0x0F; d[4] = (bytes[o + 2].toInt() shr 4) and 0x0F
             if (d.take(5).any { it > 9 }) return@mapNotNull null
             val mcc = "${d[0]}${d[1]}${d[2]}"
+            if (mcc == "000") return@mapNotNull null
             val mnc = "${d[3]}${d[4]}" + if (d[5] <= 9) "${d[5]}" else ""
             val technologies = if (stride == 5) access((bytes[o + 3].toInt() and 0xFF) shl 8 or (bytes[o + 4].toInt() and 0xFF)) else emptyList()
             SimPlmn(mcc, mnc, technologies)

@@ -340,4 +340,20 @@ class FileCellIndexTest {
         val index = FileCellIndex.build(listOf(plan), listOf(CollectedCell.ofItsOwnSite(air(83_005_142, 5, 600, rat = Rat.NR, bits = 8), 24, day)!!))
         assertEquals("split at 28 bits as the file says, not at 24", "Mill 5G", index.collected.single().site.name)
     }
+
+    @Test
+    fun aCellOfASiteWithoutANameIsShownByItsOwn() {
+        val rows = (1..3).joinToString("\n") { "${700 * 256 + it},[S$it] 12 Mill Lane,6.52,51.27,${335 + it},375,${(it - 1) * 120}" }
+        val file = CellFiles.Entry("c", "cells.csv", 0, 0, enabled = true, network = null, data = CellFileParser.parse("eci,cellname,longitude,latitude,pci,earfcn,azimuth\n$rows"))
+        val index = FileCellIndex.build(listOf(file))
+        val here = LatLon(51.271, 6.521)
+        val serving = index.resolve(RadioCell(Rat.LTE, CellRole.PRIMARY, "262", "02", cellId = 700L * 256 + 3, pci = 338, arfcn = 375), null, here)!!
+        assertTrue(serving.exact)
+        assertEquals(listOf("[S3] 12 Mill Lane", "12 Mill Lane"), listOf(serving.title, serving.site.name))
+        val neighbour = index.resolve(RadioCell(Rat.LTE, CellRole.NEIGHBOUR, pci = 337, arfcn = 375), 262_002, here)!!
+        assertEquals("[S2] 12 Mill Lane", neighbour.title)
+        // A site with a name of its own stays what a cell is shown by.
+        val named = this.index.resolve(RadioCell(Rat.GSM, CellRole.PRIMARY, "255", "03", tac = 1203, cellId = 12345), null, phone)!!
+        assertEquals(listOf("G_NEAR", "G_NEAR_1"), listOf(named.title, named.cell.name))
+    }
 }

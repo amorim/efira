@@ -18,7 +18,7 @@ enum class Rat(val label: String) {
 /** Serving cell, an aggregated carrier (SCell, or the NR leg on an LTE anchor), or a neighbour. */
 enum class CellRole { PRIMARY, SECONDARY, NEIGHBOUR }
 
-data class RadioCell(
+data class RadioCell @JvmOverloads constructor(
     val rat: Rat,
     val role: CellRole,
     val mcc: String? = null,
@@ -70,6 +70,8 @@ data class RadioCell(
      * ([CellNetworks]); null for a cell of one network and one whose list was not read. [mcc] and [mnc] are the SIM's.
      */
     val networks: String? = null,
+    /** [timingAdvance] may hold more than the distance, so none is taken from it ([com.efira.app.modem.qc.TddAdvance]). */
+    val advanceUnsure: Boolean = false,
 ) {
     /** LTE eNB ID (the ECI without its last 8 bits). */
     val enb: Int? get() = if (rat == Rat.LTE) cellId?.let { (it shr 8).toInt() } else null
@@ -81,7 +83,7 @@ data class RadioCell(
     val operator: Operator? get() = operatorOf(mcc, mnc)
 
     /** Distance from the timing advance, metres (LTE only), at [stepM] one way per unit ([taStepM]). */
-    fun timingAdvanceMetres(stepM: Double): Double? = if (rat == Rat.LTE) timingAdvance?.let { it * stepM } else null
+    fun timingAdvanceMetres(stepM: Double): Double? = if (rat == Rat.LTE && !advanceUnsure) timingAdvance?.let { it * stepM } else null
 
     /**
      * Band label ("B3", "n78", "BC0"): the modem's band, else the band holding the channel, as for neighbours that

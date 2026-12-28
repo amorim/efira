@@ -1,6 +1,8 @@
 package com.efira.app.modem
 
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.log.LogMeta
+import com.efira.app.modem.log.ModemSession
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.QcLogRaw
 import com.efira.app.modem.sec.SdmDecode
@@ -68,6 +70,43 @@ class CsiPortsTest {
         assertEquals(8, tracker.snapshot().of(0, 386, 631968, primary = true))
         tracker.on(message(0x02, 0x52, nsaBeamReport))
         assertEquals(8, tracker.snapshot().of(0, 386, 631968, primary = true))
+    }
+
+    /**
+     * A moment of a log without service shows the SIM's last reading that had a cell: with what RRC had told by then, which
+     * the release since has taken back. Live and from the file.
+     */
+    @Test
+    fun aPastReadingHasWhatRrcToldByThen() {
+        val file = File(java.nio.file.Files.createTempDirectory("past").toFile().apply { deleteOnExit() }, "past.mlog")
+        val live = ModemSession.live(file, LogMeta(1_000_000, "test", "Maker Model", 34, "Europe/Berlin"), ModemProcessor(decoder), sdm)
+        fun signal(at: Long, payload: String) = live.addSignals(listOf(QcLogRaw(++number, at, 1, 0x6252, hex(payload))))
+        fun read(at: Long, served: Boolean) {
+            val anchor = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, pci = 453, arfcn = 1300, band = 3)
+            val leg = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = 386, arfcn = 631968, band = 78)
+            val stats = """{"ok":true,"ms":1000,"carriers":[],"nr":[{"cc":0,"pcell":true,"pci":386,"arfcn":631968,"band":78}]}"""
+            val diag = com.efira.app.modem.qc.DiagStats.parse(org.json.JSONObject(stats))
+            val sim = if (served) SimRadio(1, 0, "vodafone.de", NetworkMode.NR_NSA, listOf(anchor, leg), diag = diag) else SimRadio(1, 0, "vodafone.de", NetworkMode.NONE, emptyList())
+            live.addReading(Reading.Cells(RadioSnapshot(SourceKind.MEDIATEK, at, listOf(sim)), stats = if (served) mapOf(0 to stats) else emptyMap()))
+        }
+        fun ModemSession.filled(at: Long, by: Long = at): Pair<Int?, NrPanel?> {
+            val sim = (readingAt(at).first as Reading.Cells).snapshot.sims.single()
+            val named = ResolvedSim(sim, null, ResolvedCell(sim.primary!!, null), sim.secondary.map { ResolvedCell(it, null) }, emptyList())
+            return filledIn(named, by).sim.diag!!.nr.single().let { it.csiPorts to it.beamSetup?.reports?.firstOrNull()?.panel }
+        }
+        signal(1_000_000, nsaReconfiguration)
+        read(1_001_000, served = true)
+        assertEquals(8 to NrPanel(4, 1), live.filled(1_001_000, by = Long.MAX_VALUE))
+        // RRC Connection Release.
+        signal(1_001_500, "040002002802")
+        read(1_002_000, served = false)
+        live.close()
+        for (session in listOf(live, ModemSession.load(file, decoder))) {
+            val at = session.lastServedAt(0, 1_002_000)!!
+            assertEquals(1_001_000L, at)
+            assertEquals(8 to NrPanel(4, 1), session.filled(at))
+            assertEquals(null to null, session.filled(at, by = 1_002_000))
+        }
     }
 
     @Test

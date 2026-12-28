@@ -16,7 +16,8 @@ import java.util.zip.GZIPInputStream
 /**
  * Band combinations out of a MediaTek modem's log. combos_nr17.json and combos_nr15.json are what [MtkComboFormat.parse]
  * makes of the databases of a Dimensity 8400 (MOLY.NR17.R2) and an 800U (MOLY.NR15.R3); dimensity8400_combos_lte.gz are the
- * 8400's own messages at one UE Capability Enquiry, dimensity8400_combos_nr.gz its traces as it built its 5G capabilities,
+ * 8400's own messages at one UE Capability Enquiry, dimensity9400_combos_lte.gz a Dimensity 9400's (MOLY.NR17.R2.MP1), read
+ * without its database, dimensity8400_combos_nr.gz its traces as it built its 5G capabilities,
  * with the phone's default filter. The other NR traces are made here by the databases' layouts.
  */
 class MtkCombosTest {
@@ -118,6 +119,69 @@ class MtkCombosTest {
         val nrca = lists.nrca!!.map { it.text() }
         assertTrue("n1A4@40^A1 n78A4@100^A1 n78A2@20" in nrca)
         assertTrue("n28A2@30 n41A4@100^A1" in nrca)
+    }
+
+    private fun branch(version: String) = MtkComboFormat.ofBranch(version, JSONObject(java.io.File("src/main/assets", MtkComboFormat.BRANCHES).readText()))
+
+    @Test
+    fun aBranchsFormatReadsItsOtherBuilds() {
+        // The asset's is of build TC19.PR2.SP.V1.P97; the messages are of another one's enquiry.
+        val format = branch("MOLY.NR17.R2.MP1.TC19.PR1.SP.V1.P220")!!
+        assertEquals("MOLY.NR17.R2.MP1", format.branch)
+        val messages = log("dimensity9400_combos_lte.gz", 7)
+        val parts = messages.map { format.lte(it.bytes)!! }
+        assertEquals(listOf(173, 173, 173, 173, 173, 87, 9), parts.map { it.combos.size })
+        assertEquals(listOf(952, 952, 952, 952, 952, 952, 9), parts.map { it.total })
+        val set = MtkCombos(folder.root).on(format, messages)!!.getValue(0)
+        assertTrue(set.partial.isEmpty())
+        assertEquals(952, parts.take(6).sumOf { it.combos.size })
+        val lists = set.lte!!.map { it.text() }.toSet()
+        assertTrue("5A2 7C44^C11" in lists)
+        assertTrue("3A4 7A4^A1 20A2 28A2" in lists)
+        assertTrue(set.lte!!.all { combo -> combo.bands.all { it.band in 1..88 && it.dlLayers.all { layers -> layers in listOf(2, 4) } } })
+    }
+
+    @Test
+    fun aBranchWithoutAFormatHasNone() {
+        assertNull(branch("MOLY.NR15.R3.TC8.PR5.SP.V4.P119"))
+        assertNull(branch("MOLY.NR17.R2.MP10.TC8"))
+        assertNull(branch(""))
+        val own = format("combos_nr17.json")
+        assertNull(own.branch)
+        // The Dimensity 8400's own is its branch's.
+        val lent = branch("MOLY.NR17.R2.MP2.TC8.PR1.SP.V3.P20")!!
+        assertEquals("MOLY.NR17.R2.MP2", MtkComboFormat.of(JSONObject(lent.toJson().toString())).branch)
+        assertEquals(own.toJson().toString(), lent.toJson().apply { remove("branch") }.toString())
+        assertEquals(273, log("dimensity8400_combos_nr.gz", 273).count { lent.nr(it.bytes) != null })
+    }
+
+    @Test
+    fun aLentTraceFillsItsRecord() {
+        val lent = branch("MOLY.NR17.R2.MP1.TC19")!!
+        for (record in build(lent)) {
+            assertNotNull(lent.nr(record))
+            assertNull(lent.nr(record + 0))
+            assertNull(lent.nr(record.copyOf(record.size - 1)))
+        }
+        // From the phone's own database a longer record is read.
+        val own = format("combos_nr17.json")
+        assertNotNull(own.nr(build(own)[0] + 0))
+        val lists = MtkCombos(folder.root).on(lent, raws(build(lent)))!!.getValue(0)
+        assertEquals(setOf("n1A4@50^A1", "n78C42@100+90^A2"), lists.nrca!!.map { it.text() }.toSet())
+    }
+
+    /** The two branches' databases give the same traces the same numbers and parameters. */
+    @Test
+    fun branchesAgreeOnTheirTraces() {
+        val (first, second) = listOf("MOLY.NR17.R2.MP1.", "MOLY.NR17.R2.MP2.").map { branch(it)!! }
+        val others = second.traces.associateBy { it.number }
+        for (trace in first.traces) {
+            val other = others.getValue(trace.number)
+            assertEquals(trace.kind, other.kind)
+            assertEquals(trace.kinds, other.kinds)
+            assertEquals(trace.roles, other.roles)
+            for ((k, values) in trace.meanings) for ((value, meaning) in values) assertEquals(meaning, other.meanings.getValue(k)[value])
+        }
     }
 
     /** A log record of [trace] with [values], from SIM [sim]'s task; [flagged]: with 4 bytes more after its head. */

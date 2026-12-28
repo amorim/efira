@@ -168,7 +168,8 @@ class AndroidSource(private val context: Context) {
         val marked = read.map { sim ->
             val network = networks[sim.subscriptionId]
             if (network?.nrState == AndroidNetwork.NR_CONNECTED) tellsConnected += sim.subscriptionId
-            sim.withNetwork(network, linked[sim.subscriptionId] == true, sim.subscriptionId in tellsConnected)
+            val told = sim.withNetwork(network, linked[sim.subscriptionId] == true, sim.subscriptionId in tellsConnected)
+            legs.fill(if (COPIES_ANCHOR_PCI) told.withoutAnchorsPci() else told, android.os.SystemClock.elapsedRealtime())
         }
         return Reading.Cells(RadioSnapshot(SourceKind.ANDROID, System.currentTimeMillis(), marked))
     }
@@ -179,6 +180,7 @@ class AndroidSource(private val context: Context) {
     private class Sim(val subscriptionId: Int, val slot: Int, val carrier: String)
 
     private val levels = SecondaryLevels()
+    private val legs = LegCells()
 
     /** Last data activity per subscription, in SystemClock.elapsedRealtime() ms. */
     private val movedAt = java.util.concurrent.ConcurrentHashMap<Int, Long>()
@@ -280,6 +282,9 @@ class AndroidSource(private val context: Context) {
         /** Minimum time from one reading to the next when a change brings it forward. */
         private const val NUDGE_GAP_MS = 400L
         private const val TAG = "Modem"
+
+        /** Where [withoutAnchorsPci] is needed: this maker's Qualcomm radio copies the anchor's PCI. */
+        private val COPIES_ANCHOR_PCI = Build.MANUFACTURER.equals("HONOR", ignoreCase = true) && Build.HARDWARE.equals("qcom", ignoreCase = true)
 
         private val MOVING = setOf(TelephonyManager.DATA_ACTIVITY_IN, TelephonyManager.DATA_ACTIVITY_OUT, TelephonyManager.DATA_ACTIVITY_INOUT)
     }
@@ -386,6 +391,56 @@ internal class SecondaryLevels {
 }
 
 /**
+ * The NSA leg's cell for the readings whose list lacks it while NR stays up: an SM8650 leaves it out for up to 2 s at a time.
+ * Without levels: those are of their moment.
+ */
+internal class LegCells {
+    private class Kept(val at: Long, val anchor: RadioCell, val leg: RadioCell)
+
+    /** By SIM slot. */
+    private val kept = HashMap<Int, Kept>()
+
+    /** [sim] as read at [now] (ms). A leg that ended, even for one reading, or moved to another anchor is not filled in. */
+    fun fill(sim: SimRadio, now: Long): SimRadio {
+        val anchor = sim.primary
+        if (sim.mode != NetworkMode.NR_NSA || anchor?.rat != Rat.LTE) {
+            kept.remove(sim.slot)
+            return sim
+        }
+        val listed = sim.cells.filter { it.rat == Rat.NR && it.role == CellRole.SECONDARY }
+        listed.firstOrNull { it.arfcn != null }?.let { leg ->
+            kept[sim.slot] = Kept(now, anchor, leg)
+            return sim
+        }
+        val before = kept[sim.slot]?.takeIf { now - it.at in 0 until KEEP_MS && same(it.anchor.arfcn, anchor.arfcn) && same(it.anchor.pci, anchor.pci) }?.leg ?: return sim
+        if (listed.isEmpty()) {
+            val leg = RadioCell(rat = Rat.NR, role = CellRole.SECONDARY, pci = before.pci, arfcn = before.arfcn, band = before.band)
+            return sim.copy(cells = (sim.cells + leg).ordered())
+        }
+        // Levels alone, from the signal report.
+        val bare = listed.singleOrNull()?.takeIf { it.pci == null } ?: return sim
+        return sim.copy(cells = sim.cells.map { if (it === bare) it.copy(pci = before.pci, arfcn = before.arfcn, band = it.band ?: before.band) else it })
+    }
+
+    /** At a handover the anchor can come without its PCI for one reading. */
+    private fun same(before: Int?, now: Int?): Boolean = before == null || now == null || before == now
+
+    private companion object {
+        const val KEEP_MS = 4_000L
+    }
+}
+
+/**
+ * Clears the PCI of an NR cell beside an LTE anchor where it is the anchor's own: the radio of a phone that fills it in so
+ * changes it with the anchor, on one NR channel with the same levels.
+ */
+internal fun SimRadio.withoutAnchorsPci(): SimRadio {
+    val anchor = primary?.takeIf { it.rat == Rat.LTE }?.pci ?: return this
+    if (cells.none { it.rat == Rat.NR && it.pci == anchor }) return this
+    return copy(cells = cells.map { if (it.rat == Rat.NR && it.pci == anchor) it.copy(pci = null) else it })
+}
+
+/**
  * Clears NR zeros meaning "not measured": a Shannon modem (Exynos 5400) gives an unread SS-SINR and timing advance as 0
  * together, CSI-SINR as 0 without CSI levels. A real 0 dB has a non-zero (or no) timing advance, or CSI RSRP or RSRQ.
  */
@@ -426,7 +481,7 @@ internal fun SimRadio.withNrLeg(state: String?, tellsConnected: Boolean): SimRad
         AndroidNetwork.NR_NOT_RESTRICTED -> if (tellsConnected) false else null
         else -> null
     } ?: return this
-    if (leg) return if (mode == NetworkMode.NR_NSA) this else copy(mode = NetworkMode.NR_NSA)
+    if (leg) return withListedLeg().let { if (it.mode == NetworkMode.NR_NSA) it else it.copy(mode = NetworkMode.NR_NSA) }
     if (mode != NetworkMode.NR_NSA && cells.none { it.rat == Rat.NR && it.role == CellRole.SECONDARY }) return this
     val kept = cells.mapNotNull { cell ->
         when {
@@ -436,6 +491,15 @@ internal fun SimRadio.withNrLeg(state: String?, tellsConnected: Boolean): SimRad
         }
     }
     return copy(mode = if (mode == NetworkMode.NR_NSA) NetworkMode.LTE else mode, cells = kept.ordered())
+}
+
+/**
+ * Beside an LTE anchor with NR up, the only NR cell listed is the leg: until its first levels come (1–5 s on an SM8650)
+ * nothing else marks it, and it reads as a neighbour. Of several, nothing tells which.
+ */
+private fun SimRadio.withListedLeg(): SimRadio {
+    val leg = cells.filter { it.rat == Rat.NR }.singleOrNull()?.takeIf { it.role == CellRole.NEIGHBOUR } ?: return this
+    return copy(cells = cells.map { if (it === leg) it.copy(role = CellRole.SECONDARY) else it }.ordered())
 }
 
 /**
@@ -483,10 +547,10 @@ internal fun modeOf(told: NetworkMode, serving: RadioCell?): NetworkMode {
 
 /**
  * A SIM's cells in order and its network mode, from Android's cells and network type ([told]): the serving cell is the
- * first PRIMARY one left after [withoutSideLegs].
+ * first PRIMARY one left after [withoutSideLegs] and [withoutNamelessServing].
  */
 internal fun servingOf(cells: List<RadioCell>, told: NetworkMode): Pair<List<RadioCell>, NetworkMode> {
-    val listed = cells.withoutSideLegs(told).withoutEmptyTwins().ordered()
+    val listed = cells.withoutSideLegs(told).withoutEmptyTwins().withoutNamelessServing().ordered()
     return listed to modeOf(told, listed.firstOrNull { it.role == CellRole.PRIMARY })
 }
 
@@ -508,6 +572,14 @@ internal fun List<RadioCell>.withoutSideLegs(told: NetworkMode): List<RadioCell>
 internal fun List<RadioCell>.withoutEmptyTwins(): List<RadioCell> = filterNot { cell ->
     cell.role == CellRole.NEIGHBOUR && cell.pci != null && cell.arfcn != null && cell.rsrp == null && cell.rsrq == null && cell.rssi == null && cell.sinr == null &&
         any { it.role != CellRole.NEIGHBOUR && it.rat == cell.rat && it.arfcn == cell.arfcn && it.pci == cell.pci }
+}
+
+/**
+ * Leaves out a serving cell without a PCI beside one with it: at a handover the phone's signal report still has the levels
+ * of the cell just left, listed as a second serving one, and stronger it would come first.
+ */
+internal fun List<RadioCell>.withoutNamelessServing(): List<RadioCell> = filterNot { cell ->
+    cell.role == CellRole.PRIMARY && cell.pci == null && any { it.role == CellRole.PRIMARY && it.rat == cell.rat && it.pci != null }
 }
 
 /** A SIM's network mode from its serving cell alone, for when the network type is unknown. */

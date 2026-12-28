@@ -2,6 +2,7 @@ package com.efira.app.modem
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 /** App lines for the modem log are queued until a log is open and never repeated back to back. */
@@ -28,5 +29,26 @@ class ModemJournalTest {
         ModemJournal.add("journal test: MBN read failed: no list")
         assertEquals(listOf("-1 journal test: MBN read failed: no list"), taken)
         assertTrue(ModemJournal.drain().isEmpty())
+    }
+
+    @Test
+    fun theLinesOfTheRunBeforeAreKept() {
+        val folder = java.nio.file.Files.createTempDirectory("journal").toFile()
+        fun settled(name: String, text: String): String {
+            val file = java.io.File(folder, name)
+            repeat(100) { if (file.isFile && text in file.readText()) return file.readText() else Thread.sleep(20) }
+            return if (file.isFile) file.readText() else ""
+        }
+        try {
+            ModemJournal.keepIn(folder)
+            ModemJournal.note("Forcing: a lock was refused")
+            assertTrue("a lock was refused" in settled("journal.txt", "refused"))
+            // The app starts again.
+            ModemJournal.keepIn(folder)
+            assertTrue("a lock was refused" in ModemJournal.before(folder)!!)
+            assertFalse("a lock was refused" in settled("journal.txt", "never"))
+        } finally {
+            folder.deleteRecursively()
+        }
     }
 }

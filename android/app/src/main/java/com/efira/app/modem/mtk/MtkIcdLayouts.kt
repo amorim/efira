@@ -33,6 +33,8 @@ internal object MtkIcdLayouts {
     const val LTE_CSF_PUSCH = 0x7016
     const val LTE_CONFIG = 0x7018
     const val LTE_RX = 0x701A
+    const val LTE_TB0_KPI = 0x701C
+    const val LTE_TB1_KPI = 0x701D
     const val LTE_MAC_DL = 0x7080
     const val LTE_MAC_UL = 0x7081
     const val LTE_RACH_LATENCY = 0x7082
@@ -224,6 +226,14 @@ internal object MtkIcdLayouts {
             EL1 Measurement MIMO Rx Avg Information
             1 | Carrier type@8+3; DL RSRP RX0@32+16; DL RSRP RX1@48+16; DL RSRP RX2@64+16; DL RSRP RX3@80+16; DL SINR RX0@160+16; DL SINR RX1@176+16; DL SINR RX2@192+16; DL SINR RX3@208+16; DL RSRQ RX0@224+16; DL RSRQ RX1@240+16; DL RSRQ RX2@256+16; DL RSRQ RX3@272+16
             2 | Carrier type@8+3; DL RSRP RX0@32+16; DL RSRP RX1@48+16; DL RSRP RX2@64+16; DL RSRP RX3@80+16; DL SINR RX0@176+16; DL SINR RX1@192+16; DL SINR RX2@208+16; DL SINR RX3@224+16; DL RSRQ RX0@256+16; DL RSRQ RX1@272+16; DL RSRQ RX2@288+16; DL RSRQ RX3@304+16
+        """,
+        0x701C to """
+            EL1 MIMO PDSCH Throughput TB0 KPI
+            1 | Serving Cell Index@22+3; MIMO PDSCH Throughput0@32+32; DL BLER0@64+7; DL TB Number0@78+10
+        """,
+        0x701D to """
+            EL1 MIMO PDSCH Throughput TB1 KPI
+            1 | Serving Cell Index@22+3; MIMO PDSCH Throughput1@32+32; DL BLER1@64+7; DL TB Number1@78+10
         """,
         0x7080 to """
             EL2 MAC Throughput DL
@@ -488,9 +498,9 @@ internal object MtkIcdLayouts {
         """,
         0x9500 to """
             NL1 TxPower Headroom Event
-            1 | TX power headroom@8+8
-            2 | TX power headroom@8+8; UL Cc Index@32+2
-            3,4 | TX power headroom@8+8; UL Cc Index@32+4
+            1 | TX power headroom@8+8; SFN@16+10; Subframe@26+4; Slot index@30+2
+            2 | TX power headroom@8+8; SFN@16+10; Subframe@26+4; Slot index@30+2; UL Cc Index@32+2
+            3,4 | TX power headroom@8+8; SFN@16+10; Subframe@26+4; Slot index@30+2; UL Cc Index@32+4
         """,
         0x9506 to """
             NL1 Timing Update Event

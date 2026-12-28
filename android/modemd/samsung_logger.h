@@ -9,12 +9,18 @@
  *   follow_joined()       where to go on in a recording joined midway
  *   real_mono()           the phone's own uptime clock, ms
  *   LOGGER_PROCESS        optional: how the recorder's command line begins, to tell a recording from a property left behind
+ *   log_set_up()          what is written into the folder before the logger's start, each file told to mark_made()
  *
  * A shipped phone starts the logger only after Samsung's one-time code, entered once in its own menu (the app does that),
  * which leaves /efs/sec_efs/.otp_auth: until then a refused start leaves the state "otp", and log_again() tries again. A
- * guard process stops the logger and removes the files of the run when the helper ends, however it ends. A recording that
- * was going on before is joined: neither stopped nor removed. inotify says when a file grows: FUSE passes the writes on;
- * what was read is given back to the file system at once (a hole in the file, FOLLOW_KEEP_HEAD kept).
+ * guard process stops the logger and removes the files of the run when the helper ends. A recording that was going on
+ * before is joined: neither stopped nor removed. inotify says when a file grows: FUSE passes the writes on; what was read
+ * is given back to the file system at once (a hole in the file, FOLLOW_KEEP_HEAD kept).
+ *
+ * The guard can go with the helper: Android ends every process of its debugging service at once when that restarts
+ * (debugging or the USB mode switched, Wi-Fi gone under wireless debugging), all the shell user's among them. The logger is
+ * the system's and records on, for nobody and until the phone restarts. So each run is noted in LOGGER_MARK, and the next
+ * helper ends one left behind before it starts its own ([mark_left], LOG_ENDING).
  */
 #ifndef SAMSUNG_LOGGER_H
 #define SAMSUNG_LOGGER_H
@@ -32,6 +38,10 @@
 #define LOGGER_ACTION LOGGER_APP ".cplogging.SilentLog.SILENT_LOG_"
 #define LOGGER_PROP "dev.silentlog.on"
 #define LOGGER_OTP "/efs/sec_efs/.otp_auth"
+#define XIAOMI_PROP "debug.offline_log.enable"
+#ifndef XIAOMI_MARK
+#define XIAOMI_MARK "/data/local/tmp/efira-xiaomi-log"
+#endif
 #ifndef LOGGER_AM                      /* the test has its own */
 #define LOGGER_AM "/system/bin/am"
 #endif
@@ -40,6 +50,9 @@
 #endif
 #ifndef LOGGER_PROC
 #define LOGGER_PROC "/proc"
+#endif
+#ifndef LOGGER_MARK                    /* one for all apps with these helpers: the phone has one logger */
+#define LOGGER_MARK "/data/local/tmp/efira-samsung-log"
 #endif
 #ifndef FOLLOW_START_MS
 #define FOLLOW_START_MS 10000          /* the logger's property is On this soon after the broadcast */
@@ -51,7 +64,14 @@
 #ifndef FOLLOW_OFF_MS
 #define FOLLOW_OFF_MS 25000            /* the property is cleared this soon after a stop: a stop right after a start waits up to 10 s */
 #endif
+#ifndef FOLLOW_ENDING_MS
+#define FOLLOW_ENDING_MS 40000         /* a run left behind, or being ended by its guard, is waited for this long */
+#endif
 #define FOLLOW_GONE_MS 10000           /* nothing read for this long: whether the recorder still runs is looked at */
+#define WATCH_LOOK_MS 1000             /* [log_watch]: its process is looked for this often */
+#ifndef WATCH_START_MS
+#define WATCH_START_MS 20000           /* ... and is there this soon after it was asked for */
+#endif
 #define FOLLOW_JOIN_TAIL (4 << 20)     /* a recording joined is read from this far before its end */
 #define FOLLOW_TURN_BYTES (4 << 20)    /* read at most this much between two looks at the requests: a write is read whole */
 #define FOLLOW_LOOK_MS 300             /* the folder is listed again this often without inotify */
@@ -61,14 +81,18 @@
 #define FOLLOW_KEEP_HEAD 65536         /* never given back: the head and the modem's start answer, for one who joins */
 
 /* What the logger is doing, as "log" says it. */
-enum { LOG_OFF, LOG_OTP, LOG_STARTING, LOG_READING, LOG_STOPPED, LOG_FAILED };
-static const char *const LOG_WORDS[] = {"off", "otp", "starting", "reading", "stopped", "failed"};
+enum { LOG_OFF, LOG_OTP, LOG_STARTING, LOG_READING, LOG_STOPPED, LOG_FAILED, LOG_ENDING, LOG_DIAL };   /* LOG_DIAL: only the dialer's code starts it */
+static const char *const LOG_WORDS[] = {"off", "otp", "starting", "reading", "stopped", "failed", "starting", "dial"};
 static int log_phase = LOG_OFF;
 static int log_outcome = LOG_STARTING; /* how the last start ended (LOG_OTP, LOG_FAILED): said while the next is on its way */
 static char log_why[160] = "";
 static char log_last[100] = "";        /* the last line the logger wrote about the start */
 static int log_debug_skip;             /* it refused the start because the debug level is LOW */
+static int log_taken = 0;              /* it was, for a helper of before: gone on with */
 static int log_joined = 0;             /* it was recording before this helper: not stopped, nothing removed */
+static int log_xiaomi = 0;             /* the logger is Xiaomi's (xiaomi_logger.h): told and seen otherwise, kept in order alike */
+static int log_watch = 0;              /* another starts and stops the recorder and keeps its files in order: they are only read */
+static const char *log_gone_to = NULL; /* then: the app's receiver the guard calls, as nobody else would have the recorder stopped */
 static int64_t log_asked = 0;          /* real ms of the last start broadcast; 0: none */
 static int64_t log_otp_checked = 0;    /* real ms of the last look at the logger's log for a refused start */
 static int64_t log_sent = 0;           /* wall ms just before the start broadcast: the logger's lines from then on count */
@@ -78,11 +102,14 @@ static int64_t follow_bytes = 0, rate_at = 0, rate_bytes = 0;
 static double follow_rate = 0;
 static int64_t gone_bytes = 0, gone_at = 0;   /* what was read when something last was, and when */
 
-static int prop_on(const char *name) {
+/* What the logger's property says: it records, or is to. */
+static int logger_on(void) {
     char v[PROP_VALUE_MAX] = "";
-    __system_property_get(name, v);
-    return !strcasecmp(v, "On");
+    __system_property_get(log_xiaomi ? XIAOMI_PROP : LOGGER_PROP, v);
+    return !strcasecmp(v, log_xiaomi ? "true" : "On");
 }
+
+static const char *mark_path(void) { return log_xiaomi ? XIAOMI_MARK : LOGGER_MARK; }
 
 /* Runs `am` with [args], output dropped, and waits for it (it takes up to two seconds; a stuck command is killed at
  * FOLLOW_AM_MS). */
@@ -113,7 +140,16 @@ static int run_am(char *const args[]) {
     return -1;
 }
 
+#include "xiaomi_logger.h"
+
+static int xiaomi_dialed(void) { return log_xiaomi && xiaomi_way == XIAOMI_DIAL; }
+
 static void logger_broadcast(const char *what) {
+    if (log_xiaomi) {
+        if (strcmp(what, "START")) xiaomi_set(0);
+        else xiaomi_start();
+        return;
+    }
     char action[96];
     snprintf(action, sizeof action, "%s%s", LOGGER_ACTION, what);
     char *start[] = {"am", "broadcast", "--receiver-foreground", "--include-stopped-packages", "--user", "0", "-n", LOGGER_RECEIVER, "-a", action, LOGGER_START_EXTRA, NULL};
@@ -124,17 +160,18 @@ static void logger_broadcast(const char *what) {
 /* The logger's app ended between a stop and the end of its recorder leaves the property on for good: it then takes neither
  * a start nor a stop. Its "save" has no such check, and stops what there is. */
 static void logger_clear(void) {
+    if (log_xiaomi) { xiaomi_set(0); return; }
     char *save[] = {"am", "broadcast", "--receiver-foreground", "--include-stopped-packages", "--user", "0", "-n", LOGGER_RECEIVER, "-a", LOGGER_APP ".cplogging.SAVE_SILENT_LOG", NULL};
     run_am(save);
 }
 
-/* The property is on, and there is no recorder: known only where the processes of others can be seen. */
-static int logger_gone(void) {
+/* The recorder's process: 1 there, 0 not, -1 where the processes of others cannot be seen. */
+static int logger_process(void) {
 #ifdef LOGGER_PROCESS
     char line[64];
     int seen = 0;
     DIR *d = opendir(LOGGER_PROC);
-    if (!d) return 0;
+    if (!d) return -1;
     for (struct dirent *e; (e = readdir(d)); ) {
         if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
         char path[300];
@@ -146,27 +183,31 @@ static int logger_gone(void) {
         if (n <= 0) continue;
         line[n] = 0;
         if (!strcmp(e->d_name, "1")) seen = 1;
-        if (strstr(line, LOGGER_PROCESS)) { closedir(d); return 0; }
+        if (strstr(line, LOGGER_PROCESS)) { closedir(d); return 1; }
     }
     closedir(d);
-    return seen;
+    return seen ? 0 : -1;
 #else
-    return 0;
+    return -1;
 #endif
 }
 
+/* There is no recorder, whatever the property says. */
+static int logger_gone(void) { return !logger_process(); }
+
 /* Whether someone else's recording is on: a property left behind is cleared first. */
 static int logger_records(void) {
-    if (!prop_on(LOGGER_PROP)) return 0;
+    if (!logger_on()) return 0;
     if (!logger_gone()) return 1;
     logger_clear();
-    for (int64_t until = real_mono() + FOLLOW_START_MS; prop_on(LOGGER_PROP) && real_mono() < until; ) usleep(200 * 1000);
-    return prop_on(LOGGER_PROP);
+    for (int64_t until = real_mono() + FOLLOW_START_MS; logger_on() && real_mono() < until; ) usleep(200 * 1000);
+    return logger_on();
 }
 
 /* Ends the logger's app process (not force-stop: it shares the system uid), and with it its logcat children and
  * notification. Background kill only: its service is stopped first, which ends its foreground state. */
 static void logger_app_end(void) {
+    if (log_xiaomi) return;            /* part of the system: it stays */
     char *stop[] = {"am", "stopservice", "--user", "0", "-n", LOGGER_SERVICE, NULL};
     char *kill_it[] = {"am", "kill", "--user", "0", LOGGER_APP, NULL};
     run_am(stop);
@@ -182,6 +223,7 @@ static int otp_absent(void) {
 /* This build asks for the code (com.sec.modem.settings reads the same property), and there is none: known for sure only
  * where the shell user may look. */
 static int code_missing(void) {
+    if (log_xiaomi) return 0;
     char v[PROP_VALUE_MAX] = "";
     __system_property_get("ro.boot.em.status", v);
     if (strcmp(v, "0x0") && strcmp(v, "0x2")) return 0;
@@ -245,6 +287,7 @@ struct capture_find {
 static size_t follow_parse(const uint8_t *bytes, size_t n);
 static void follow_fresh(void);
 static void follow_joined(int64_t size);
+static void mark_run(const char *capture);
 
 #ifdef __APPLE__
 #define WRITTEN_NS(st) ((int64_t)(st).st_mtimespec.tv_sec * 1000000000LL + (st).st_mtimespec.tv_nsec)
@@ -265,7 +308,7 @@ static void capture_scan(const char *dir, int depth, struct capture_find *found)
         int kind = CAPTURE_KIND(e->d_name);
         if (kind > 0 && kind < CAPTURE_RANKS) {
             struct stat st;
-            if (stat(path, &st) || (!log_joined && st.st_mtime < follow_since - 2)) continue;
+            if (stat(path, &st) || ((!log_joined || log_watch) && st.st_mtime < follow_since - 2)) continue;
             int64_t at = WRITTEN_NS(st);
             if (follow_fd >= 0 && (at < follow_written || !strcmp(path, follow_file) || !strcmp(path, follow_before))) continue;
             char *have = found->path[kind];
@@ -307,6 +350,10 @@ static int next_capture(char *out, size_t size, int *kind) {
     if (kind) *kind = pick;
     return 1;
 }
+
+static void remove_run(int folder_was, time_t since);
+static int remove_newer(const char *path, time_t since);
+#include "xiaomi_folders.h"
 
 /* The events of the folder: a write to the capture ends the wait, a file come or gone has the folder listed. */
 static int follow_watching(void) {
@@ -432,8 +479,13 @@ static void follow_open(const char *path, int kind, int tail) {
     follow_offset = 0;
     follow_freed = FOLLOW_KEEP_HEAD;
     if (follow_fd < 0) return;
-    if (!log_joined) follow_free_fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (!log_joined && !log_watch) {
+        mark_run(path);
+        follow_free_fd = open(path, O_WRONLY | O_CLOEXEC);
+    }
     struct stat st;
+    /* Known before anything is in it: a file still empty is not followed by the ones before it. */
+    if (!fstat(follow_fd, &st)) follow_written = WRITTEN_NS(st);
     if (tail && !fstat(follow_fd, &st) && st.st_size > FOLLOW_JOIN_TAIL * 2) {
         follow_joined(st.st_size);
     }
@@ -449,14 +501,15 @@ static void follow_look(void) {
     follow_woken = 0;
     char path[400];
     int kind = 0;
+    if (log_xiaomi && follow_fd < 0) xiaomi_settle();
     if (!next_capture(path, sizeof path, &kind)) return;
     int first = follow_fd < 0, was = follow_kind;
     if (!first) {
         follow_read(INT64_MAX);
-        if (!log_joined && kind == was) unlink(follow_file);
+        if (!log_joined && !log_watch && kind == was) unlink(follow_file);
         follow_woken = 1;                  /* there may be one more after it */
     }
-    follow_open(path, kind, first && log_joined);
+    follow_open(path, kind, first && (log_joined || log_taken));
 }
 
 /* ── The logger ───────────────────────────────────────────────────────── */
@@ -469,7 +522,18 @@ static void guard_tell(char what);
 enum { GUARD_NOTHING, GUARD_STOP };
 
 static void log_start(void) {
-    if (prop_on(LOGGER_PROP)) {
+    if (log_watch) {
+        log_phase = LOG_STARTING;
+        log_asked = real_mono();
+        return;
+    }
+    if (xiaomi_dialed()) {
+        log_phase = log_outcome = LOG_DIAL;
+        log_asked = real_mono();
+        guard_tell(GUARD_STOP);
+        return;
+    }
+    if (logger_on()) {
         log_phase = LOG_READING;
         return;
     }
@@ -485,19 +549,41 @@ static void log_start(void) {
     logger_broadcast("START");
 }
 
+static void log_ending(int on, int64_t now);
+
+/* [log_watch]: whether the recorder runs, by its process: its property is closed to the shell user. */
+static void watch_turn(int64_t now) {
+    static int64_t looked;
+    if (looked && now - looked < WATCH_LOOK_MS) return;
+    looked = now;
+    if (!logger_gone()) {
+        if (!access(follow_dir, R_OK | X_OK)) { log_phase = LOG_READING; return; }
+        log_phase = log_outcome = LOG_FAILED;
+        snprintf(log_why, sizeof log_why, "this phone's firmware keeps the modem's log closed (%s)", strerror(errno));
+    } else if (log_phase == LOG_READING) {
+        log_phase = LOG_STOPPED;
+        log_asked = now;
+    } else if (log_phase == LOG_STARTING && now - log_asked > WATCH_START_MS) {
+        log_phase = log_outcome = LOG_FAILED;
+        snprintf(log_why, sizeof log_why, "the phone's logger did not start");
+    }
+}
+
 /* One turn of the logger's state; the files are read in LOG_READING. Whether more of them waits to be read. */
 static int log_turn(void) {
     int more = 0;
     int64_t now = real_mono();
-    int on = prop_on(LOGGER_PROP);
-    switch (log_phase) {
+    int on = logger_on();
+    if (log_watch) watch_turn(now);
+    else switch (log_phase) {
     case LOG_STARTING:
         if (on) {
             /* The daemon writes: the app's process and its AP logcat copies may go. */
             if (!LOGGER_APP_STAYS) logger_app_end();
             log_phase = LOG_READING;
         } else {
-            if (now - log_asked >= 800 && (!log_otp_checked || now - log_otp_checked >= 700)) {
+            if (log_xiaomi && xiaomi_ask(now)) log_asked = now;
+            else if (now - log_asked >= 800 && (!log_otp_checked || now - log_otp_checked >= 700)) {
                 log_otp_checked = now;
                 if (logger_refused()) log_phase = LOG_OTP;
                 else if (log_debug_skip) {
@@ -516,14 +602,23 @@ static int log_turn(void) {
         break;
     case LOG_READING:
         if (!on) {
-            log_phase = LOG_STOPPED;
+            log_phase = xiaomi_dialed() ? LOG_DIAL : LOG_STOPPED;
             log_asked = now;
         } else if (follow_bytes != gone_bytes) {
             gone_bytes = follow_bytes;
             gone_at = now;
-        } else if (now - gone_at > FOLLOW_GONE_MS) {
+        } else if (now - gone_at > (log_xiaomi ? XIAOMI_GONE_MS : FOLLOW_GONE_MS)) {
             gone_at = now;
-            if (logger_gone()) logger_clear();
+            if (logger_gone()) {
+                if (xiaomi_dialed()) log_phase = LOG_DIAL;
+                else logger_clear();
+            }
+        }
+        break;
+    case LOG_DIAL:
+        if (on && !logger_gone()) {
+            log_phase = LOG_READING;
+            gone_at = now;
         }
         break;
     case LOG_STOPPED:
@@ -542,12 +637,15 @@ static int log_turn(void) {
         log_otp_absent = absent;
         break;
     }
+    case LOG_ENDING:
+        log_ending(on, now);
+        break;
     }
     if (log_phase == LOG_READING) {
         log_outcome = LOG_STARTING;
         log_why[0] = 0;
     }
-    if (log_phase == LOG_READING || (log_phase == LOG_STOPPED && follow_fd >= 0)) {
+    if (log_phase == LOG_READING || ((log_phase == LOG_STOPPED || log_phase == LOG_DIAL) && follow_fd >= 0)) {
         follow_look();
         more = follow_read(FOLLOW_TURN_BYTES) >= FOLLOW_TURN_BYTES || (follow_woken && follow_fd >= 0);
     }
@@ -559,16 +657,19 @@ static int log_turn(void) {
     return more;
 }
 
-/* Stops the logger once this helper is gone, however it went (the app killed, Shizuku stopped): it would write on by
- * itself, megabytes a second. A process of its own, told over a pipe whether there is anything to stop. */
+/* Stops the logger once this helper is gone (the app killed, Shizuku stopped): it would write on by itself, megabytes a
+ * second. A process of its own, told over a pipe whether there is anything to stop. */
 static int guard_fd = -1;
+static pid_t guard_pid;
+static void guard_waits(void);
 
 static void start_guard(time_t since) {
     int ends[2];
     if (pipe(ends) != 0) return;
     fcntl(ends[0], F_SETFD, FD_CLOEXEC);
     fcntl(ends[1], F_SETFD, FD_CLOEXEC);
-    if (fork() == 0) {
+    guard_pid = fork();
+    if (guard_pid == 0) {
         setsid();
         for (int fd = 3; fd < 256; fd++) if (fd != ends[0]) close(fd);
         signal(SIGTERM, SIG_IGN);
@@ -582,17 +683,26 @@ static void start_guard(time_t since) {
             if (got == 1) { last = c; told = real_mono(); }
             else if (got == 0 || errno != EINTR) break;
         }
+        if (log_gone_to) execl(LOGGER_AM, "am", "broadcast", "--receiver-foreground", "--include-stopped-packages", "-n", log_gone_to, (char *)NULL);
+        if (xiaomi_dialed()) {
+            guard_waits();
+            _exit(0);
+        }
         if (last == GUARD_STOP) {
             /* A start still on its way would come after a stop: it is waited for. The receiver ignores a stop while the
              * logger is off (after seven seconds of looking). */
-            while (!prop_on(LOGGER_PROP) && real_mono() - told < FOLLOW_START_MS) usleep(200 * 1000);
-            if (prop_on(LOGGER_PROP)) logger_broadcast("STOP");
+            while (!logger_on() && real_mono() - told < FOLLOW_START_MS) usleep(200 * 1000);
+            if (logger_on()) logger_broadcast("STOP");
             int64_t until = real_mono() + FOLLOW_OFF_MS;
-            while (prop_on(LOGGER_PROP) && real_mono() < until) usleep(200 * 1000);
+            while (logger_on() && real_mono() < until) {
+                usleep(200 * 1000);
+                if (log_xiaomi) xiaomi_stop_again();
+            }
             usleep(300 * 1000);
-            if (!prop_on(LOGGER_PROP)) logger_app_end();   /* it clears the property: not before that */
+            if (!logger_on()) logger_app_end();   /* it clears the property: not before that */
             remove_run(log_folder_was, since);
         }
+        if (!logger_on()) unlink(mark_path());
         _exit(0);
     }
     close(ends[0]);
@@ -622,16 +732,251 @@ static int remove_newer(const char *path, time_t since) {
 }
 
 static void remove_run(int folder_was, time_t since) {
+    if (log_xiaomi) { xiaomi_remove(since); return; }
     /* A folder that was not there is removed whole; otherwise only what is newer than the run. */
     int left = remove_newer(follow_root, folder_was ? since : 0);
     if (!folder_was && !left) rmdir(follow_root);
+}
+
+/* ── The mark of a run ────────────────────────────────────────────────── */
+
+/* LOGGER_MARK: "<the helper's pid> <its guard's>", then a line for each thing the run has made: "run <path>", a folder of
+ * captures (or a capture where the logger makes none), and "own <path>", a file this helper wrote. The guard removes it. */
+struct mark {
+    int helper, guard;
+    int runs, known;                   /* its "run" lines, and whether the capture asked about lies in one */
+};
+static int log_marked;                 /* this helper's run has its mark */
+static char mark_noted[400];           /* the last "run" line of it */
+static int64_t ending_since;           /* real ms since when a run left behind is being ended */
+static int ending_told;                /* the logger has been told to stop it */
+
+static void mark_line(const char *what, const char *path) {
+    int fd = log_marked ? open(mark_path(), O_WRONLY | O_APPEND | O_CLOEXEC) : -1;
+    if (fd < 0) return;
+    dprintf(fd, "%s %s\n", what, path);
+    close(fd);
+}
+
+static void mark_made(const char *path) { mark_line("own", path); }
+
+static void mark_run(const char *capture) {
+    char run[400];
+    const size_t n = strlen(follow_dir);
+    if (strncmp(capture, follow_dir, n) || capture[n] != '/') return;
+    snprintf(run, sizeof run, "%s", capture);
+    char *rest = strchr(run + n + 1, '/');
+    if (rest) *rest = 0;
+    if (!strcmp(run, mark_noted)) return;
+    snprintf(mark_noted, sizeof mark_noted, "%s", run);
+    mark_line("run", run);
+}
+
+static void mark_begin(void) {
+    unlink(mark_path());               /* Shizuku may have run as root before */
+    mark_noted[0] = 0;
+    int fd = open(mark_path(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    log_marked = dprintf(fd, "%d %d\n", (int)getpid(), (int)guard_pid) > 0;
+    close(fd);
+}
+
+static int path_inside(const char *path, const char *folder) {
+    const size_t n = strlen(folder);
+    return n && !strncmp(path, folder, n) && (!path[n] || path[n] == '/');
+}
+
+static int mark_read(struct mark *m, const char *capture) {
+    char line[500];
+    memset(m, 0, sizeof *m);
+    FILE *f = fopen(mark_path(), "r");
+    if (!f) return 0;
+    const int there = fgets(line, sizeof line, f) && sscanf(line, "%d %d", &m->helper, &m->guard) == 2;
+    while (there && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\n")] = 0;
+        if (strncmp(line, "run ", 4)) continue;
+        m->runs++;
+        m->known |= path_inside(capture, line + 4);
+    }
+    fclose(f);
+    return there;
+}
+
+static void path_drop(const char *path) {
+    struct stat st;
+    if (lstat(path, &st)) return;
+    if (!S_ISDIR(st.st_mode)) { unlink(path); return; }
+    remove_newer(path, 0);
+    rmdir(path);
+}
+
+/* Removes what the run with the mark left, nothing else and only below the logger's folder; the folders if that empties
+ * them; and the mark. */
+static void mark_clean(void) {
+    char line[500], path[700];
+    const size_t n = strlen(follow_root);
+    FILE *f = fopen(mark_path(), "r");
+    if (f) {
+        while (fgets(line, sizeof line, f)) {
+            line[strcspn(line, "\n")] = 0;
+            const int run = !strncmp(line, "run ", 4);
+            const char *what = line + 4;
+            const int inside = log_xiaomi ? xiaomi_inside(what) : !strncmp(what, follow_root, n) && what[n] == '/';
+            if ((!run && strncmp(line, "own ", 4)) || !inside || strstr(what, "/..")) continue;
+            path_drop(what);
+            if (!run) continue;
+            snprintf(path, sizeof path, "%s/ap_silentlog%s", follow_root, strrchr(what, '/'));   /* the phone's own log of that run */
+            path_drop(path);
+        }
+        fclose(f);
+        unlink(mark_path());
+    }
+    if (log_xiaomi) {
+        /* Each stop writes these anew: after a run with a mark they are of its own. */
+        if (f && xiaomi_way != XIAOMI_MTB) xiaomi_copies(0);
+        xiaomi_drop();
+        return;
+    }
+    snprintf(path, sizeof path, "%s/ap_silentlog", follow_root);
+    rmdir(path);
+    rmdir(follow_dir);
+    rmdir(follow_root);
+}
+
+/* Whether [pid] is a process of these helpers. One whose command line cannot be seen is taken for one. */
+static int helper_runs(int pid) {
+    if (pid <= 1 || pid == getpid() || (kill(pid, 0) && errno != EPERM)) return 0;
+    char path[64], line[200];
+    snprintf(path, sizeof path, LOGGER_PROC "/%d/cmdline", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 1;
+    ssize_t n = read(fd, line, sizeof line - 1);
+    close(fd);
+    line[n > 0 ? n : 0] = 0;           /* empty: it has ended, and nobody has asked how */
+    return strstr(line, "efira") != NULL;
+}
+
+/* Whether a run of a helper that is gone is still to be ended: its guard is at it, or went too and the logger records on.
+ * What is left of one that has ended otherwise is removed. */
+static int mark_left(void) {
+    struct mark m;
+    char capture[400] = "";
+    next_capture(capture, sizeof capture, NULL);
+    if (!mark_read(&m, capture) || helper_runs(m.helper)) return 0;
+    if (helper_runs(m.guard)) return 1;
+    if (!logger_on()) {
+        mark_clean();
+        return 0;
+    }
+    return m.known || !m.runs;         /* else someone has started a recording of their own since */
+}
+
+static void log_set_up(void);
+
+/* LOG_DIAL: nobody but the user stops the logger. The guard waits for that, however long, and removes the run then; a helper
+ * that comes meanwhile goes on with the run, and has a guard of its own named in the mark. */
+#ifndef GUARD_LOOK_MS
+#define GUARD_LOOK_MS 2000
+#endif
+static void guard_waits(void) {
+    struct mark m;
+    while (mark_read(&m, "") && m.guard == getpid()) {
+        if (!logger_on() && logger_process() != 1) {
+            mark_clean();
+            return;
+        }
+        usleep(GUARD_LOOK_MS * 1000);
+    }
+}
+
+/* Goes on with the run of a helper that is gone, the logger recording still: its mark becomes this one's. */
+static void mark_take(void) {
+    static char kept[8192];
+    size_t n = 0;
+    FILE *f = fopen(mark_path(), "r");
+    if (f) {
+        if (fgets(kept, sizeof kept, f)) n = fread(kept, 1, sizeof kept, f);
+        fclose(f);
+    }
+    mark_begin();
+    int fd = log_marked ? open(mark_path(), O_WRONLY | O_APPEND | O_CLOEXEC) : -1;
+    if (fd < 0) return;
+    if (write(fd, kept, n) != (ssize_t)n) { /* what it has not is left on the phone */ }
+    close(fd);
+}
+
+static void log_take(void) {
+    log_joined = 0;
+    log_taken = 1;
+    follow_since = 0;                  /* its captures are older than this helper */
+    start_guard(time(NULL));
+    mark_take();
+    log_set_up();
+    log_start();
+    if (logger_on() && !logger_gone()) log_phase = LOG_READING;
+}
+
+/* Begins this helper's own run, or joins the recording of someone else. */
+static void log_begin(void) {
+    struct stat st;
+    log_folder_was = stat(follow_root, &st) == 0;
+    if (log_xiaomi) xiaomi_seen();
+    log_joined = logger_records();
+    follow_since = time(NULL);
+    if (!log_joined) {
+        start_guard(follow_since);
+        mark_begin();
+        log_set_up();
+    }
+    log_start();
+}
+
+static void log_open(void) {
+    if (log_watch) {
+        log_joined = !logger_gone();
+        follow_since = time(NULL);
+        if (log_gone_to) start_guard(follow_since);
+        log_start();
+        return;
+    }
+    if (log_xiaomi) xiaomi_settle();
+    if (!mark_left()) {
+        log_begin();
+        return;
+    }
+    if (xiaomi_dialed() && logger_on()) {
+        log_take();
+        return;
+    }
+    log_phase = LOG_ENDING;
+    ending_since = real_mono();
+    ending_told = 0;
+}
+
+/* LOG_ENDING: the guard of the run left behind is waited for; without one the logger is stopped here. Then this helper's
+ * begins. One that does not end in FOLLOW_ENDING_MS is joined. */
+static void log_ending(int on, int64_t now) {
+    struct mark m;
+    if (now - ending_since < FOLLOW_ENDING_MS) {
+        if (mark_read(&m, "") && helper_runs(m.guard)) return;
+        if (on && xiaomi_dialed()) { log_take(); return; }
+        if (on) {
+            if (ending_told) return;
+            ending_told = 1;
+            if (logger_gone()) logger_clear();
+            else logger_broadcast("STOP");
+            return;
+        }
+    }
+    if (!on) mark_clean();
+    log_begin();
 }
 
 /* The app asks for a start now (the one-time code has been taken). */
 static void log_again(void) {
     log_outcome = LOG_STARTING;
     log_why[0] = 0;
-    if (log_phase != LOG_READING && log_phase != LOG_STARTING) {
+    if (log_phase != LOG_READING && log_phase != LOG_STARTING && log_phase != LOG_ENDING) {
         log_asked = 0;
         log_start();
     }

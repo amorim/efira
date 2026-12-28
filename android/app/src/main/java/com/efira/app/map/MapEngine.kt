@@ -13,8 +13,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
 import com.efira.app.R
 import com.efira.app.core.FileSite
-import com.efira.app.core.SiteNetwork
 import com.efira.app.core.MapStyleId
+import com.efira.app.core.PetalStrength
+import com.efira.app.core.SiteLink
+import com.efira.app.core.SiteNetwork
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -34,6 +36,7 @@ import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.PropertyValue
 import org.maplibre.android.style.layers.SymbolLayer
 import org.maplibre.android.style.layers.TransitionOptions
+import org.maplibre.android.style.sources.GeoJsonOptions
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.TileSet
 import org.maplibre.android.style.sources.VectorSource
@@ -664,11 +667,13 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     }
 
     private var petalsOn = true
+    private var petalStrength = PetalStrength.CLEAR
 
     /** Shows where the sites' antennas look, or not. */
-    fun setFileAzimuths(on: Boolean) {
-        if (on == petalsOn) return
+    fun setFileAzimuths(on: Boolean, strength: PetalStrength) {
+        if (on == petalsOn && strength == petalStrength) return
         petalsOn = on
+        petalStrength = strength
         style?.let { paintPetals(it, fade = true) }
     }
 
@@ -717,7 +722,6 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             style.addLayerBelow(
                 LineLayer(each.line, set.source).withSourceLayer(FileSiteLayer.NAME).withProperties(
                     PropertyFactory.lineOpacity(unseen),
-                    PropertyFactory.lineWidth(Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(13, 0.6f), Expression.stop(17, 1.2f))),
                     PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
                     // A sector has one edge, its longest petal's.
                 ).also { it.setFilter(Expression.all(whose, Expression.not(Expression.has("s")))); it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
@@ -726,14 +730,39 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         }
     }
 
+    /**
+     * How strong the petals are: their fill from afar and near, as see-through as that is, their edge so too, and how much
+     * wider it is than the thinnest. [guess] and [guessEdge] are those of the directions that are not the files'.
+     */
+    private class PetalInk(val far: Float, val near: Float, val edgeFar: Float, val edgeNear: Float, val width: Float, val guess: Float, val guessEdge: Float)
+
+    /**
+     * Stronger over imagery, where a pale petal is lost among roofs and fields, and over a dark map than a light one. More
+     * by the edge than by the fill: a mast's bands lie over one another, and six of them would hide the map.
+     */
+    private val petalInk: PetalInk
+        get() {
+            val satellite = styleId.isSatellite
+            return when (petalStrength) {
+                PetalStrength.FAINT -> if (satellite) PetalInk(0.1f, 0.13f, 0.45f, 0.7f, 1f, 0.08f, 0.6f) else PetalInk(0.08f, 0.11f, 0.25f, 0.5f, 1f, 0.065f, 0.45f)
+                PetalStrength.CLEAR -> when {
+                    satellite -> PetalInk(0.1f, 0.2f, 0.55f, 0.95f, 1.5f, 0.15f, 0.95f)
+                    dark -> PetalInk(0.09f, 0.18f, 0.4f, 0.9f, 1.5f, 0.14f, 0.9f)
+                    else -> PetalInk(0.08f, 0.16f, 0.35f, 0.75f, 1.3f, 0.1f, 0.8f)
+                }
+                PetalStrength.BOLD -> when {
+                    satellite -> PetalInk(0.15f, 0.3f, 0.8f, 1f, 2.2f, 0.26f, 1f)
+                    dark -> PetalInk(0.14f, 0.28f, 0.7f, 1f, 2.2f, 0.25f, 1f)
+                    else -> PetalInk(0.12f, 0.25f, 0.6f, 1f, 2f, 0.2f, 1f)
+                }
+            }
+        }
+
     /** Gives the petals their colours and strength, none to those off the map. */
     private fun paintPetals(style: Style, fade: Boolean) {
         val shown = fileSites?.networks.orEmpty().map(FileSites::owner).toSet()
         val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
-        // Stronger over imagery, where a pale petal is lost among roofs and fields.
-        val satellite = styleId.isSatellite
-        val (far, near) = if (satellite) 0.1f to 0.13f else 0.08f to 0.11f
-        val (edgeFar, edgeNear) = if (satellite) 0.45f to 0.7f else 0.25f to 0.5f
+        val ink = petalInk
         fun byZoom(vararg stops: Pair<Double, Float>) =
             Expression.interpolate(Expression.linear(), Expression.zoom(), *stops.map { Expression.stop(it.first, it.second) }.toTypedArray())
         for (set in petals) for (each in set.layers) {
@@ -743,6 +772,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
             fill.fillColorTransition = fading
             line.lineOpacityTransition = fading
             line.lineColorTransition = fading
+            line.lineWidthTransition = fading
             val color = { network: SiteNetwork -> android.graphics.Color.BLACK or network.look.rgb }
             val left = each.networks.map(FileSites::owner).filter { it in shown }
             if (each.networks.size == 1) {
@@ -757,8 +787,11 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                 line.setFilter(Expression.all(whose, Expression.not(Expression.has("s"))))
             }
             if (petalsOn && left.isNotEmpty() && set.key == fileSites?.all?.key) {
-                fill.setProperties(PropertyFactory.fillOpacity(byZoom(13.0 to far * 0.6f, 15.0 to far, 17.0 to near)))
-                line.setProperties(PropertyFactory.lineOpacity(byZoom(13.0 to edgeFar, 15.5 to edgeNear)))
+                fill.setProperties(PropertyFactory.fillOpacity(byZoom(13.0 to ink.far * 0.6f, 15.0 to ink.far, 17.0 to ink.near)))
+                line.setProperties(
+                    PropertyFactory.lineOpacity(byZoom(13.0 to ink.edgeFar, 15.5 to ink.edgeNear)),
+                    PropertyFactory.lineWidth(byZoom(13.0 to 0.6f * ink.width, 17.0 to 1.2f * ink.width)),
+                )
             } else {
                 fill.setProperties(PropertyFactory.fillOpacity(0f))
                 line.setProperties(PropertyFactory.lineOpacity(0f))
@@ -787,14 +820,15 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     private fun fadeEstimates(style: Style, turn: Int, fade: Boolean) {
         val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
         val shown = petalsOn && turn == estimatesTurn
-        val satellite = styleId.isSatellite
+        val ink = petalInk
         (style.getLayer(LAYER_ESTIMATES + turn) as? FillLayer)?.run {
             fillOpacityTransition = fading
-            setProperties(PropertyFactory.fillOpacity(if (!shown) 0f else if (satellite) 0.08f else 0.065f))
+            setProperties(PropertyFactory.fillOpacity(if (shown) ink.guess else 0f))
         }
         for (edge in listOf(LAYER_ESTIMATES_EDGE, LAYER_ESTIMATES_SET)) (style.getLayer(edge + turn) as? LineLayer)?.run {
             lineOpacityTransition = fading
-            setProperties(PropertyFactory.lineOpacity(if (!shown) 0f else if (satellite) 0.6f else 0.45f))
+            lineWidthTransition = fading
+            setProperties(PropertyFactory.lineOpacity(if (shown) ink.guessEdge else 0f), PropertyFactory.lineWidth(ink.width))
         }
     }
 
@@ -807,7 +841,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                     .also { it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
             )
             fun edge(id: String, vararg more: PropertyValue<*>, which: Expression) = style.addLayer(
-                LineLayer(id + turn, source).withProperties(PropertyFactory.lineColor(Expression.toColor(Expression.get("c"))), PropertyFactory.lineWidth(1f), *more)
+                LineLayer(id + turn, source).withProperties(PropertyFactory.lineColor(Expression.toColor(Expression.get("c"))), *more)
                     .also { it.setFilter(Expression.all(Expression.not(Expression.has("s")), which)); it.minZoom = FileSiteLayer.PETALS_FROM.toFloat() },
             )
             edge(LAYER_ESTIMATES_EDGE, PropertyFactory.lineDasharray(arrayOf(3f, 3f)), which = Expression.not(Expression.has("h")))
@@ -829,22 +863,23 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
     }
 
     /** The lit sectors, and which of their two sets of layers has them: the other fades with the last ones. */
-    private var modemSectorsJson = EMPTY
+    private var litSectors = Sectors.Lit.NONE
     private var sectorsTurn = 0
 
-    /** The sectors the phone is on ([Sectors.lit]), lit over the petals; EMPTY clears them. */
-    fun setModemSectors(geoJson: String) {
-        if (modemSectorsJson == geoJson) return
-        modemSectorsJson = geoJson
-        sectorsTurn = 1 - sectorsTurn
+    /** The sectors the phone is on, lit over the petals. The same ones that only reach elsewhere change in place. */
+    internal fun setModemSectors(lit: Sectors.Lit) {
+        if (litSectors.json == lit.json) return
+        val same = litSectors.key == lit.key
+        litSectors = lit
+        if (!same) sectorsTurn = 1 - sectorsTurn
         val loaded = style ?: return
-        (loaded.getSource(SOURCE_SECTORS + sectorsTurn) as? GeoJsonSource)?.setGeoJson(geoJson)
-        for (turn in 0..1) fadeSectors(loaded, turn, fade = true)
+        (loaded.getSource(SOURCE_SECTORS + sectorsTurn) as? GeoJsonSource)?.setGeoJson(lit.json)
+        if (!same) for (turn in 0..1) fadeSectors(loaded, turn, fade = true)
     }
 
     private fun fadeSectors(style: Style, turn: Int, fade: Boolean) {
         val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
-        val opacity = if (petalsOn && turn == sectorsTurn) 1f else 0f
+        val opacity = if (turn == sectorsTurn) 1f else 0f
         (style.getLayer(LAYER_SECTORS + turn) as? FillLayer)?.run {
             fillOpacityTransition = fading
             setProperties(PropertyFactory.fillOpacity(opacity))
@@ -865,9 +900,10 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         addEstimates(style)
         for (turn in 0..1) {
             val source = SOURCE_SECTORS + turn
-            style.addSource(GeoJsonSource(source, if (turn == sectorsTurn) modemSectorsJson else EMPTY))
+            // Simplified each on its own, a beam's rings would part or overlap; antialiased they would show their seams.
+            style.addSource(GeoJsonSource(source, if (turn == sectorsTurn) litSectors.json else EMPTY, GeoJsonOptions().withTolerance(0f)))
             style.addLayer(
-                FillLayer(LAYER_SECTORS + turn, source).withProperties(PropertyFactory.fillColor(Expression.toColor(Expression.get("f"))))
+                FillLayer(LAYER_SECTORS + turn, source).withProperties(PropertyFactory.fillColor(Expression.toColor(Expression.get("f"))), PropertyFactory.fillAntialias(false))
                     .also { it.setFilter(Expression.has("f")); it.minZoom = SECTORS_FROM },
             )
             style.addLayer(
@@ -875,7 +911,7 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
                     PropertyFactory.lineColor(Expression.toColor(Expression.get("c"))),
                     PropertyFactory.lineWidth(Expression.get("w")),
                     PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND),
-                ).also { it.setFilter(Expression.has("f")); it.minZoom = SECTORS_FROM },
+                ).also { it.setFilter(Expression.has("w")); it.minZoom = SECTORS_FROM },
             )
         }
         petals = emptyList()
@@ -1452,44 +1488,67 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
 
     // ───────────────────────────── Lines to sites ─────────────────────────────
 
+    /** The lines, their look, and which of their two sets of layers has them: the other fades with the look before. */
     private var modemLinksJson = EMPTY
+    private var linksLook: SiteLink? = null
+    private var linksTurn = 0
 
     /**
-     * Lines from the phone to the file sites of its cells (ModemLinks): `c` the network's colour, `k` 0 for the serving
-     * cell, 1 for an aggregated carrier, 2 for a neighbour.
+     * Lines from the phone to the file sites of its cells (ModemLinks): `c` the network's colour, `e` the edge's if it is
+     * not a whole white, `k` 0 for the serving cell, 1 for an aggregated carrier, 2 for a neighbour. Another [look], null
+     * for none, fades in; lines of the same one follow the phone at once.
      */
-    fun setModemLinks(geoJson: String) {
+    fun setModemLinks(geoJson: String, look: SiteLink?) {
+        val same = look == linksLook
+        linksLook = look
         if (modemLinksJson == geoJson) return
         modemLinksJson = geoJson
-        (style?.getSource(SOURCE_MODEM_LINKS) as? GeoJsonSource)?.setGeoJson(geoJson)
+        if (!same) linksTurn = 1 - linksTurn
+        val loaded = style ?: return
+        (loaded.getSource(SOURCE_MODEM_LINKS + linksTurn) as? GeoJsonSource)?.setGeoJson(geoJson)
+        if (!same) for (turn in 0..1) fadeLinks(loaded, turn, fade = true)
+    }
+
+    private fun fadeLinks(style: Style, turn: Int, fade: Boolean) {
+        val fading = TransitionOptions(if (fade) PETALS_FADE_MS else 0, 0)
+        for ((id, opacity) in listOf(LAYER_MODEM_EDGE to 0.85f, LAYER_MODEM_HELD to 1f, LAYER_MODEM_HEARD to 0.6f)) (style.getLayer(id + turn) as? LineLayer)?.run {
+            lineOpacityTransition = fading
+            setProperties(PropertyFactory.lineOpacity(if (turn == linksTurn) opacity else 0f))
+        }
+    }
+
+    private fun addModemLinks(style: Style) {
+        for (turn in 0..1) {
+            addModemLinks(style, turn)
+            fadeLinks(style, turn, fade = false)
+        }
     }
 
     /** The serving cell's line gets a white edge so it reads on any base map. */
-    private fun addModemLinks(style: Style) {
-        style.addSource(GeoJsonSource(SOURCE_MODEM_LINKS, modemLinksJson))
+    private fun addModemLinks(style: Style, turn: Int) {
+        val source = SOURCE_MODEM_LINKS + turn
+        style.addSource(GeoJsonSource(source, if (turn == linksTurn) modemLinksJson else EMPTY))
         val kind = Expression.get("k")
         val color = Expression.toColor(Expression.get("c"))
         val held = Expression.lt(kind, Expression.literal(2))
         style.addLayer(
-            LineLayer(LAYER_MODEM_EDGE, SOURCE_MODEM_LINKS).withProperties(
-                PropertyFactory.lineColor(android.graphics.Color.WHITE),
+            LineLayer(LAYER_MODEM_EDGE + turn, source).withProperties(
+                PropertyFactory.lineColor(Expression.toColor(Expression.coalesce(Expression.get("e"), Expression.literal("#FFFFFF")))),
                 PropertyFactory.lineWidth(Expression.match(kind, Expression.literal(5.5f), Expression.stop(1, 4f))),
-                PropertyFactory.lineOpacity(0.85f),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             ).also { it.setFilter(held) },
         )
         style.addLayer(
-            LineLayer(LAYER_MODEM_HELD, SOURCE_MODEM_LINKS).withProperties(
+            LineLayer(LAYER_MODEM_HELD + turn, source).withProperties(
                 PropertyFactory.lineColor(color),
                 PropertyFactory.lineWidth(Expression.match(kind, Expression.literal(3f), Expression.stop(1, 2f))),
                 PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
             ).also { it.setFilter(held) },
         )
         style.addLayer(
-            LineLayer(LAYER_MODEM_HEARD, SOURCE_MODEM_LINKS).withProperties(
+            LineLayer(LAYER_MODEM_HEARD + turn, source).withProperties(
                 PropertyFactory.lineColor(color),
                 PropertyFactory.lineWidth(1.4f),
-                PropertyFactory.lineOpacity(0.6f),
                 PropertyFactory.lineDasharray(arrayOf(2f, 2.5f)),
             ).also { it.setFilter(Expression.eq(kind, Expression.literal(2))) },
         )
@@ -1682,10 +1741,10 @@ class MapEngine(private val context: Context, start: com.efira.app.core.CameraPo
         private const val MIN_GLIDE_DP = 3f
         /** See [far]. */
         private const val FOLLOW_PAN_SCREENS = 2f
-        private const val SOURCE_MODEM_LINKS = "modem-links"
-        private const val LAYER_MODEM_EDGE = "modem-links-edge"
-        private const val LAYER_MODEM_HELD = "modem-links-held"
-        private const val LAYER_MODEM_HEARD = "modem-links-heard"
+        private const val SOURCE_MODEM_LINKS = "modem-links-"
+        private const val LAYER_MODEM_EDGE = "modem-links-edge-"
+        private const val LAYER_MODEM_HELD = "modem-links-held-"
+        private const val LAYER_MODEM_HEARD = "modem-links-heard-"
         // The marks' own, each with its turn after it ([fileTurn]).
         private const val SOURCE_FILE_SITES = "file-sites-"
         private const val SOURCE_FILE_NAMES = "file-names"

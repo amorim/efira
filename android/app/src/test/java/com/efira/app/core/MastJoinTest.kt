@@ -80,6 +80,22 @@ class MastJoinTest {
         assertEquals("nothing is known of where", "gNB 2215319/202 - ±0", MastJoin.apart(joined, setOf(one.nodeKey, set.nodeKey)) { null }.told()[0])
     }
 
+    /** Joined while the site was called by its first cell. */
+    @Test
+    fun onAFilesSiteWithoutANameItStaysUnderACellsName() {
+        val file = CellFiles.Entry(
+            "c", "cells.csv", 0, 0, enabled = true, network = null,
+            data = CellFileParser.parse("tech;mcc;mnc;name;lat;lon;node;cell\nLTE;262;02;[S1] Mill;50.179;8.73;9;1\nLTE;262;02;[S2] Mill;50.179;8.73;9;2"),
+        )
+        val site = file.data!!.sites.single()
+        assertEquals("Mill", site.name)
+        for (called in listOf("Mill", "[S1] Mill")) {
+            val joined = one.on(site, MastJoin.ON_FILE).under(called)
+            assertEquals(called, "c", FileCellIndex.build(listOf(file), listOf(joined)).collected.single().fileId)
+        }
+        assertEquals(FileCellIndex.OWN, FileCellIndex.build(listOf(file), listOf(one.on(site, MastJoin.ON_FILE).under("Lane"))).collected.single().fileId)
+    }
+
     @Test
     fun onAFilesSiteItIsOneOfItsCells() {
         val cells = listOf(one, two, other).byKey()

@@ -22,7 +22,9 @@ import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_SERVING
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_SERVING_INFO
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_SIB_READ
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_TB0
+import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_TB0_KPI
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_TB1
+import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_TB1_KPI
 import com.efira.app.modem.mtk.MtkIcdLayouts.LTE_UL
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,6 +40,7 @@ import kotlin.math.roundToInt
  * - "EL1 PDSCH Decoding Results": RBs, layers, MCS and modulation per block; "EL1 DCI Info": uplink grants;
  * - "EL1 PUSCH Report", "EL1 PUCCH Power Control": uplink transmissions and their power;
  * - "ERRC CA Config Info": SCells and which are active; "EL2 …": per-layer rates;
+ * - "EL1 MIMO PDSCH Throughput TB0 / TB1 KPI": the same rate and BLER every 100 ms, for every carrier ([leftOut]);
  * - "EL1 PBCH Decoding Results": the cell's transmit antennas;
  * - "EL1 Measurement MIMO Rx Avg Information": all four receive chains (the serving measurement has two).
  *
@@ -50,6 +53,7 @@ object MtkLte {
     val CODES = listOf(
         LTE_SERVING, LTE_NEIGHBOUR, LTE_UL, LTE_TB0, LTE_TB1, LTE_CSF, LTE_CSF_PUSCH, LTE_CONFIG, LTE_PDSCH, LTE_DCI, LTE_PUSCH, LTE_PUCCH, LTE_CA,
         LTE_MAC_DL, LTE_MAC_UL, LTE_RLC_DL, LTE_RLC_UL, LTE_PDCP_DL, LTE_IP_DL, LTE_IP_UL, LTE_PBCH, LTE_RX, LTE_SERVING_INFO, LTE_SIB_READ,
+        LTE_TB0_KPI, LTE_TB1_KPI,
     )
 
     private val MODULATIONS = listOf("QPSK", "16QAM", "64QAM", "256QAM")
@@ -172,6 +176,29 @@ object MtkLte {
         )
     }
 
+    /** One 100 ms period of a carrier's codeword: bits received, BLER, blocks. */
+    private class Period(val bits: Long, val bler: Int, val blocks: Int)
+
+    private fun period(code: Int, body: ByteArray, word: Int): Pair<Int, Period>? {
+        val r = MtkNr.read(code, body) ?: return null
+        return (r.once["Serving Cell Index"]?.toInt() ?: return null) to Period(
+            r.once["MIMO PDSCH Throughput$word"] ?: return null, r.once["DL BLER$word"]?.toInt()?.takeIf { it <= 100 } ?: 0, r.once["DL TB Number$word"]?.toInt() ?: 0,
+        )
+    }
+
+    /**
+     * A codeword's rate over its last periods. "MIMO PDSCH Throughput … KPI" gives the bits of a period, not bit/s:
+     * their sums match the MAC's.
+     */
+    private fun rate(periods: List<Period>): Rate {
+        val seconds = periods.size * PERIOD_MS / 1e3
+        val blocks = periods.sumOf { it.blocks }
+        return Rate(
+            periods.sumOf { it.bits } / seconds / 1e6, if (blocks == 0) 0.0 else Math.round(periods.sumOf { it.bler.toDouble() * it.blocks } / blocks).toDouble(),
+            (blocks / seconds).roundToInt(),
+        )
+    }
+
     private class Csf(val cqi0: Int?, val cqi1: Int?, val rank: Int?, val pmi: Int?)
 
     /** Merges a record's reports per carrier. A PUCCH report carries either the rank or the CQI, as its type says. */
@@ -246,15 +273,17 @@ object MtkLte {
     /** Per-antenna levels of a carrier. An unused antenna has no level; trailing unused ones are dropped. */
     private class Antennas(val rsrp: List<Double?>, val rsrq: List<Double?>, val sinr: List<Double?>)
 
-    private fun antennas(body: ByteArray): Pair<Int, Antennas>? {
+    /** A carrier's index and levels; null levels while none of its antennas has one. */
+    private fun antennas(body: ByteArray): Pair<Int, Antennas?>? {
         val r = MtkNr.read(LTE_RX, body) ?: return null
+        val carrier = r.once["Carrier type"]?.toInt() ?: 0
         fun chains(name: String, range: IntRange) = (0..3).map { level(r.signedOnce, "DL $name RX$it", range) }
         // An unused antenna reads −145 dBm.
         val rsrp = chains("RSRP", -144..-20)
         val count = rsrp.indexOfLast { it != null } + 1
-        if (count == 0) return null
+        if (count == 0) return carrier to null
         fun heard(levels: List<Double?>) = levels.take(count).mapIndexed { k, v -> v.takeIf { rsrp[k] != null } }
-        return (r.once["Carrier type"]?.toInt() ?: 0) to Antennas(rsrp.take(count), heard(chains("RSRQ", -30..-1)), heard(chains("SINR", SINR_RANGE)))
+        return carrier to Antennas(rsrp.take(count), heard(chains("RSRQ", -30..-1)), heard(chains("SINR", SINR_RANGE)))
     }
 
     /** Transmit antenna count per cell from its PBCH (PCI → 1, 2 or 4). */
@@ -382,6 +411,33 @@ object MtkLte {
 
     private const val FRESH_MS = 2_000L
 
+    /** What one "MIMO PDSCH Throughput … KPI" record covers, and how far back they are taken. */
+    private const val PERIOD_MS = 100L
+    private const val PERIODS_MS = 1_000L
+
+    /**
+     * SCells the serving cell measurement leaves out, as carriers: a Dimensity 8400 writes that record (and "MIMO PDSCH
+     * Throughput") for the PCell and the first SCell only, while its second SCell receives and is in the CA record.
+     * [configured] is the newest CA record's list; [reported], the carrier indices the L1 has reported since that
+     * record, tells a list still in force from one that outlived its connection. A CA record gives RRC's index, not the
+     * L1's: the channel and PCI of an index are the physical configuration's ([placed]), or the
+     * only ones left. Levels come from the receive chains ([heard]): the strongest one's, as TS 36.214 has a cell's
+     * (within 1 dB of the serving measurement, where a carrier has both).
+     */
+    private fun leftOut(cells: Map<Int, Cell>, configured: List<SCell>, reported: Set<Int>, placed: Map<Int, Pair<Long, Int>>, heard: (Int, SCell) -> Antennas?): List<Cell> {
+        val unmeasured = configured.filter { s -> cells.values.none { it.earfcn == s.earfcn && it.pci == s.pci } }
+        val free = reported.filter { it > 0 && it !in cells }.sorted()
+        return free.mapNotNull { index ->
+            val scell = unmeasured.firstOrNull { placed[index] == it.earfcn to it.pci } ?: unmeasured.singleOrNull()?.takeIf { free.size == 1 } ?: return@mapNotNull null
+            val levels = heard(index, scell)
+            fun strongest(chains: List<Double?>?) = chains?.filterNotNull()?.maxOrNull()
+            Cell(
+                carrier = index, pci = scell.pci, earfcn = scell.earfcn, band = scell.band, bandwidthMhz = scell.bandwidthMhz,
+                rsrp = strongest(levels?.rsrp), rsrq = strongest(levels?.rsrq), sinr = strongest(levels?.sinr), rsrpRx = emptyList(), rsrqRx = emptyList(), sinrRx = emptyList(),
+            )
+        }
+    }
+
     /**
      * Minimum hold of an active SCell after its last measurement (MtkNr.measuring): it is measured every 0.1 s, so
      * 0.5 s is five missed.
@@ -399,7 +455,7 @@ object MtkLte {
      * Carriers of [records] as the Qualcomm helper's "carriers" and "lte_nb"; null without a measured PCell. An active
      * SCell no longer measured ([measured], [MtkNr.measuring]: every 0.1 s) is dropped, as RRC released it. One the
      * newest CA record lists as configured but inactive is measured about every 0.8 s and is held FRESH_MS after its
-     * last one.
+     * last one. Either stays while the CA record lists it and the L1 reports its index in other records ([leftOut]).
      */
     fun statistics(records: List<MtkNr.Record>, measured: MtkNr.Measurings = MtkNr.Measurings.of(records)): JSONObject? {
         val sorted = records.sortedByDescending { it.ageMs }
@@ -430,6 +486,10 @@ object MtkLte {
         val sentBy = HashMap<Int, Int>()
         val sibReads = HashMap<Pair<Int, Long>, SibRead>()
         var ca: List<SCell>? = null
+        // Carrier indices the L1 reported since the last CA record, and each index's cell by the physical configuration.
+        val reported = HashSet<Int>()
+        val placed = HashMap<Int, Pair<Long, Int>>()
+        val periods = List(2) { HashMap<Int, ArrayList<Period>>() }
         for (r in sorted) {
             val fresh = r.ageMs <= FRESH_MS
             when (r.code) {
@@ -448,6 +508,7 @@ object MtkLte {
                     val earfcn = c.once["EARFCN"]
                     val mode = c.once["Transmission Mode"]?.toInt()?.takeIf { it in 1..10 }
                     if (pci != null && earfcn != null && mode != null) modes[pci to earfcn] = mode
+                    if (pci != null && earfcn != null) c.once["Carrier Index"]?.toInt()?.let { placed[it] = earfcn to pci }
                 }
                 LTE_PDSCH -> if (fresh) MtkNr.read(LTE_PDSCH, r.body)?.let { read ->
                     for (b in blocks(read)) {
@@ -463,8 +524,24 @@ object MtkLte {
                 LTE_DCI -> if (fresh) MtkNr.read(LTE_DCI, r.body)?.records?.forEach { d ->
                     if (d["UL UL Grant Valid"] == 1L) d["UL MCS IDX"]?.toInt()?.takeIf { it <= 28 }?.let { granted.getOrPut(d["Serving Cell Index"]?.toInt() ?: 0) { ArrayList() } += it }
                 }
-                LTE_CA -> if (r.ageMs <= CONFIG_FRESH_MS) scells(r.body)?.let { ca = it }
-                LTE_RX -> if (fresh) antennas(r.body)?.let { (carrier, heard) -> heardBy[carrier] = measuring[carrier] to heard }
+                LTE_CA -> if (r.ageMs <= CONFIG_FRESH_MS) scells(r.body)?.let {
+                    ca = it
+                    // An index may be another cell's from here on.
+                    reported.clear()
+                    heardBy.values.removeAll { (of, _) -> of == null }
+                    periods.forEach { word -> word.clear() }
+                }
+                LTE_RX -> if (fresh) antennas(r.body)?.let { (carrier, heard) ->
+                    reported += carrier
+                    if (heard != null) heardBy[carrier] = measuring[carrier] to heard
+                }
+                LTE_TB0_KPI, LTE_TB1_KPI -> if (r.ageMs <= PERIODS_MS) {
+                    val word = if (r.code == LTE_TB0_KPI) 0 else 1
+                    period(r.code, r.body, word)?.let { (carrier, one) ->
+                        reported += carrier
+                        periods[word].getOrPut(carrier) { ArrayList() } += one
+                    }
+                }
                 LTE_PBCH -> if (r.ageMs <= CONFIG_FRESH_MS) sentBy += sending(r.body)
                 LTE_SIB_READ -> if (r.ageMs <= CONFIG_FRESH_MS) sibRead(r.body)?.let { sibReads[it.pci to it.earfcn] = it }
                 LTE_NEIGHBOUR -> if (r.ageMs <= NEIGHBOUR_FRESH_MS) for (n in neighbours(r.body)) {
@@ -473,10 +550,18 @@ object MtkLte {
             }
         }
         if (0 !in cells) return null
+        val unmeasured = leftOut(cells, ca.orEmpty(), reported, placed) { index, scell ->
+            heardBy[index]?.takeIf { (of, _) -> of == null || of == (scell.earfcn to scell.pci) }?.second
+        }
+        for (cell in unmeasured) cells[cell.carrier] = cell
         val fourChains = sorted.any { it.code == LTE_RX }
-        val counted = cells.keys.flatMap { listOfNotNull(words[0][it], words[1][it]) }
-        val mac = undercounted(sorted, counted, decoded)
-        val rates = shared(cells.keys, words, blocks, mac)
+        // An SCell without codeword records of its own: every carrier's rate from the 100 ms ones, which have it, and
+        // no share of the MAC's rate, which would hand its traffic to the others.
+        val uncounted = cells.keys.any { c -> c > 0 && words.none { c in it } && periods.any { c in it } }
+        val counts = if (uncounted) periods.map { word -> word.mapValues { (_, list) -> rate(list) } } else words
+        val counted = cells.keys.flatMap { listOfNotNull(counts[0][it], counts[1][it]) }
+        val mac = if (uncounted) null else undercounted(sorted, counted, decoded)
+        val rates = shared(cells.keys, counts, blocks, mac)
         val list = JSONArray()
         for (index in cells.keys.sorted()) {
             val cell = cells.getValue(index)
@@ -506,8 +591,8 @@ object MtkLte {
                 if (cell.rsrqRx.isNotEmpty()) o.put("rsrq_rx", JSONArray(cell.rsrqRx))
                 if (cell.sinrRx.isNotEmpty()) o.put("sinr_rx", JSONArray(cell.sinrRx))
             }
-            val first = words[0][index]
-            val second = words[1][index]
+            val first = counts[0][index]
+            val second = counts[1][index]
             val mine = rates.getValue(index)
             // Block count as the L1 counted; rates are MAC shares where the L1 missed blocks ([shared]).
             o.put("tb", listOfNotNull(first?.blocks, second?.blocks).sum()).put("mbps", mine.sumOf { it ?: 0.0 })

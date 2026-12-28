@@ -40,6 +40,21 @@ class SiteFinderTest {
     }
 
     @Test
+    fun aPartTakesWhatIsKeptOfItsCells() {
+        val finder = SiteFinder(folder.root)
+        val part = node.copy(part = 5)
+        finder.add(node, listOf(sight(0), sight(5), sight(20, cell = 256_009), sight(25, cell = 256_009)))
+        val alone = finder.place(node, setOf(256_009))!!
+        finder.move(node, part, setOf(256_009))
+        assertEquals(alone.lat, SiteFinder(folder.root).place(part)!!.lat, 1e-4)
+        assertNull("none of them is left", finder.place(node, setOf(256_009)))
+        assertNotNull(finder.place(node))
+        finder.move(part, node, setOf(256_009))
+        assertNull(finder.place(part))
+        assertNotNull(finder.place(node, setOf(256_009)))
+    }
+
+    @Test
     fun itForgets() {
         val finder = SiteFinder(folder.root)
         for (each in listOf(node, gnb)) finder.add(each, listOf(sight(0)))

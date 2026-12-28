@@ -36,7 +36,7 @@ import kotlinx.coroutines.delay
  * and filter.
  */
 @Composable
-internal fun ColumnScope.MediatekModemPart(modem: ModemMonitor, withoutRoot: Boolean = false) {
+internal fun ColumnScope.MediatekModemPart(modem: ModemMonitor, slot: Int?, withoutRoot: Boolean = false) {
     var status by remember { mutableStateOf<MediatekStatus?>(null) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -61,6 +61,7 @@ internal fun ColumnScope.MediatekModemPart(modem: ModemMonitor, withoutRoot: Boo
             CapsHeading(stringResource(R.string.shannon_temperatures))
             CapsLine("RF", "$it °C")
         }
+        CarrierConfigPart(modem, slot)
 
         val read = status
         CapsHeading(stringResource(R.string.mtk_log))

@@ -1,6 +1,8 @@
 package com.efira.app.ui.modem
 
+import com.efira.app.modem.UmtsCellInfo
 import com.efira.app.modem.qc.DiagWcdma
+import com.efira.app.modem.qc.WcdmaCellMeas
 import com.efira.app.modem.qc.WcdmaHsdpa
 import com.efira.app.modem.qc.WcdmaHsupa
 import org.junit.Assert.assertEquals
@@ -27,6 +29,31 @@ class WcdmaDataTest {
         assertTrue(wcdmaNothingMoves(null, "CELL_PCH"))
         assertFalse(wcdmaNothingMoves(DiagWcdma(rrcState = "CELL_DCH"), "IDLE"))
         assertFalse(wcdmaNothingMoves(null, null))
+    }
+
+    /** The secondary cell's PSC comes from RRC only for the channel the modem names; the modem's own stays. */
+    @Test
+    fun theSecondaryCellsGapsComeFromRrc() {
+        val primary = WcdmaCellMeas(10737, 300, -83.0, -8.5, 0)
+        fun modem(vararg cells: WcdmaCellMeas) = DiagWcdma(cells = listOf(primary, *cells))
+        val told = UmtsCellInfo(secondaryUarfcn = 10712, secondaryPsc = 300)
+        val channel = WcdmaCellMeas(10712, null, null, null, 1)
+        assertEquals(channel.copy(psc = 300), wcdmaSecondaryCell(modem(channel), told))
+        assertEquals(channel, wcdmaSecondaryCell(modem(channel), null))
+        assertEquals(channel, wcdmaSecondaryCell(modem(channel), told.copy(secondaryUarfcn = 10762)))
+        val measured = WcdmaCellMeas(10712, 301, -85.0, -9.0, 1)
+        assertEquals(measured, wcdmaSecondaryCell(modem(measured), told))
+        assertEquals(channel.copy(psc = 300), wcdmaSecondaryCell(modem(), told))
+        assertNull(wcdmaSecondaryCell(modem(), UmtsCellInfo()))
+        assertNull(wcdmaSecondaryCell(null, null))
+    }
+
+    @Test
+    fun theRandomAccessPowerLimitIsTheLowerOne() {
+        assertEquals(21, wcdmaMaxPower(DiagWcdma(rachMaxTxPower = 21), UmtsCellInfo(maxTxPower = 33)))
+        assertEquals(10, wcdmaMaxPower(DiagWcdma(rachMaxTxPower = 21), UmtsCellInfo(maxTxPower = 10)))
+        assertEquals(33, wcdmaMaxPower(null, UmtsCellInfo(maxTxPower = 33)))
+        assertNull(wcdmaMaxPower(DiagWcdma(), null))
     }
 
     @Test

@@ -45,6 +45,59 @@ class QcDecodeTest {
         return (reading as Reading.Cells).snapshot.sims.single()
     }
 
+    /** 3G on 2987 / PSC 110, levels as given; one neighbour of the same channel. */
+    private fun umts(rscp: Int, ecio: Int) = linkedMapOf(
+        QmiReads.SYS to frame(QmiReads.SYS, tlv(0x13, IN_SERVICE, IN_SERVICE)),
+        QmiReads.LOC to frame(
+            QmiReads.LOC,
+            tlv(0x11, *le16(0x1234), 0x52, 0xF0, 0x10, *le16(770), *le16(2987), *le16(110), *le16(rscp), *le16(ecio), 1, *le16(2987), *le16(343), *le16(-104), *le16(-15), 0),
+            tlv(0x17, *le32(0x00651234)),
+        ),
+    )
+    private fun umtsStats(wcdma: String, version: Int = 149) = """{"ok":true,"version":"efira-$version","ms":1000,"carriers":[],"nr":[],"wcdma":{$wcdma}}"""
+    private fun rows(sim: SimRadio) = sim.cells.map { "${it.role} ${it.arfcn}/${it.pci} ${it.rsrp} ${it.rsrq}" }
+
+    @Test
+    fun a3gCellHasTheLevelsOfTheModemsOwnSearch() {
+        val searched = umtsStats(""""rrc":"CELL_DCH","rssi":-77.2,"cells":[[2987,110,-87.9,-6.1,0],[2987,343,-103.2,-14.1,2]]""")
+        assertEquals(listOf("PRIMARY 2987/110 -87.9 -6.1", "NEIGHBOUR 2987/343 -103.2 -14.1"), rows(sim(searched, umts(-78, -2))))
+        // −121 dBm and −31 dB are no measurement: the search's levels, or none.
+        assertEquals("PRIMARY 2987/110 -87.9 -6.1", rows(sim(searched, umts(-121, -31))).first())
+        assertEquals("PRIMARY 2987/110 null null", rows(sim(null, umts(-121, -31))).first())
+        assertEquals("PRIMARY 2987/110 -120.0 -30.0", rows(sim(null, umts(-120, -30))).first())
+    }
+
+    /** The search is on the new channel while QMI still names the old cell; helpers before efira-149. */
+    @Test
+    fun theServing3gCellFollowsTheModemsActiveSet() {
+        val moved = """"rrc":"IDLE","tx":-7.2,"sir":7.72,"cell":{"dl":1538,"psc":389,"lac":1234,"mcc":"262","mnc":"01"},""" +
+            """"cells":[[1538,389,-81.4,-4.3,0],[2987,110,-83.9,-2.6,2],[1537,424,-101.7,-23.9,3],[1887,99,-104.8,-23.7,3],[1887,7,-98.0,-14.0,3],[2987,6,null,null,2]]"""
+        val sim = sim(umtsStats(moved, 147), umts(-84, -2))
+        assertEquals(
+            listOf("PRIMARY 1538/389 -81.4 -4.3", "NEIGHBOUR 2987/110 -83.9 -2.6", "NEIGHBOUR 1887/7 -98.0 -14.0", "NEIGHBOUR 2987/343 -104.0 -15.0"),
+            rows(sim),
+        )
+        // The old cell's area is not the new one's.
+        val serving = sim.cells.first()
+        assertEquals(listOf(null, null, null), listOf(serving.cellId, serving.tac, serving.mcc))
+        assertEquals(listOf(4, 8, 4, 8), sim.cells.map { it.band })
+        // Named by the modem itself: its identity.
+        val named = sim(umtsStats(moved.replace("\"psc\":389,\"lac\"", "\"psc\":389,\"cid\":4242,\"lac\"")), umts(-84, -2)).cells.first()
+        assertEquals(listOf(4242L, 1234, "262"), listOf(named.cellId, named.tac, named.mcc))
+    }
+
+    @Test
+    fun a3gActiveSetIsOnTheServingChannel() {
+        val soft = umtsStats(""""rrc":"CELL_DCH","rssi_c1":-80.0,"cells":[[2987,110,-85.0,-5.0,0],[2987,200,-88.0,-8.0,0],[3012,110,-86.0,-6.0,1],[10587,110,-90.0,-9.0,0]]""")
+        val expected = listOf("SECONDARY 2987/200 -88.0 -8.0", "SECONDARY 3012/110 -86.0 -6.0", "NEIGHBOUR 10587/110 -90.0 -9.0")
+        val shown = rows(sim(soft, umts(-84, -2)))
+        assertEquals("PRIMARY 2987/110 -85.0 -5.0", shown.first())
+        assertEquals(expected.toSet(), shown.filter { it in expected }.toSet())
+        // A second carrier needs a connection.
+        val idle = sim(soft.replace("CELL_DCH", "IDLE"), umts(-84, -2))
+        assertTrue(rows(idle).contains("NEIGHBOUR 3012/110 -86.0 -6.0"))
+    }
+
     /** NR SA on 641760 / PCI 695 (Telekom.de n78); QMI names the CA's other channels, 154570 (n28) and 431070 (n1). */
     private val standalone = linkedMapOf(
         QmiReads.SYS to frame(QmiReads.SYS, tlv(0x4A, IN_SERVICE, IN_SERVICE, 0), tlv(0x54, *le16(695)), tlv(0x60, *le32(641760))),

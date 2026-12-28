@@ -40,11 +40,11 @@
     <string name="gnss_used">Used / seen</string>
     <string name="gnss_usual">Usual</string>
     <string name="gnss_no_agc">The chip does not report its gain (AGC) — jamming shows only as weak signals.</string>
-    <string name="gnss_fix">Fix: accuracy %1$d m · GNSS and network time %2$d s apart</string>
+    <string name="gnss_fix">Fix: accuracy %1$s · GNSS and network time %2$d s apart</string>
     <string name="gnss_note">«Usual» AGC is what the app learns on this phone under open sky (strong signals). Jamming: AGC far below usual and weak signals. Spoofing: the GNSS position far from the serving cell\'s site, or GNSS time off from network time.</string>
     <string name="gnss_jamming">Looks like jamming: receiver gain dropped (%1$s from usual), satellite signals are weak.</string>
-    <string name="gnss_spoof_far">Looks like spoofing: the GNSS position is %1$d km from the serving cell\'s site.</string>
-    <string name="gnss_spoof_ta">The GNSS position is %1$d km from the cell\'s site, but timing advance says ~%2$s km: possibly spoofed.</string>
+    <string name="gnss_spoof_far">Looks like spoofing: the GNSS position is %1$s from the serving cell\'s site.</string>
+    <string name="gnss_spoof_ta">The GNSS position is %1$s from the cell\'s site, but timing advance says ~%2$s: possibly spoofed.</string>
     <string name="gnss_spoof_clock">GNSS time is %1$d s off from network time, a sign of spoofing.</string>
     <string name="efs_restore">Put the chosen (%1$d) back as in the snapshot</string>
     <string name="efs_restore_confirm">Yes, put back (%1$d)</string>
@@ -66,6 +66,7 @@
     <string name="modem_rate_1">1 s</string>
     <string name="modem_rate_2">0.5 s</string>
     <string name="modem_rate_4">0.25 s</string>
+    <string name="modem_rate_lags">Now about every %1$.1f s: this phone gives new data no faster.</string>
     <string name="modem_ta_step">Timing Advance step</string>
     <string name="modem_ta_step_hint">LTE distance per TA unit. 78 m is the standard; choose 144 m if the distance to the site comes out about half of the real one.</string>
     <string name="modem_ta_step_m">%1$d m</string>
@@ -91,7 +92,9 @@
         <item quantity="other">%d bits</item>
     </plurals>
     <string name="modem_gnb_auto_broadcast">%1$s: %2$s (SIB1)</string>
+    <string name="modem_gnb_auto_known">%1$s: %2$s (known for this network)</string>
     <string name="modem_gnb_auto_cells">%1$s: %2$s (from %3$d gNBs)</string>
+    <string name="modem_gnb_auto_likely">%1$s: %2$s (likely for this network)</string>
     <string name="modem_gnb_auto_few">%1$s: %2$s for now · NCIs suggest %3$s, %4$d of %5$d gNBs seen</string>
     <string name="modem_gnb_auto_unclear">%1$s: %2$s for now · length unclear from %3$d NCIs</string>
     <string name="modem_gnb_auto_none">%1$s: %2$s for now · no NCIs seen yet</string>
@@ -105,6 +108,9 @@
     <string name="modem_dense_pages">Dense rows</string>
     <string name="modem_title_voice">Voice service in the title</string>
     <string name="modem_title_voice_hint">VoLTE, VoNR or VoWiFi while registered for calls</string>
+    <string name="modem_title_gps">GPS loss in the title</string>
+    <string name="modem_title_gps_hint">A mark after 10 seconds without a GPS fix</string>
+    <string name="modem_gps_lost">No GPS fix</string>
     <string name="customize_ca">CA Matrix</string>
     <string name="modem_signalling_hints">Hints in the list</string>
     <string name="modem_signalling_headers">Signaling headers</string>

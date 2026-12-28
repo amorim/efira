@@ -7,8 +7,8 @@ import com.efira.app.modem.ForcingCommand
 import com.efira.app.modem.Rat
 import com.efira.app.modem.mtk.MediatekAt
 import com.efira.app.modem.mtk.MediatekForcing
+import com.efira.app.modem.mtk.TensorBands
 import kotlinx.coroutines.delay
-import java.io.IOException
 
 /**
  * Non-root forcing on MediaTek (Android 11+): the modem's own AT locks ([MediatekForcing]) sent through vendor
@@ -30,7 +30,20 @@ internal class MediatekWay(
 
     /** The modem side of [slot] (from 0); its self-description is queried once. */
     fun modem(slot: Int): MediatekForcing = synchronized(modems) {
-        modems.getOrPut(slot) { MediatekForcing { line -> MediatekForcing.answerOf(line, at(slot, line)) } }
+        modems.getOrPut(slot) { MediatekForcing(kept = WholeChannel(slot)) { line -> MediatekForcing.answerOf(line, at(slot, line)) } }
+    }
+
+    /** Of what [MediatekForcing] keeps, only the whole channel it locked outlives the process here. */
+    private inner class WholeChannel(private val slot: Int) : TensorBands.Kept {
+        private val values = HashMap<String, String>()
+        override fun get(key: String): String? = if (key.endsWith(MediatekForcing.WHOLE_CHANNEL)) memory["mtkChannel.slot$slot"] else values[key]
+        override fun set(key: String, value: String?) {
+            when {
+                key.endsWith(MediatekForcing.WHOLE_CHANNEL) -> memory["mtkChannel.slot$slot"] = value
+                value == null -> values.remove(key)
+                else -> values[key] = value
+            }
+        }
     }
 
     /** Sets the RATs by the modem's own command, besides or instead of Android's. */
@@ -94,25 +107,32 @@ internal class MediatekWay(
 
     /**
      * Locks an LTE or NR cell or channel. The modem's own lock holds one PCI; where it has none, or the lock doesn't
-     * show after being set, the channel is locked through Android's radio interface.
+     * show after being set, an LTE channel is locked through Android's radio interface. MediaTek's radio takes no NR from
+     * Android and drops the lock it holds before refusing, so NR has the modem's own lock alone: its refusal is the
+     * answer, and says nothing about LTE.
      */
     suspend fun lockCell(sim: Sim, rat: Rat, channel: Int, pcis: List<Int>, band: Int, known: Map<Rat, List<Int>>): List<Remark> {
         suspend fun throughRadio() = searches.lockChannel(sim, rat, channel, band, pcis.isNotEmpty(), known)
-        if (locksThroughRadio(sim.slot)) return throughRadio()
+        val nr = rat == Rat.NR
+        if (!nr && locksThroughRadio(sim.slot)) return throughRadio()
         val modem = modem(sim.slot)
-        try {
-            modem.apply(if (rat == Rat.LTE) ForcingCommand.LockCells(channel, pcis.take(1)) else ForcingCommand.LockNrCell(channel, pcis.firstOrNull()))
-        } catch (failure: IOException) {
-            if (rat != Rat.NR) throw failure
-            // The modem's lock has no NR.
-            log("the modem's own lock did not take NR (${failure.message}): through Android's radio")
-            return throughRadio()
-        }
+        modem.apply(if (nr) ForcingCommand.LockNrCell(channel, pcis.firstOrNull()) else ForcingCommand.LockCells(channel, pcis.take(1)))
+        val act = if (nr) MediatekAt.ACT_NR else MediatekAt.ACT_LTE
         var held = modem.cellLock().first
         for (read in 1..READS_BACK) {
-            if (held != null) break
+            if (held?.first == act && held.second == channel) break
             pause(READ_BACK_MS)
             held = modem.cellLock().first
+        }
+        if (nr) {
+            if (held?.first != act || held.second != channel) {
+                log("the modem took the NR lock on $channel and shows ${held ?: "none"}")
+                // A lock of before that still stands is left alone.
+                if (held == null) runCatching { modem.apply(ForcingCommand.ReleaseCells) }
+                throw Refusal(Remark(R.string.shizuku_mtk_nr_not_held))
+            }
+            // The modem does keep its own lock: the next LTE one tries it again too.
+            if (memory[ignoresKey] != null) memory[ignoresKey] = null
         }
         if (held == null) {
             log("the modem took its own cell lock and does not show it: from now on through Android's radio")
@@ -121,7 +141,7 @@ internal class MediatekWay(
             return throughRadio()
         }
         restart.simRadio(sim)
-        return listOfNotNull(Remark(R.string.shizuku_mtk_one_pci, pcis.first()).takeIf { pcis.size > 1 })
+        return if (pcis.size > 1) listOf(Remark(R.string.shizuku_mtk_one_pci, pcis.first())) else emptyList()
     }
 
     /** Locks a GSM or 3G cell or channel. Only the modem's own lock can; it searches for the cell itself. */

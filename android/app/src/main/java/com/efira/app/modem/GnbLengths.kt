@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** A network's gNB ID length inferred from its NCIs: [bits] of 36, based on [gnbs] distinct gNBs. */
 class GnbGuess(val bits: Int, val gnbs: Int) {
-    /** Enough gNBs that a wrong guess has at most a 1-in-16 chance. */
+    /** Enough gNBs that a wrong guess has at most a 1-in-64 chance. */
     val sure: Boolean get() = gnbs >= NciSplit.ENOUGH_GNBS
 }
 
@@ -19,15 +19,13 @@ class GnbLengthInfo(
     val guess: GnbGuess?,
     /** Number of distinct NCIs seen for the network. */
     val ncis: Int,
-) {
-    /** Length to split by: the broadcast one, else a sure guess; null when neither. */
-    val bits: Int? get() = broadcast ?: guess?.takeIf { it.sure }?.bits
-}
+)
 
 /**
  * An NR cell identity (NCI, 36 bits) holds the gNB ID in its top 22–32 bits and the cell's number below (TS 38.300
  * §8.2). The split is the operator's choice and the phone is not told: SIB1 carries the whole NCI, and the optional
- * gNB-ID-Length-r17 (Rel-17) is rarely filled. So it is inferred from the NCIs ([guess]) unless a cell broadcasts it.
+ * gNB-ID-Length-r17 (Rel-17) is rarely filled. So it is known beforehand for some networks ([GnbLengths.known]) and
+ * otherwise inferred from the NCIs ([guess]), unless a cell broadcasts it.
  */
 object NciSplit {
     const val NCI_BITS = 36
@@ -37,7 +35,7 @@ object NciSplit {
     const val DEFAULT = 24
 
     /** Minimum distinct gNBs for a sure guess (see [guess]). */
-    const val ENOUGH_GNBS = 4
+    const val ENOUGH_GNBS = 6
 
     private const val MAX_NCI = (1L shl NCI_BITS) - 1
 
@@ -59,7 +57,7 @@ object NciSplit {
      * [GnbGuess.sure] with [ENOUGH_GNBS] or more gNBs: were that bit the gNB's lowest, all of them would have it clear,
      * a 1-in-2ⁿ chance.
      *
-     * Nothing is guessed when the cell numbers use the cell field's top bit (no gap).
+     * Nothing is guessed when the cell numbers use the cell field's top bits (no gap), however many gNBs there are.
      */
     fun guess(ncis: Collection<Long>): GnbGuess? {
         val distinct = ncis.filter { it in 1..MAX_NCI }.toSet()
@@ -107,7 +105,8 @@ class Sib1Identity(val mcc: String, val mnc: String, val nci: Long?, val gnbLeng
 
 /**
  * Learns each network's gNB ID length from serving-cell NCIs (readings, SIB1) and broadcast lengths, kept across runs
- * in preferences `gnb_lengths`. NCIs from replayed logs count too. Used to split NCIs when no length is set.
+ * in preferences `gnb_lengths`. NCIs from replayed logs count too. With the lengths [known] beforehand they split NCIs
+ * when no length is set ([bits]).
  */
 class GnbLengths(context: Context) {
     private val prefs = context.getSharedPreferences("gnb_lengths", Context.MODE_PRIVATE)
@@ -182,6 +181,62 @@ class GnbLengths(context: Context) {
         /** Newest NCIs kept per network: plenty for the guess, little to store. */
         private const val KEPT = 400
 
+        /**
+         * Lengths of networks where many cells agree on one, by [FileCellIndex.networkOf]. The efira.app viewer's page and the
+         * desktop viewer have the same lists: GNB_LENGTHS and GNB_LIKELY in view.js, Identity.gnbLengths and gnbLikely in
+         * Identities.swift.
+         */
+        private val KNOWN: Map<Int, Int> = byNetwork(
+            22 to intArrayOf(
+                208_001, 208_002, 208_008, 208_009, 208_010, 208_011, 208_014, 208_015, 208_016, 208_020, 228_003, 230_001,
+                230_002, 230_003, 232_005, 234_015, 234_030, 262_002, 262_003, 262_023, 268_001, 268_003, 268_006, 311_480,
+                424_002, 440_010, 440_054, 454_012, 505_003, 520_003, 647_003,
+            ),
+            24 to intArrayOf(228_002, 310_260, 505_002),
+            26 to intArrayOf(310_410, 724_006, 724_010, 724_011, 724_023),
+            28 to intArrayOf(234_020, 262_001, 505_001, 520_004),
+        )
+
+        /** Lengths of networks nobody has confirmed: better than the default, not than a sure guess. */
+        private val LIKELY: Map<Int, Int> = byNetwork(
+            22 to intArrayOf(
+                202_001, 202_002, 202_003, 204_004, 204_008, 204_016, 208_029, 208_091, 214_003, 214_007, 216_001, 216_030,
+                222_001, 228_001, 232_001, 232_003, 232_010, 234_010, 238_001, 244_003, 244_004, 244_005, 244_007, 244_008,
+                244_009, 244_012, 244_014, 244_021, 244_033, 244_035, 244_036, 244_091, 248_001, 248_002, 248_003, 248_004,
+                248_005, 248_016, 302_131, 302_610, 302_720, 440_011, 440_020, 440_051, 520_005, 520_018, 525_003, 525_005,
+                525_010,
+            ),
+            24 to intArrayOf(
+                222_088, 222_099, 313_340, 405_840, 405_854, 405_855, 405_856, 405_857, 405_858, 405_859, 405_860, 405_861,
+                405_862, 405_863, 405_864, 405_865, 405_866, 405_867, 405_868, 405_869, 405_870, 405_871, 405_872, 405_873,
+                405_874,
+            ),
+            26 to intArrayOf(313_100),
+            28 to intArrayOf(260_006, 724_002, 724_003),
+        )
+
+        private fun byNetwork(vararg lengths: Pair<Int, IntArray>): Map<Int, Int> =
+            lengths.flatMap { (bits, networks) -> networks.map { it to bits } }.toMap()
+
         fun key(mcc: String?, mnc: String?): String? = if (mcc.isNullOrEmpty() || mnc.isNullOrEmpty()) null else "$mcc-$mnc"
+
+        /** The network's length known beforehand; null for most. */
+        fun known(mcc: String?, mnc: String?): Int? = FileCellIndex.networkOf(mcc, mnc)?.let(KNOWN::get)
+
+        /** The network's length by an unconfirmed list; null for most. */
+        fun likely(mcc: String?, mnc: String?): Int? = FileCellIndex.networkOf(mcc, mnc)?.let(LIKELY::get)
+
+        /** The length to split the network's NCIs at, from what is [learned] ([state]). */
+        fun bits(mcc: String?, mnc: String?, learned: Map<String, GnbLengthInfo>): Int {
+            val info = key(mcc, mnc)?.let(learned::get)
+            return bits(mcc, mnc, info?.broadcast, info?.guess)
+        }
+
+        /**
+         * The length to split the network's NCIs at: the [broadcast] one, the [known] one, a sure [guess], the [likely] one, else
+         * [NciSplit.DEFAULT]. A guess comes after the known one: cells of one town can make it wrong.
+         */
+        fun bits(mcc: String?, mnc: String?, broadcast: Int?, guess: GnbGuess?): Int =
+            broadcast ?: known(mcc, mnc) ?: guess?.takeIf { it.sure }?.bits ?: likely(mcc, mnc) ?: NciSplit.DEFAULT
     }
 }

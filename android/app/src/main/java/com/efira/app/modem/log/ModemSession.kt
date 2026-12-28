@@ -15,12 +15,14 @@ import com.efira.app.modem.Sample
 import com.efira.app.modem.SimSessions
 import com.efira.app.modem.asn1.FactKind
 import com.efira.app.modem.asn1.MessageDecoder
+import com.efira.app.modem.corrected
 import com.efira.app.modem.asn1.NamedCell
 import com.efira.app.modem.pooled
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.L3Stream
 import com.efira.app.modem.qc.QcDecode
 import com.efira.app.modem.qc.QcLogRaw
+import com.efira.app.modem.filledIn
 import com.efira.app.modem.sampleOf
 import java.io.File
 import java.io.IOException
@@ -148,6 +150,10 @@ class ModemSession private constructor(
     /** Each SIM's serving cell as it changed: what it is known by, without levels. */
     private val served = Array(SLOTS) { Track<Timed<RadioCell>> { it.at } }
 
+    /** When readings stopped having a SIM, with the time of the last one that had. */
+    private val stops = Track<Timed<Long>> { it.at }
+    private var listedAt: Long? = null
+
     /** An identity that stayed as the serving cell's PCI or channel changed, and since when ([ingestServed]). */
     private val leftBehind = arrayOfNulls<Timed<Long>>(SLOTS)
 
@@ -161,6 +167,9 @@ class ModemSession private constructor(
     /** Channels and PCIs of serving cells the modem named by identity only, by reading ([com.efira.app.modem.qc.LastRadio]). */
     private val lastRadio = com.efira.app.modem.qc.LastRadio()
     private val radios = HashMap<Long, Map<Int, com.efira.app.modem.qc.LastRadio.Radio>>()
+
+    /** [com.efira.app.modem.qc.TddAdvance.balance] by reading, as it changed. */
+    private val tddAdvances = Track<Timed<Int>> { it.at }.apply { add(Timed(0, processor.tddAdvance.balance)) }
 
     /** The networks of each cell that several share, by CellRulesTracker.keyOf. A cell keeps them, so no time is held. */
     private val sharedCells = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -279,7 +288,7 @@ class ModemSession private constructor(
     }
 
     /** A reading that is shown and not added ([Reading.Cells.held]), with what the session knows of its cells. */
-    fun shown(reading: Reading.Cells): Reading = synchronized(lock) { withNetworks(reading) }
+    fun shown(reading: Reading.Cells): Reading = synchronized(lock) { withNetworks(com.efira.app.modem.qc.TddAdvance.with(corrected(reading), processor.tddAdvance.balance)) }
 
     /** Adds the raw logs of one diagnostics-helper round. */
     fun addSignals(raws: List<QcLogRaw>) = synchronized(lock) {
@@ -362,13 +371,22 @@ class ModemSession private constructor(
         process(tickTimes.reading(at))
         readings.add(ReadingRef(at, (ref ushr 32).toInt(), ref.toInt()))
         touch(at)
-        if (given !is Reading.Cells) return given
+        if (given !is Reading.Cells) {
+            listedAt?.let { stops.add(Timed(at, it)) }
+            listedAt = null
+            return given
+        }
+        if (given.snapshot.sims.isNotEmpty()) listedAt = at
         // Now, and whenever the reading is unpacked again.
-        val named = identity.of(given)
+        val right = corrected(given)
+        val named = identity.of(right)
         if (named.isNotEmpty()) identities[ref] = named
-        val placed = lastRadio.of(given)
+        val placed = lastRadio.of(right)
         if (placed.isNotEmpty()) radios[ref] = placed
-        val reading = com.efira.app.modem.qc.LastRadio.with(com.efira.app.modem.sec.SdmIdentity.with(given, named), placed)
+        val told = com.efira.app.modem.qc.LastRadio.with(com.efira.app.modem.sec.SdmIdentity.with(right, named), placed)
+        val balance = processor.tddAdvance.on(told) { accessesAt(it, Long.MAX_VALUE) }
+        if (tddAdvances[tddAdvances.size - 1].value != balance) tddAdvances.add(Timed(at, balance))
+        val reading = com.efira.app.modem.qc.TddAdvance.with(told, balance)
         for (event in processor.onReading(reading.snapshot)) slot(event.slot)?.let { events[it].insert(event) }
         linkHold.on(reading.snapshot)?.let { linkHelds.add(Timed(at, it)) }
         for (sim in reading.snapshot.sims) {
@@ -377,6 +395,15 @@ class ModemSession private constructor(
             sim.primary?.let { cell -> slot(sim.slot)?.let { ingestServed(it, at, cell) } }
         }
         return withNetworks(reading)
+    }
+
+    private val mediatek = com.efira.app.modem.mtk.MediatekSource.likely(meta.chip, meta.baseband)
+
+    /** [reading] with its cells put right ([com.efira.app.modem.corrected]); a modem's own round has them right. */
+    private fun corrected(reading: Reading.Cells): Reading.Cells {
+        if (reading.raw != null || reading.sdm != null) return reading
+        val snapshot = reading.snapshot.corrected(mediatek)
+        return if (snapshot === reading.snapshot) reading else reading.copy(snapshot = snapshot)
     }
 
     /** [reading] with the networks its serving cells list, where a SIB1 was read ([CellNetworks]). */
@@ -420,19 +447,19 @@ class ModemSession private constructor(
     private fun process(raws: List<QcLogRaw>) {
         if (raws.isEmpty()) return
         val parsed = raws.mapNotNull { runCatching { QcDecode.log(it, stream) }.getOrNull() }
-        val at = raws.maxOf { it.at }
-        if (parsed.isEmpty()) return
-        val changes = processor.onLogs(parsed)
-        for (message in changes.messages) {
-            slot(message.sim - 1)?.let { messages[it].add(message) }
-            identity.on(message)
+        for (changes in processor.onLogs(parsed)) {
+            for (message in changes.messages) {
+                slot(message.sim - 1)?.let { messages[it].add(message) }
+                identity.on(message)
+            }
+            for (event in changes.events) slot(event.slot)?.let { events[it].insert(event) }
+            keep(changes)
         }
-        for (event in changes.events) slot(event.slot)?.let { events[it].insert(event) }
-        keep(at, changes)
     }
 
-    /** Files under [at] what [changes] say of the state: accesses, bearers, cells, bands. */
-    private fun keep(at: Long, changes: ModemProcessor.Changes) {
+    /** Files what [changes] say of the state (accesses, bearers, cells, bands) under their time. */
+    private fun keep(changes: ModemProcessor.Changes) {
+        val at = changes.at
         changes.rach?.let { rach.add(Timed(at, it)) }
         changes.sessions?.let { agreed.add(Timed(at, it)) }
         changes.prefixes?.let { prefixes.add(Timed(at, it)) }
@@ -762,6 +789,9 @@ class ModemSession private constructor(
     /** When the SIM in [slot] last had a serving cell, at or before [at]; null if never. */
     fun lastServedAt(slot: Int, at: Long): Long? = slot(slot)?.let { samples[it].last(at)?.at }
 
+    /** When the last reading with a SIM was, for a moment [at] whose own has none; null if none had. */
+    fun lastListedAt(at: Long): Long? = stops.last(at)?.value
+
     /**
      * Where a replay starts: the first reading, or the first with a serving cell on any SIM if one follows within
      * [OPENING_SETTLE_MS]. A source's first round can come before the modem's first answer (Shannon: no items at all),
@@ -775,6 +805,11 @@ class ModemSession private constructor(
 
     /** The reading shown at [at], unpacked, and the location then. */
     fun readingAt(at: Long): Pair<Reading?, LatLon?> = readings.last(at)?.let(::readingOf) to places.last(at)?.value
+
+    /** [sim] as read last by [at], with what the session knew beside it then ([com.efira.app.modem.filledIn]). */
+    fun filledIn(sim: com.efira.app.modem.ResolvedSim, at: Long = Long.MAX_VALUE): com.efira.app.modem.ResolvedSim = sim.filledIn(
+        linkHelds.last(at)?.value, ports.last(at)?.value, readings.last(at)?.at, rach.last(at)?.value, frames.last(at)?.value, bands.last(at)?.value,
+    )
 
     /** Every fix up to [at] in time order, for the map's track. */
     fun placesUpTo(at: Long = Long.MAX_VALUE): List<Timed<LatLon>> = places.upTo(at)
@@ -865,14 +900,14 @@ class ModemSession private constructor(
         val decoded = when (record) {
             is RoundRecord -> QcDecode.reading(record.raw)
             is SdmRoundRecord -> com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon.copy())
-            is CellsRecord -> Reading.Cells(record.snapshot, stats = record.stats)
+            is CellsRecord -> corrected(Reading.Cells(record.snapshot, stats = record.stats))
             is StoppedRecord -> Reading.Stopped(record.reason)
             else -> return null
         }
         // Its cells as ingestReading named them.
         val (named, placed) = synchronized(lock) { identities[ref.key] to radios[ref.key] }
         val whole = if (decoded !is Reading.Cells) decoded else com.efira.app.modem.qc.LastRadio.with(com.efira.app.modem.sec.SdmIdentity.with(decoded, named.orEmpty()), placed.orEmpty())
-        val reading = withNetworks(whole)
+        val reading = withNetworks(if (whole is Reading.Cells) com.efira.app.modem.qc.TddAdvance.with(whole, tddAdvances.last(ref.at)?.value ?: 0) else whole)
         lastDecoded = ref to reading
         return reading
     }
@@ -970,7 +1005,7 @@ class ModemSession private constructor(
             preset: Int = org.tukaani.xz.LZMA2Options.PRESET_DEFAULT,
         ): ModemSession = ModemSession(file, meta, processor, LogWriter(file, meta), shannon, preset).apply {
             // Before the log's first moment, so that every moment of it has them.
-            keep(0, processor.known())
+            keep(processor.known())
             processor.logBegan()
         }
 
@@ -991,6 +1026,7 @@ class ModemSession private constructor(
             // The log's own decoder state: neither the live modem's nor another log's.
             val session = ModemSession(file, opened.meta, ModemProcessor(decoder, gnbLengths.takeUnless { opened.meta.anonymous }), writer = null, shannon = com.efira.app.modem.sec.SdmState())
             val threads = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(1, UNPACKING_THREADS)
+            val repeats = SignalRepeats()
             val unpacking = Executors.newFixedThreadPool(threads) { task -> Thread(task, "modem-log-unpack").apply { isDaemon = true } }
             try {
                 val ahead = ArrayDeque<java.util.concurrent.Future<List<LogRecord>>>()
@@ -1013,7 +1049,7 @@ class ModemSession private constructor(
                     } catch (failure: java.util.concurrent.ExecutionException) {
                         throw failure.cause ?: failure
                     }
-                    session.loadChunk(number, records)
+                    session.loadChunk(number, records, repeats)
                     progress((number + 1f) / opened.chunks.size)
                 }
             } finally {
@@ -1032,7 +1068,7 @@ class ModemSession private constructor(
     }
 
     /** Ingests a chunk of a log read back; consecutive signalling logs form one batch, as one round did live. */
-    private fun loadChunk(number: Int, records: List<LogRecord>) = synchronized(lock) {
+    private fun loadChunk(number: Int, records: List<LogRecord>, repeats: SignalRepeats) = synchronized(lock) {
         val batch = ArrayList<QcLogRaw>()
         fun flushBatch() {
             if (batch.isEmpty()) return
@@ -1043,7 +1079,7 @@ class ModemSession private constructor(
             if (record !is SignalRecord) flushBatch()
             val ref = (number.toLong() shl 32) or index.toLong()
             when (record) {
-                is SignalRecord -> batch += record.raw
+                is SignalRecord -> if (!repeats.again(record.raw)) batch += record.raw
                 is RoundRecord -> ingestReading(record.at, ref, runCatching { QcDecode.reading(record.raw) }.getOrElse { Reading.Stopped(com.efira.app.modem.Blocked.NO_SIM) })
                 is SdmRoundRecord -> ingestReading(record.at, ref, runCatching { com.efira.app.modem.sec.SdmDecode.reading(record.raw, stream.shannon) }.getOrElse { Reading.Stopped(com.efira.app.modem.Blocked.NO_SIM) })
                 is CellsRecord -> ingestReading(record.at, ref, Reading.Cells(record.snapshot, stats = record.stats))

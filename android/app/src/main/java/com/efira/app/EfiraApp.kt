@@ -46,10 +46,12 @@ class EfiraApp : Application() {
         // Content capture makes Compose walk the whole semantics tree on every changed frame. On the modem page, which
         // redraws with every reading, that cost about 13 % of the app's CPU on a Tensor G4. The app doesn't need it.
         ContentCaptureManager.isEnabled = false
+        com.efira.app.modem.ModemJournal.keepIn(java.io.File(filesDir, "journal"))
         services = Services(this)
         CrashLog.start(this, services.modem, scope)
         // Android 12+ persists the app's night mode (it themes the launch screen); this only re-syncs it.
         services.settings.applyNightMode()
+        com.efira.app.core.Lengths.attach(services.settings.lengthUnits, scope)
         com.efira.app.ui.settings.HiddenIds.attach(services.settings.hiddenIds, services.settings.hiddenIdsInScreenshots)
         services.updater.start()
         // OpenStreetMap tiles require an identifying User-Agent; Google imagery needs the map's signed headers.

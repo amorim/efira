@@ -123,6 +123,8 @@
     <string name="modem_log_anonymous">Anonymous copy</string>
     <string name="modem_log_anonymous_hint">Safe to share. The original log stays as it is.</string>
     <string name="modem_log_anonymous_out">Taken out: GPS track, cell IDs, PCI and TAC, IMSI, IMEI and TMSI, phone numbers, SMS, IP addresses, keys, SIM names, dates.</string>
+    <!-- %1$s: qmdl, sdmraw, muxraw or smpraw -->
+    <string name="modem_log_anonymous_diag">Raw DIAG is taken out too, so the copy can\'t be exported as .%1$s.</string>
     <string name="modem_log_anonymous_in">Left in: operator, bands, channels, signal levels, signaling without identities, phone model.</string>
     <string name="modem_log_anonymous_limit">Cell maps can\'t locate you from it. The operator still might.</string>
     <string name="modem_log_not_anonymous">Not anonymous: the log goes as it was recorded. It may hold your GPS track, cell IDs, IMSI, IMEI and TMSI, phone numbers, SMS, IP addresses, SIM names, dates and time zone.</string>

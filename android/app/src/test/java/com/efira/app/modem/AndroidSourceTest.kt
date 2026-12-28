@@ -171,6 +171,68 @@ class AndroidSourceTest {
     }
 
     @Test
+    fun theOnlyNrCellListedIsTheLegBeforeItsLevelsCome() {
+        // Connected, with n78 listed without levels for a few seconds.
+        val listed = RadioCell(rat = Rat.NR, role = CellRole.NEIGHBOUR, arfcn = 649_920, band = 78)
+        val sim = anchored(lte(CellRole.NEIGHBOUR), listed).withNrLeg(AndroidNetwork.NR_CONNECTED, tellsConnected = true)
+        assertEquals(NetworkMode.NR_NSA, sim.mode)
+        assertEquals(listOf(CellRole.PRIMARY, CellRole.SECONDARY, CellRole.NEIGHBOUR), sim.cells.map { it.role })
+        assertEquals(649_920, sim.secondary.single().arfcn)
+        // Of two, or beside a leg already marked, a neighbour stays one.
+        val two = anchored(listed, listed.copy(arfcn = 641_760)).withNrLeg(AndroidNetwork.NR_CONNECTED, tellsConnected = true)
+        assertTrue(two.secondary.isEmpty())
+        assertEquals(listOf(level), anchored(level, listed).withNrLeg(AndroidNetwork.NR_CONNECTED, tellsConnected = true).secondary)
+        // Without NR up it is a neighbour.
+        assertTrue(anchored(listed).withNrLeg(AndroidNetwork.NR_NOT_RESTRICTED, tellsConnected = true).secondary.isEmpty())
+    }
+
+    @Test
+    fun aLegLeftOutOfTheListForAMomentKeepsItsCell() {
+        val leg = nr(sinr = 9.0, ta = null).copy(pci = null, arfcn = 649_920, band = 78)
+        val kept = leg.copy(rsrp = null, rsrq = null, sinr = null)
+        val with = anchored(leg, mode = NetworkMode.NR_NSA)
+        val without = anchored(mode = NetworkMode.NR_NSA)
+        val legs = LegCells()
+        assertEquals(with, legs.fill(with, 0))
+        assertEquals(listOf(kept), legs.fill(without, 1_900).secondary)
+        // Its levels alone take the cell.
+        assertEquals(listOf(level.copy(arfcn = 649_920, band = 78)), legs.fill(anchored(level, mode = NetworkMode.NR_NSA), 2_500).secondary)
+        // Filled in, it is no new sight of the cell.
+        assertTrue(legs.fill(without, 4_000).secondary.isEmpty())
+        // Another SIM's, another anchor's, and one that ended meanwhile are other legs.
+        legs.fill(with, 5_000)
+        assertTrue(legs.fill(without.copy(slot = 1), 5_500).secondary.isEmpty())
+        assertTrue(legs.fill(without.copy(cells = listOf(lte(CellRole.PRIMARY).copy(pci = 215))), 5_500).secondary.isEmpty())
+        legs.fill(anchored(), 6_000)
+        assertTrue(legs.fill(without, 6_400).secondary.isEmpty())
+    }
+
+    @Test
+    fun aLegWithTheAnchorsPciHasNone() {
+        // One n78 cell goes by 330 beside B7 330, by 215 beside B20 215.
+        for (pci in listOf(330, 215)) {
+            val anchor = lte(CellRole.PRIMARY).copy(pci = pci)
+            val leg = nr(sinr = 8.0, ta = null).copy(pci = pci, arfcn = 649_920)
+            val sim = SimRadio(3, 0, "T-Mobile", NetworkMode.NR_NSA, listOf(anchor, leg, lte(CellRole.NEIGHBOUR).copy(pci = pci, arfcn = 225)))
+            assertEquals(listOf(pci, null, pci), sim.withoutAnchorsPci().cells.map { it.pci })
+        }
+        val own = anchored(nr(sinr = 8.0, ta = null), mode = NetworkMode.NR_NSA)
+        assertEquals(own, own.withoutAnchorsPci())
+        val sa = SimRadio(3, 0, "T-Mobile", NetworkMode.NR_SA, listOf(nr(sinr = 9.0, ta = null, role = CellRole.PRIMARY)))
+        assertEquals(sa, sa.withoutAnchorsPci())
+    }
+
+    @Test
+    fun theLevelsOfTheCellJustLeftAreNoSecondServingCell() {
+        // B20 to B7: the signal report still has B20's level, stronger than the new cell's.
+        val left = RadioCell(rat = Rat.LTE, role = CellRole.PRIMARY, arfcn = 6350, rsrp = -70.0)
+        val serving = lte(CellRole.PRIMARY)
+        assertEquals(listOf(serving), servingOf(listOf(left, serving), NetworkMode.LTE).first)
+        // Alone it is all that is known.
+        assertEquals(listOf(left), servingOf(listOf(left), NetworkMode.LTE).first)
+    }
+
+    @Test
     fun noNrToHaveMakesItLteAndTheLeftLevelGoes() {
         val heard = nr(sinr = 3.0, ta = null)
         for (state in listOf(AndroidNetwork.NR_NONE, AndroidNetwork.NR_RESTRICTED)) {

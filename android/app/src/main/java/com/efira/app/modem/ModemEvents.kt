@@ -164,6 +164,9 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         var rlfAt = Long.MIN_VALUE / 2
         var reestablishedAt = Long.MIN_VALUE / 2
 
+        /** Events the modem told of ahead of their messages, with their times, newest last. */
+        val told = ArrayDeque<Pair<String, Long>>()
+
         fun forget() {
             handover = false
             rlfCause = null
@@ -246,12 +249,19 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
         when (log) {
             is RachLog -> access(log, add)
             is L3Message -> {
-                if (log.layer == L3Layer.LTE_RRC || log.layer == L3Layer.NR_RRC) sim(log.sim).rrcAt = log.at
-                message(sim(log.sim), log, add)
+                val sim = sim(log.sim)
+                if (log.layer == L3Layer.LTE_RRC || log.layer == L3Layer.NR_RRC) sim.rrcAt = log.at
+                message(sim, log) { title, detail -> if (!toldBefore(sim, title, log.at)) add(title, detail) }
             }
             is DiagEvent -> eventReport(sim(log.sim), log, add)
             // Without root: the event from the radio interface's log.
-            is ShellEvent -> add(log.title, log.detail)
+            is ShellEvent -> {
+                if (log.modem) sim(log.sim).told.run {
+                    if (size >= TOLD_MOST) removeFirst()
+                    addLast(log.title to log.at)
+                }
+                add(log.title, log.detail)
+            }
             is ImsCallState -> imsState(sim(log.sim), log, add)
             is com.efira.app.modem.qc.ImsVoiceLog -> sim(log.sim).ims = log.voice
             is ShellLinks, is com.efira.app.modem.qc.ShellStatsLog, is com.efira.app.modem.qc.AndroidNetLog, is com.efira.app.modem.qc.AndroidRatesLog, is com.efira.app.modem.qc.DataSimLog -> Unit
@@ -260,6 +270,14 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
     }
 
     private fun sim(number: Int): Sim = sims.getOrPut(number - 1) { Sim() }
+
+    /** The event [title] of a message at [at] was told of already; each is once. */
+    private fun toldBefore(sim: Sim, title: String, at: Long): Boolean {
+        val index = sim.told.indices.filter { sim.told[it].first == title }.minByOrNull { kotlin.math.abs(sim.told[it].second - at) } ?: return false
+        if (kotlin.math.abs(sim.told[index].second - at) > TOLD_MS) return false
+        sim.told.removeAt(index)
+        return true
+    }
 
     /** Call timers: an unanswered INVITE (SIP Timer B), a CSFB that never left LTE (T3417ext). */
     private fun expire(out: MutableList<ModemEvent>) {
@@ -1006,6 +1024,10 @@ class EventTracker(private val decode: (L3Message) -> AsnNode?) {
 
         /** An RLF event's cause applies to the next reestablishment request within T311's maximum (30 s). */
         const val RLF_CAUSE_MS = 30_000L
+
+        /** An event the modem told of and its message are this close by the modem's clock and the phone's. */
+        const val TOLD_MS = 600L
+        const val TOLD_MOST = 256
         /**
          * An RLF event at most this long after a request belongs to it: a new failure takes longer (reestablishment
          * first, then N310 out-of-sync indications and T310, or a RACH or RLC failure).

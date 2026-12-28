@@ -107,6 +107,20 @@ class ShannonCellsLogTest {
         assertEquals(listOf(OLD, NEW), back.servedUpTo(0, Long.MAX_VALUE).map { it.value.cellId })
     }
 
+    /** A log with the helper's ring written twice, and with an equal message the network did send again. */
+    @Test
+    fun signallingWrittenTwiceIsReadOnce() {
+        val file = File(dir, "twice.mlog")
+        val live = ModemSession.live(file, meta, ModemProcessor(decoder), SdmState())
+        val ring = (1L..5L).map { rrc(it, START + it * 100, 3, sib1(OLD + it, 1000)) }
+        live.addSignals(ring.take(3))
+        live.addPlace(START + 350, com.efira.app.modem.LatLon(1.0, 2.0))
+        live.addSignals(ring.drop(3))
+        live.addSignals(ring + rrc(6, START + 500, 3, sib1(OLD + 5, 1000)))
+        live.close()
+        assertEquals(6, ModemSession.load(file, decoder).messagesUpTo(0).size)
+    }
+
     @Test
     fun aPartCutFromTheMiddleOfItKnowsTheCell() {
         val file = File(dir, "whole.mlog")

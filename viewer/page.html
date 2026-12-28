@@ -765,6 +765,9 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 @keyframes pc-flat { to { padding-top: 0; padding-bottom: 0; border-top-width: 0; border-bottom-width: 0; } }
 @keyframes pc-unflat { from { padding-top: 0; padding-bottom: 0; border-top-width: 0; border-bottom-width: 0; } }
 @media (prefers-reduced-motion: reduce) { .pc-come, .pc-come > * { animation: none; } .pc-go { display: none; } }
+/* A card with its own heading as one of them (view.js headed), spaced as a second heading on the page. */
+.pc-part { display: flow-root; }
+.pc-part > .pg-h { margin: 12px 0 10px; }
 .chip2 { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600; white-space: nowrap;
   color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 .chip2.second { color: var(--second); background: color-mix(in srgb, var(--second) 14%, transparent); }
@@ -882,6 +885,33 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
   .mx .rl > i { padding: 0 4px; }
 }
 .pc.small .mx b { font-size: 13px; }
+/* view.js beamformingCard: the title of the beam in use is in the ink of the numbers on the bars. */
+.pc.beams { container: ca4 / inline-size; }
+.mx-h > .used { color: color-mix(in srgb, var(--ink) 84%, transparent); font-weight: 600; }
+/* view.js beamGrid, the app's BeamGrid: --x by --y tiles (i), a row 11px high, a single one as high as a bar; the trail (u); the beams
+   asked for (b), placed and moved by tiles. */
+.bmg { --tall: calc(min(var(--y), 12) * 11px); width: 100%; height: var(--tall); container-type: inline-size; }
+.bmg.one { --tall: 22px; }
+.bmg > div { --tile: calc(100cqw / var(--x)); --gap: clamp(1.5px, (var(--tile) - 12px) * 999, 2px); --round: min(4px, var(--tile) / 4, var(--tall) / var(--y) / 4);
+  position: relative; height: 100%; padding: calc(var(--gap) / 2); display: grid; gap: var(--gap);
+  grid: repeat(var(--y), minmax(0, 1fr)) / repeat(var(--x), minmax(0, 1fr)); }
+.bmg i { border-radius: var(--round); background: var(--track); }
+.bmg u { display: block; height: 100%; border-radius: inherit; background: var(--c); }
+.bmg b { position: absolute; left: calc(var(--at) * var(--tile)); top: calc(var(--down) * 100% / var(--y)); width: calc(var(--wide) * var(--tile)); height: calc(100% / var(--y));
+  padding: calc(var(--gap) / 2); }
+.bmg b::before { content: ""; display: block; height: 100%; border-radius: var(--round); background: var(--c); opacity: .8; }
+.bmg .ring::before { border: 1.5px solid var(--c); border-radius: calc(var(--round) + .75px); background: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .bmg :is(.go, .dim), .mx-h > .turn { animation: bm-dim 220ms cubic-bezier(.4, 0, .2, 1) both; }
+  .bmg .go { animation-name: bm-go; }
+  .bmg .go.dim { animation-name: bm-go, bm-dim; }
+  .mx-h > .turn { animation-name: bm-unused; }
+  .mx-h > .turn.used { animation-name: bm-used; }
+}
+@keyframes bm-go { from { translate: var(--dx) var(--dy); } }
+@keyframes bm-dim { from { opacity: var(--was); } }
+@keyframes bm-used { from { color: var(--muted); } }
+@keyframes bm-unused { from { color: color-mix(in srgb, var(--ink) 84%, transparent); } }
 .rl { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .rl > b { font-weight: 600; font-size: 14.5px; font-variant-numeric: tabular-nums; }
 .rl > i { display: inline-flex; align-items: center; height: 17px; padding: 0 6px; border-radius: 999px; font-style: normal; font-size: 11px; font-weight: 600;
@@ -892,7 +922,7 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .chip2.up { color: var(--ink-up); background: color-mix(in srgb, var(--ink-up) 14%, transparent); }
 .pg [data-ink="scc1"] { color: var(--scc1); } .pg [data-ink="scc2"] { color: var(--scc2); } .pg [data-ink="scc3"] { color: var(--scc3); }
 .pg [data-ink="scc4"] { color: var(--scc4); } .pg [data-ink="scc5"] { color: var(--scc5); } .pg [data-ink="scc6"] { color: var(--scc6); }
-.pg [data-ink="scc7"] { color: var(--scc7); } .pg [data-ink="second"] { color: var(--second); } .pg [data-ink="muted"] { color: var(--muted); }
+.pg [data-ink="scc7"] { color: var(--scc7); } .pg [data-ink="second"] { color: var(--second); } .pg [data-ink="poor"] { color: #F08020; } .pg [data-ink="bad"] { color: #C03030; } .pg .lns { display: grid; } .pg [data-ink="muted"] { color: var(--muted); }
 .pg [data-ink="nr"] { color: var(--ink-nr); } .pg [data-ink="lte"] { color: var(--ink-lte); } .pg [data-ink="up"] { color: var(--ink-up); }
 /* The number on a bar: the text's own colour, a little soft, as the app's ModemInk.value — not a carrier's ink, not a
    neighbour's grey. */
@@ -913,6 +943,9 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .way .way-m { font-size: 11.5px; font-weight: 700; text-align: left; }
 .pg-charts { max-width: 680px; margin: 0 auto; padding: 0 0 28px; }
 .pg-charts .pg-tools { border: 0; padding: 4px 18px 0; }
+/* The modem named no SIM (it was restarting): the pages fade as its cells do (.simcard.stale), which fade by themselves. */
+#sig-scroll, #ev-scroll, #ch-scroll, #pg, #pg-charts { transition: opacity .25s; }
+.app.gone :is(#sig-scroll, #ev-scroll, #ch-scroll, #pg, #pg-charts) { opacity: .6; }
 
 /* ---------- Summary, the Download menu, a link to the moment ---------- */
 .steps { padding: 6px 12px 8px; }
@@ -1212,7 +1245,9 @@ table.cells:has(tr.sv) :is(td, th):first-child { padding-left: 6px; }
 .cpage > .fr .fc > b:has(> .far) { overflow: visible; }
 .far { display: inline-block; margin: 0 -8px; }
 .far small { font-size: 1em; font-weight: 500; color: var(--muted); }
-.fc > span > b { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+/* A figure larger than its name, its digits (10px) reaching 1px over and under the capitals (8px); it takes no height.
+   Whole pixels: a baseline is snapped to them, and a part of one would tip the figure to one side. */
+.fc > span > b { position: relative; top: 1px; margin-left: .5px; font-weight: 600; font-size: 14px; line-height: 0; color: var(--ink); font-variant-numeric: tabular-nums; }
 .cpage > .fr .fc .bar { max-width: none; }
 .hl { display: grid; grid-template-columns: max-content minmax(0, min(44%, 160px)); justify-content: center; gap: 8px 10px; padding: 6px 12px; }
 .hl-r { display: contents; }
@@ -1577,5 +1612,5 @@ body.swiping, body.swiping * { user-select: none; -webkit-user-select: none; cur
 </div>
 <div class="idle" id="idle" hidden><span class="idle-said" id="idle-said" role="status"></span>
 <div class="idle-in" id="idle-in"><span id="idle-text"></span><span class="idle-clock" id="idle-clock" aria-hidden="true"></span><button class="idle-do" id="idle-do" type="button"></button></div><i class="idle-bar" id="idle-bar"></i></div>
-<script src="/mlog/view-67.js"></script>
+<script src="/mlog/view-69.js"></script>
 </body></html>

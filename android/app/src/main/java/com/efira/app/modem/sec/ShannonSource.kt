@@ -60,7 +60,7 @@ class ShannonSource internal constructor(
     /** Raw signalling since the last round, in the modem's order (decoded by SdmDecode.log). */
     @Volatile
     override var onLogs: ((List<QcLogRaw>) -> Unit)? = null
-    private var signallingSince = 0L
+    private val ring = RingPlace()
 
     /** Every raw frame from the modem while [rawDiag] is on (every item of every group is requested then). */
     @Volatile
@@ -104,7 +104,7 @@ class ShannonSource internal constructor(
     private val silence = DmSilence()
 
     /** Reading Samsung's Silent log without root; for the root source it is never asked to. */
-    private val silentLog = com.efira.app.modem.shizuku.SilentLogFollow(helper, ::fresh) { followRound() }
+    private val silentLog = com.efira.app.modem.shizuku.SilentLogFollow(helper, ::fresh, stopLogger = { SamsungSilentLog.stop(context) }) { followRound() }
     override val logState: StateFlow<SamsungSilentLog.State> get() = silentLog.state
     override val readsLog: Boolean get() = silentLog.reads
 
@@ -158,6 +158,9 @@ class ShannonSource internal constructor(
         return if (reading is Reading.Cells && past.isNotEmpty()) reading.copy(past = past) else reading
     }
 
+    /** Records of a length the helper does not know, a few of each, for the debug archive; null when there were none. */
+    fun oddRecords(): String? = helper.request(JSONObject().put("cmd", "odd")).takeIf { (it.optJSONArray("odd")?.length() ?: 0) > 0 }?.toString()
+
     override fun startLogAgain() = silentLog.startAgain()
 
     /** Stops the helper when root reading is switched off. */
@@ -169,7 +172,6 @@ class ShannonSource internal constructor(
         sessionAt = SystemClock.elapsedRealtime()
         modemAnswered = false
         silence.reset()
-        signallingSince = 0
         clockSent = null
         lastReports.clear()
         files.forget()
@@ -279,7 +281,7 @@ class ShannonSource internal constructor(
     /** Signalling the helper kept since the last one seen here, both SIMs together. */
     private fun signalling() {
         try {
-            val reply = helper.request(JSONObject().put("cmd", "l3").put("since", signallingSince))
+            val reply = ring.next { since -> helper.request(JSONObject().put("cmd", "l3").put("since", since)) }
             val raw = reply.optJSONArray("msgs") ?: return
             val fresh = ArrayList<QcLogRaw>(raw.length() + 1)
             // The modem clock, when the helper has read it anew; first, so the batch's last stays a message.
@@ -296,7 +298,6 @@ class ShannonSource internal constructor(
                 SdmDecode.umtsBroadcastBlock(log)?.let { broadcast.heard(log.sim, log.at, it) }
                 fresh += log
             }
-            signallingSince = reply.optLong("last", signallingSince)
             if (fresh.isNotEmpty()) onLogs?.invoke(fresh)
             rawStream.pull(helper, rawDiag() > 0, all = false, sink = onDiag)
         } catch (_: Exception) {
@@ -350,7 +351,7 @@ class ShannonSource internal constructor(
         private const val WRITE_WAIT_MS = 1_000L
 
         /** modemd/efira-sdmd.c's VERSION; bumped whenever what it requests from the modem or returns changes. */
-        const val HELPER_VERSION = "71"
+        const val HELPER_VERSION = "75"
 
         /** The helper that reads Samsung's Silent log files as the shell user, without root. */
         fun logSource(context: Context, decoding: SdmState, rawDiag: () -> Int): ShannonSource = ShannonSource(

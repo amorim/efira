@@ -6,7 +6,8 @@ import com.efira.app.modem.qc.RootShell
 import java.io.IOException
 
 /**
- * Band combinations of a Pixel's Shannon modem (root), read from the files the modem loads them from ([UeCapConfig]).
+ * Band combinations of a Pixel's Shannon modem (root), read from the files the modem loads them from ([UeCapConfig]);
+ * they come with the Pixel firmware, so other phones answer [Failure.Kind.NO_FILES] without root being asked for.
  * The EN-DC / NR CA file is the one holding everything shared_modem_platform last handed the modem (its log,
  * `uecap_log_file-*`); the LTE CA file is the one of the same version (nothing names it). Among several, the one a root
  * module put in wins (Magisk, or KernelSU, whose meta-overlayfs keeps them in /data/adb/metamodule/mnt), else the one
@@ -39,9 +40,9 @@ class ShannonCombos {
     /** Why the lists could not be read, with a readable message. */
     class Failure(val kind: Kind, message: String) : IOException(message) {
         /**
-         * [NO_FILES]: the phone has no combination files at all (none on an Exynos 5123). [SERIES_FILES]: its files
-         * serve the whole phone series and don't tell this phone's combinations apart ([UeCapConfig.perSeries], an
-         * Exynos 5300).
+         * [NO_FILES]: the phone has no combination files at all (none on an Exynos 5123, nor outside Pixels).
+         * [SERIES_FILES]: its files serve the whole phone series and don't tell this phone's combinations apart
+         * ([UeCapConfig.perSeries], an Exynos 5300).
          */
         enum class Kind { NO_ROOT, NO_LOG, NO_FILE, NO_FILES, SERIES_FILES }
     }
@@ -51,6 +52,7 @@ class ShannonCombos {
     /** Reads the lists ([lteChoice]: the chosen LTE file, by name); throws [Failure]. Blocking. */
     @Synchronized
     fun read(lteChoice: String? = null): Result {
+        if (!ShannonNv.pixel) throw Failure(Failure.Kind.NO_FILES, "no combination files outside the Pixel firmware")
         val first = shell(
             """
             L=${'$'}(ls -t $LOG_DIR 2>/dev/null | grep '^uecap_log_file-' | head -1)

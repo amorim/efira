@@ -545,16 +545,7 @@ object IphoneTrace {
             rsrp = primaryMeas?.rscp, rsrq = primaryMeas?.ecio, rssi = w.rssi,
             cqi = w.hsdpa?.cqi?.roundToInt(),
         )
-        for (c in w.cells) {
-            if (c.uarfcn == dlUarfcn && c.psc == psc) continue
-            val role = if (c.set <= 1) CellRole.SECONDARY else CellRole.NEIGHBOUR
-            cells += RadioCell(
-                rat = Rat.WCDMA, role = role, pci = c.psc, arfcn = c.uarfcn,
-                band = wcdmaBandForUarfcn(c.uarfcn),
-                rsrp = c.rscp, rsrq = c.ecio,
-                rssi = if (c.set == 1) w.rssiSecondary else null,
-            )
-        }
+        cells += QcDecode.wcdmaOthers(w, dlUarfcn).filterNot { it.arfcn == dlUarfcn && it.pci == psc }
         return SimRadio(slot + 1, slot, "", NetworkMode.WCDMA, cells.ordered(), diag = stats)
     }
 

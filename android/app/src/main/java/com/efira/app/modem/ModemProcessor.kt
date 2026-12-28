@@ -7,19 +7,24 @@ import com.efira.app.modem.qc.L3Layer
 import com.efira.app.modem.qc.L3Message
 import com.efira.app.modem.qc.ModemLog
 import com.efira.app.modem.qc.RachLog
+import kotlin.math.abs
 
 /**
  * Interprets the modem's logs and readings in order: named events, random access procedures, bearers and GUTI, cell
  * broadcasts. One per session (the live one and each log read back), so a replayed log produces the same state the
  * live modem did.
  */
-class ModemProcessor(
+class ModemProcessor @JvmOverloads constructor(
     private val decoder: MessageDecoder,
     /** Learns each network's gNB ID length from passing NCIs and SIB1s; null disables learning. */
     private val gnbLengths: GnbLengths? = null,
+    /** What the phone's LTE timing advance on TDD holds. */
+    internal val tddAdvance: com.efira.app.modem.qc.TddAdvance = com.efira.app.modem.qc.TddAdvance(),
 ) {
-    /** What one batch of logs changed; unchanged parts are null. */
+    /** What logs of one moment changed; unchanged parts are null. */
     class Changes(
+        /** The time of the last of them, from which this holds; 0 for what was known before a log began. */
+        val at: Long,
         val messages: List<L3Message>,
         val events: List<ModemEvent>,
         val rach: Map<Int, List<RachAccess>>?,
@@ -55,7 +60,7 @@ class ModemProcessor(
 
     /**
      * Per-batch cache so the trackers, the summary and the facts share one decoding per message: the trackers process
-     * the batch log by log, then the summary and facts process it again.
+     * the logs one by one, then the summary and facts process them again.
      */
     private val decoded = java.util.IdentityHashMap<L3Message, AsnNode?>()
     private fun decodeOnce(message: L3Message): AsnNode? {
@@ -67,6 +72,7 @@ class ModemProcessor(
 
     /** Reassembles system information segmented over several messages. */
     private val joiner = BroadcastJoiner()
+    private val mibs = MibChannels()
     private val turns = EventTracker(::decodeOnce)
     private val broadcast = BroadcastTracker(::decodeOnce)
     private val siteCarriers = SiteCarrierTracker(::decodeOnce)
@@ -105,13 +111,25 @@ class ModemProcessor(
     /** The SIM's bearers and sessions as they stand; slot from 0. */
     fun sessionsOf(slot: Int): SimSessions? = sessions.of(slot)
 
+    /**
+     * What a batch of logs changed, moment by moment: a modem's log that comes in batches hands over several seconds at
+     * once, and a state holds from the log that told it, not from the batch's end. Logs within [MOMENT_MS] go together:
+     * every part keeps copies of what it changed.
+     */
     @Synchronized
-    fun onLogs(fresh: List<ModemLog>): Changes = try {
-        logs(fresh)
+    fun onLogs(fresh: List<ModemLog>): List<Changes> = try {
+        val batch = mibs.named(fresh)
+        turns.ahead(batch)
+        var from = 0
+        batch.indices.mapNotNull { index ->
+            if (index < batch.lastIndex && abs(batch[index + 1].at - batch[from].at) <= MOMENT_MS) null
+            else logs(batch.subList(from, index + 1)).also { from = index + 1 }
+        }
     } finally {
         decoded.clear()
     }
 
+    /** [fresh]: logs of one moment. */
     private fun logs(fresh: List<ModemLog>): Changes {
         val signalled = fresh.filterIsInstance<L3Message>()
         // Sessions: from NAS and RRC messages (root), or from Android's data connections.
@@ -135,7 +153,6 @@ class ModemProcessor(
         var framed = false
         var ruled = false
         var termed = false
-        turns.ahead(fresh)
         val marked = fresh.flatMap { log ->
             if (log is L3Message && broadcast.on(log)) told = true
             if (log is L3Message && gsm.on(log)) heard = true
@@ -174,7 +191,7 @@ class ModemProcessor(
         for (log in fresh) when (log) {
             is com.efira.app.modem.qc.AndroidNetLog -> androidSides[log.sim - 1] = (androidSides[log.sim - 1] ?: AndroidSide()).copy(network = log.network).also { fromAndroid = true }
             is com.efira.app.modem.qc.AndroidRatesLog -> androidSides[log.sim - 1] = (androidSides[log.sim - 1] ?: AndroidSide()).copy(rates = log.rates).also { fromAndroid = true }
-            is com.efira.app.modem.qc.ImsVoiceLog -> androidSides[log.sim - 1] = (androidSides[log.sim - 1] ?: AndroidSide()).copy(ims = log.voice).also { fromAndroid = true }
+            is com.efira.app.modem.qc.ImsVoiceLog -> androidSides[log.sim - 1] = (androidSides[log.sim - 1] ?: AndroidSide()).copy(ims = log.voice, imsTold = log.told).also { fromAndroid = true }
             // The data SIM is marked as carrying data, every other known SIM not (none with mobile data off).
             is com.efira.app.modem.qc.DataSimLog -> {
                 val carrying = if (log.on) log.sim - 1 else -1
@@ -184,7 +201,7 @@ class ModemProcessor(
             else -> Unit
         }
         return Changes(
-            listed, marked, rach, agreed, if (told) broadcast.uplinkPrefixes() else null, if (named) siteCarriers.carriers() else null, called,
+            fresh.maxOf { it.at }, listed, marked, rach, agreed, if (told) broadcast.uplinkPrefixes() else null, if (named) siteCarriers.carriers() else null, called,
             if (configured) csi.snapshot() else null, if (heard) gsm.snapshot() else null, if (linkStats.isNotEmpty()) HashMap(shell) else null,
             if (fromAndroid) HashMap(androidSides) else null, if (asked) capabilities.snapshot() else null,
             if (made) vendors.snapshot() else null, if (framed) frames.snapshot() else null, if (umtsTold) umts.snapshot() else null,
@@ -208,7 +225,7 @@ class ModemProcessor(
     fun known(): Changes {
         fun <K, V> Map<K, V>.told(): Map<K, V>? = takeIf { it.isNotEmpty() }
         return Changes(
-            emptyList(), emptyList(), rach = null, sessions = null, prefixes = broadcast.uplinkPrefixes().told(), carriers = siteCarriers.carriers().told(),
+            0, emptyList(), emptyList(), rach = null, sessions = null, prefixes = broadcast.uplinkPrefixes().told(), carriers = siteCarriers.carriers().told(),
             bands = capabilities.snapshot().told(), vendors = vendors.snapshot().told(),
             frames = frames.snapshot().mapValues { (_, frame) -> frame.withoutDedicated().copy(upperLayer = null) }.told(),
             rules = cellRules.snapshot().told(),
@@ -226,6 +243,7 @@ class ModemProcessor(
 
     private fun reading(snapshot: RadioSnapshot): List<ModemEvent> = snapshot.sims.flatMap { sim ->
         if (gnbLengths != null) learnNcis(sim, gnbLengths)
+        mibs.onReading(sim)
         when (sim.mode) {
             NetworkMode.NR_SA -> turns.serving(sim.slot, nr = true)
             NetworkMode.LTE, NetworkMode.LTE_CA, NetworkMode.NR_NSA -> turns.serving(sim.slot, nr = false)
@@ -269,5 +287,6 @@ class ModemProcessor(
 
     private companion object {
         const val MAX_WAITING = 64
+        const val MOMENT_MS = 100L
     }
 }

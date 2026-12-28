@@ -61,6 +61,7 @@ import com.efira.app.EfiraApp
 import com.efira.app.core.CellFiles
 import com.efira.app.core.FileSite
 import com.efira.app.core.GpsSource
+import com.efira.app.core.Lengths
 import com.efira.app.core.MastJoin
 import com.efira.app.core.TrackMetric
 import com.efira.app.map.FileSiteLayer
@@ -85,7 +86,7 @@ import com.efira.app.ui.filters.TickLabel
 import com.efira.app.ui.filters.TicksRow
 import com.efira.app.ui.files.OpenFileSite
 import com.efira.app.ui.files.AimingSite
-import com.efira.app.ui.files.AzimuthRay
+import com.efira.app.ui.files.AzimuthRays
 import com.efira.app.ui.files.PlacingSite
 import com.efira.app.ui.files.SiteAimingBar
 import com.efira.app.ui.files.SitePin
@@ -161,6 +162,8 @@ internal fun ModemMapPage(
     voice: String?,
     /** Served from a satellite: a satellite before the network type in the title. */
     satellite: Boolean,
+    /** The GNSS receiver has no fix: a mark after the network in the title. */
+    gpsLost: Boolean,
     session: ModemSession?,
     cursor: Cursor?,
     /** The floating bar's top, measured from the bottom of the screen. */
@@ -494,6 +497,8 @@ internal fun ModemMapPage(
     // Px from its right: under the system's bar there.
     var pageRight by remember { mutableIntStateOf(0) }
     var pageEnd by remember { mutableIntStateOf(0) }
+    // Px at its right under a panel that stands beside the map's free part, not below it.
+    var sideTaken by remember { mutableIntStateOf(0) }
     val barsEndNow by androidx.compose.runtime.rememberUpdatedState(barsEnd)
     // 1 over the modem's bars, 0 clear of them; moved there, as the widest of them comes or goes.
     val legendOver = overBarsBy { pageLeft + with(density) { 12.dp.toPx() } < barsEndNow() }
@@ -504,7 +509,7 @@ internal fun ModemMapPage(
     val creditsBottom = with(density) { (dressedOverBar[0] - 8.dp - 20.dp - ATTRIBUTION_HALF).roundToPx() }
     // Observed, not keys: the legend moves on every frame of a bar's animation.
     LaunchedEffect(engine, creditsBottom) {
-        snapshotFlow { carNow?.room to listOf(top, bottom, rootHeight, pageLeft, pageRight) + barEndNow() }.collect { (room, own) ->
+        snapshotFlow { carNow?.room to listOf(top, bottom, rootHeight, pageLeft, pageRight + sideTaken) + barEndNow() }.collect { (room, own) ->
             val (top, bottom, rootHeight, left, right) = own
             // Beside the pages the column may begin left of the floating bar's end; the credits button stands after it.
             val credits = if (cardless) maxOf(left, barEndNow()) else left
@@ -561,9 +566,9 @@ internal fun ModemMapPage(
             }
         }
     }
-    // A file's site name, else the cell ID (NR split at the learned gNB ID length).
+    // Its name in a file, else the cell ID (NR split at the learned gNB ID length).
     val cellTitle: (Long) -> String = remember(names, seen, nciShow, idFormats) {
-        { cell -> names[cell]?.file?.site?.name ?: cellIdentity(cell, seen[cell]?.cell, nciShow, idFormats) }
+        { cell -> names[cell]?.file?.title ?: cellIdentity(cell, seen[cell]?.cell, nciShow, idFormats) }
     }
     LaunchedEffect(track, cellTitle, labelParts.cells) {
         val runs = track.runs
@@ -638,7 +643,8 @@ internal fun ModemMapPage(
         engine.setFileSites(layer)
     }
     val fileAzimuths by cellFiles.azimuths.collectAsStateWithLifecycle()
-    LaunchedEffect(engine, fileAzimuths) { engine.setFileAzimuths(fileAzimuths) }
+    val fileAzimuthStrength by cellFiles.azimuthStrength.collectAsStateWithLifecycle()
+    LaunchedEffect(engine, fileAzimuths, fileAzimuthStrength) { engine.setFileAzimuths(fileAzimuths, fileAzimuthStrength) }
     val fileDetails by cellFiles.details.collectAsStateWithLifecycle()
     LaunchedEffect(engine, fileDetails, fileIndex, fileTechs, fileHidden) {
         engine.setFileEstimates(withContext(Dispatchers.Default) { com.efira.app.map.Sectors.estimated(fileIndex, fileDetails.values, fileTechs, fileHidden) })
@@ -722,13 +728,14 @@ internal fun ModemMapPage(
     }
     fun aimed(site: AimingSite) {
         aiming = null
-        awaited = site.cells.first().node
+        awaited = site.collectedNodes.first()
     }
     fun placed(site: PlacingSite, there: Boolean) {
         placing = null
         if (!there) return
         cellFiles.setCollectedShown(true)
-        awaited = site.nodes.first()
+        // Of cells that were split off, wherever they are now: at the new place, or still at the old one.
+        awaited = cellFiles.collected.value[site.cell.key]?.nodeKey ?: site.nodes.first()
     }
     fun openCollected(cell: com.efira.app.core.CollectedCell) {
         val on = cellFiles.index.value.collected.firstOrNull { it.cell.key == cell.key }
@@ -750,14 +757,28 @@ internal fun ModemMapPage(
     }
     DisposableEffect(engine, aiming) {
         val site = aiming
-        if (site != null) engine.onPlaceClick = { lat, lon -> site.turnTo(lat, lon) }
-        onDispose { if (site != null) engine.onPlaceClick = null }
+        if (site != null) {
+            // Its petals would stay where they were while the rays turn.
+            cellFiles.setAside(site.collectedNodes)
+            engine.onPlaceClick = { lat, lon -> site.picked?.turnTo(site.bearing(com.efira.app.modem.LatLon(lat, lon))) }
+        }
+        onDispose {
+            if (site != null) {
+                cellFiles.setAside(emptySet())
+                engine.onPlaceClick = null
+            }
+        }
     }
-    LaunchedEffect(aiming) {
+    // On a phone on its side the azimuths' bar would leave nothing of the map to turn the rays over: it stands beside it.
+    val aimBeside by remember(density) {
+        androidx.compose.runtime.derivedStateOf { with(density) { (pageEnd - pageLeft).toDp() >= AIM_BESIDE_FROM } && pageEnd - pageLeft > rootHeight - pageTop }
+    }
+    var aimLaid by remember(aiming, aimBeside) { mutableStateOf(false) }
+    LaunchedEffect(aiming, aimBeside) {
         val site = aiming ?: return@LaunchedEffect
-        // As for the pin below: once the bar is laid out.
+        // Once the bar is laid out: until then the free part of the map is that over the site's card.
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-        snapshotFlow { bottom }.filter { it > 0 }.mapLatest { delay(FILE_FLY_SETTLE_MS) }.first()
+        snapshotFlow { if (aimLaid) bottom else 0 }.filter { it > 0 }.mapLatest { delay(FILE_FLY_SETTLE_MS) }.first()
         while (engine.cameraPosition() == null) delay(100)
         engine.flyTo(site.mast.lat, site.mast.lon, minZoom = AIM_ZOOM, speed = 0.9)
     }
@@ -765,7 +786,7 @@ internal fun ModemMapPage(
         val site = placing
         if (site != null) {
             // Off the map meanwhile: its mark would cover what the pin is to stand on.
-            cellFiles.setAside(site.nodes)
+            if (site.split.isEmpty()) cellFiles.setAside(site.nodes)
             engine.onPlaceClick = { lat, lon -> engine.flyTo(lat, lon, durationMs = PLACE_TAP_MS) }
         }
         onDispose {
@@ -777,7 +798,9 @@ internal fun ModemMapPage(
     LaunchedEffect(placing) {
         val site = placing ?: return@LaunchedEffect
         val cell = site.cell
-        val from = if (cell.placed) com.efira.app.modem.WorkedOutPlace(cell.lat, cell.lon, cell.accuracyM.toDouble(), measured = true) else cellFiles.guess(cell.nodeKey)
+        // What is split off stands where the phone was on those cells, as far as that is known.
+        val apart = if (site.split.isEmpty()) null else cellFiles.guess(cell.nodeKey, site.split.mapTo(HashSet()) { it.id })
+        val from = apart ?: if (cell.placed) com.efira.app.modem.WorkedOutPlace(cell.lat, cell.lon, cell.accuracyM.toDouble(), measured = true) else cellFiles.guess(cell.nodeKey)
         // Once the bar is laid out, so that the map's free part is what is left over it.
         @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
         snapshotFlow { bottom }.filter { it > 0 }.mapLatest { delay(FILE_FLY_SETTLE_MS) }.first()
@@ -936,7 +959,7 @@ internal fun ModemMapPage(
     val mode = sim?.let { modeTitle(it, state.source) }
     val title by androidx.compose.runtime.rememberUpdatedState(
         MapTitle(
-            mode?.mode, mode?.aggregation, sim?.let(::networkName).orEmpty(), voice, satellite, sims.map { it.sim.slot }, simPicked, onSim,
+            mode?.mode, mode?.aggregation, sim?.let(::networkName).orEmpty(), voice, satellite, gpsLost, sims.map { it.sim.slot }, simPicked, onSim,
             // No lambda here captures the cursor: it holds its session.
             lockTap = if (cursor != null) onLive.takeIf { cursor.log == null } else onHold,
             lockHeld = cursor != null,
@@ -1094,8 +1117,16 @@ internal fun ModemMapPage(
                             cellFiles.join(nodes, it)
                         },
                         onApart.takeIf { several },
+                        onSplit = { cells: Set<com.efira.app.core.CellKey> ->
+                            val first = own.first { it.cell.key in cells }.cell
+                            place(PlacingSite(nodes, com.efira.app.core.NodeSplit.nameOf(cellFiles.collected.value, cells), first, cells))
+                        }.takeIf { own.groupBy { it.cell.nodeKey }.any { (_, cells) -> cells.size > 1 } },
+                        onWhole = {
+                            awaited = own.first { it.cell.split > 0 }.cell.homeKey
+                            cellFiles.unsplit(nodes)
+                        }.takeIf { own.any { it.cell.split > 0 } },
                         onName = { name: String -> cellFiles.setName(nodes, name) }.takeIf { own.isNotEmpty() },
-                        onAim = { aim(AimingSite(shown.site.mast, shown.mast.map { it.name }.distinct().joinToString(" · "), collected, fileDetails)) }.takeIf { collected.any { it.aimable } },
+                        onAim = { aim(AimingSite(shown.site.mast, collected.firstNotNullOfOrNull { it.cell.named }, collected, fileDetails)) }.takeIf { collected.any { it.aimable } },
                         onClose = { fileOpen = null },
                     )
                 }
@@ -1163,8 +1194,8 @@ internal fun ModemMapPage(
                 enter = androidx.compose.animation.fadeIn(tween(PLAN_IN_MS)),
                 exit = androidx.compose.animation.fadeOut(tween(PLAN_OUT_MS)),
             ) {
-                val kmh = motion?.let { it * 3.6 }
-                val shownSpeed = kmh?.let { String.format(Locale.getDefault(), if (it < 10) "%.1f" else "%.0f", it) } ?: "—"
+                val speed = motion?.let { Lengths.speed(it.toDouble()) }
+                val shownSpeed = speed?.let { String.format(Locale.getDefault(), if (it < 10) "%.1f" else "%.0f", it) } ?: "—"
                 GlassBox(colors.glassControl, RoundedCornerShape(10.dp), shadow = 2.dp, cached = true) {
                     Row(
                         Modifier.height(28.dp).padding(start = 8.dp, end = 10.dp),
@@ -1173,7 +1204,7 @@ internal fun ModemMapPage(
                     ) {
                         AppIcon(R.drawable.ic_speed, tint = colors.mutedForeground, size = 14.dp)
                         Text(
-                            stringResource(R.string.gps_kmh, shownSpeed), style = AppType.xsSemibold.copy(fontFeatureSettings = "tnum"),
+                            stringResource(Lengths.speedUnit, shownSpeed), style = AppType.xsSemibold.copy(fontFeatureSettings = "tnum"),
                             color = colors.foreground, maxLines = 1,
                         )
                     }
@@ -1215,14 +1246,27 @@ internal fun ModemMapPage(
                 enter = androidx.compose.animation.fadeIn(tween(PANEL_IN_MS)), exit = androidx.compose.animation.fadeOut(tween(PANEL_OUT_MS)),
             ) {
                 // As long as the free part of the map has room for, with the handle.
-                val free = with(density) { minOf(pageEnd - pageLeft, bottom - top).toDp() }
-                lastAiming[0]?.let { AzimuthRay(engine, it, { Offset(pageLeft.toFloat(), pageTop.toFloat()) }, (free / 2 - 36.dp).coerceIn(64.dp, 150.dp)) }
+                val free = with(density) { minOf(pageEnd - pageLeft - sideTaken, bottom - top).toDp() }
+                lastAiming[0]?.let { AzimuthRays(engine, it, { Offset(pageLeft.toFloat(), pageTop.toFloat()) }, (free / 2 - 36.dp).coerceIn(64.dp, 150.dp)) }
             }
-            PanelSlot(aimingNow != null, panelPlace) {
+            androidx.compose.runtime.SideEffect { sideTaken = if (aimingNow != null && aimBeside) with(density) { (AIM_BESIDE + 12.dp).roundToPx() } else 0 }
+            val aimPlace = if (!aimBeside) panelPlace else
+                Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = barsRoom + 8.dp).width(AIM_BESIDE).then(dropped)
+            PanelSlot(aimingNow != null, aimPlace) {
                 val site = lastAiming[0] ?: return@PanelSlot
                 SiteAimingBar(
-                    site, onSet = cellFiles::setAzimuth, onClose = { aimed(site) },
-                    Modifier.onGloballyPositioned { if (aiming != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
+                    site, cellsMost = (room - AIM_ROOM).coerceIn(AIM_CELLS),
+                    onSave = {
+                        cellFiles.setAzimuths(it)
+                        aimed(site)
+                    },
+                    onClose = { aimed(site) },
+                    Modifier.onGloballyPositioned {
+                        if (aiming == null || inShot()) return@onGloballyPositioned
+                        val bar = it.boundsInRoot()
+                        bottom = (if (aimBeside) bar.bottom else bar.top).toInt()
+                        aimLaid = true
+                    },
                 )
             }
             PanelSlot(placingNow != null, panelPlace) {
@@ -1231,7 +1275,9 @@ internal fun ModemMapPage(
                     site, onCancel = { placed(site, there = site.cell.placed) },
                     onDone = {
                         val there = pin().let { engine.placeAt(android.graphics.PointF(it.x, it.y)) }
-                        if (there != null) cellFiles.setPlace(site.nodes, there.lat, there.lon)
+                        if (there != null) {
+                            if (site.split.isEmpty()) cellFiles.setPlace(site.nodes, there.lat, there.lon) else cellFiles.split(site.split, there.lat, there.lon)
+                        }
                         placed(site, there = there != null || site.cell.placed)
                     },
                     Modifier.onGloballyPositioned { if (placing != null && !inShot()) bottom = it.boundsInRoot().top.toInt() },
@@ -1372,7 +1418,7 @@ internal fun ModemMapPage(
                         MenuToggle(stringResource(R.string.modem_map_nsa_leg), nsaLeg, enabled = !nrOnly) { settings.modemMapNsaLeg.set(!nsaChoice) }
                         LabelsRow(values, speedDown, speedUp, settings)
                         MenuSeparator()
-                        FilesMenuSection(cellFiles, fileActions, settings.modemOnMap)
+                        FilesMenuSection(cellFiles, fileActions, settings.modemOnMap, settings.modemMapLink)
                         MenuSeparator()
                         com.efira.app.anatel.ui.AnatelMenuSection(
                             store = services.anatel,
@@ -1467,6 +1513,14 @@ private val SPEED_ROOM = 34.dp
 /** Close enough to tell the streets a sector looks along. */
 private const val AIM_ZOOM = 16.0
 
+/** What the azimuths' bar has besides the cells, with the part of the map the rays need; and how high the cells may be. */
+private val AIM_ROOM = 280.dp
+private val AIM_CELLS = 96.dp..250.dp
+
+/** The page's width from which that bar stands at the side of a page wider than it is high, and how wide it is there. */
+private val AIM_BESIDE_FROM = 640.dp
+private val AIM_BESIDE = 380.dp
+
 /** Panel enter and exit, ms. */
 private const val PANEL_IN_MS = 240
 private const val PANEL_OUT_MS = 170
@@ -1495,6 +1549,7 @@ private data class MapTitle(
     val network: String,
     val voice: String?,
     val satellite: Boolean,
+    val gpsLost: Boolean,
     val slots: List<Int>,
     val picked: Int,
     val onSim: (Int) -> Unit,
@@ -1569,7 +1624,7 @@ private fun MapTitleBar(
                         else -> stringResource(R.string.remote_status_offline)
                     }
                 }
-                SubtitleWithVoice(networkText, title.voice, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
+                SubtitleWithVoice(networkText, title.voice, title.gpsLost, TITLE_NETWORK, colors.mutedForeground, Modifier.weight(1f, fill = false))
                 // 12 dp keeps the network line at its 12 sp height.
                 AppIcon(R.drawable.ic_chevron_up, tint = colors.mutedForeground, size = 12.dp, modifier = Modifier.graphicsLayer { rotationZ = turn })
             }
@@ -1650,7 +1705,8 @@ private fun gpsName(source: GpsSource): Int = when (source) {
 internal fun trackLength(track: ModemTrackView): String {
     val stats = track.stats
     if (stats.fromAt == null) return stringResource(R.string.modem_map_no_fix)
-    return if (stats.metres < 1_000) stringResource(R.string.modem_map_m, stats.metres.toInt())
+    return if (Lengths.imperial) distanceText(stats.metres)
+    else if (stats.metres < 1_000) stringResource(R.string.modem_map_m, stats.metres.toInt())
     else stringResource(R.string.modem_map_km, String.format(Locale.getDefault(), "%.1f", stats.metres / 1_000))
 }
 

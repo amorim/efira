@@ -86,7 +86,7 @@ class SiteWidget : AppWidgetProvider() {
                 val phone = state.location
                 val site = match?.site
                 val bearing = if (phone != null && site != null) bearing(phone, LatLon(site.lat, site.lon)) else null
-                val azimuth = match?.cell?.azimuth?.takeIf { it >= 0 }
+                val azimuth = match?.cell?.azimuth?.takeIf { it in 0..359 }
                 // The phone as seen from the site: the reverse bearing, against the sector axis.
                 val off = if (azimuth != null && bearing != null) angle(azimuth, (bearing + 180) % 360) else null
                 val distance = match?.distanceM ?: if (phone != null && site != null) Geo.distance(phone.lat, phone.lon, site.lat, site.lon) else null
@@ -171,8 +171,8 @@ class SiteWidget : AppWidgetProvider() {
             views.setImageViewBitmap(R.id.site_compass, compass((52 * density).roundToInt(), shown.bearing, !live))
             views.setTextViewText(R.id.site_name, shown.site)
             views.setTextViewText(R.id.site_where, when {
-                shown.bearing != null && shown.distanceM != null -> "${WidgetKit.distance(shown.distanceM, shown.about)} · ${POINTS[((shown.bearing + 22) % 360) / 45]}"
-                shown.distanceM != null -> WidgetKit.distance(shown.distanceM, shown.about)
+                shown.bearing != null && shown.distanceM != null -> "${WidgetKit.distance(context, shown.distanceM, shown.about)} · ${POINTS[((shown.bearing + 22) % 360) / 45]}"
+                shown.distanceM != null -> WidgetKit.distance(context, shown.distanceM, shown.about)
                 else -> context.getString(R.string.widget_site_no_place)
             })
             views.setTextViewText(R.id.site_cell, listOfNotNull(

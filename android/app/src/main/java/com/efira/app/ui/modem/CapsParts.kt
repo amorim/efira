@@ -56,6 +56,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.efira.app.R
+import com.efira.app.modem.CarrierFacts
+import com.efira.app.modem.ModemMonitor
 import com.efira.app.modem.PlmnNames
 import com.efira.app.modem.qc.CaComboSet
 import com.efira.app.modem.qc.ImsStatus
@@ -68,6 +70,7 @@ import com.efira.app.modem.qc.Suci
 import com.efira.app.modem.qc.SuciScheme
 import com.efira.app.ui.components.ButtonKind
 import com.efira.app.ui.components.AppButton
+import com.efira.app.ui.filters.Reveal
 import com.efira.app.ui.theme.AppType
 import com.efira.app.ui.theme.appColors
 import kotlinx.coroutines.Dispatchers
@@ -78,11 +81,13 @@ internal fun ModemPart(
     details: ModemDetails?,
     reading: Boolean,
     set: CaComboSet?,
-    hardware: Map<String, List<Int>>,
+    modem: ModemMonitor,
+    slot: Int?,
     remoteDevice: com.efira.app.remotemodem.RemoteDevice? = null,
     remoteStatus: com.efira.app.remotemodem.RemoteModemStatus? = null,
     onReport: (() -> Unit)? = null,
 ) {
+    val hardware = modem.hardwareBands
     val colors = appColors
     val dms = details?.dms
     if (remoteDevice != null) RemoteDeviceLines(remoteDevice, remoteStatus) else DeviceLines()
@@ -136,6 +141,7 @@ internal fun ModemPart(
         reading -> Muted(stringResource(R.string.modem_caps_reading))
         else -> Muted(stringResource(R.string.modem_caps_ims_none))
     }
+    if (remoteDevice == null) CarrierConfigPart(modem, slot)
 
     details?.limits?.let { TxLimitsSection(it) }
     if (set != null && !set.empty) CombosSummary(set)
@@ -273,6 +279,26 @@ internal fun ImsLines(ims: ImsStatus) {
         }
         val tail = service.technology?.takeIf { service.status != 0 }?.let { " · " + technology(it) }.orEmpty()
         StatusLine(name, status + tail, ink)
+    }
+}
+
+/** [CarrierConfigLines] of the SIM in [slot], read when shown; [named]: with the SIM in the heading. */
+@Composable
+internal fun CarrierConfigPart(modem: ModemMonitor, slot: Int?, named: Boolean = false) {
+    val facts by produceState<CarrierFacts?>(null, modem, slot) { value = slot?.let { modem.carrierFacts(it) } }
+    CarrierConfigLines(facts, slot.takeIf { named })
+}
+
+/** What the operator's configuration on the phone allows a SIM, under its heading; nothing where Android gives none. */
+@Composable
+internal fun CarrierConfigLines(facts: CarrierFacts?, slot: Int? = null) {
+    // Kept while the lines fold away.
+    val last = remember { mutableStateOf(facts) }
+    if (facts != null) last.value = facts
+    Reveal(facts != null) {
+        val heading = stringResource(R.string.modem_caps_carrier_config)
+        CapsHeading(if (slot != null) heading + " · " + stringResource(R.string.modem_sim, slot + 1) else heading)
+        for ((name, on) in last.value?.known.orEmpty()) CapsLine(name, stringResource(if (on) R.string.modem_caps_yes else R.string.modem_caps_no))
     }
 }
 
@@ -463,13 +489,14 @@ private fun SimCard(sim: SimFiles, names: PlmnNames?, scroll: ScrollState) {
         for (plmn in sim.fplmn.byCountry(names)) PlmnLine(plmn.toString(), plmn, names)
     }
 
-    // EF.ECC: the card's name for each number and the service category the call carries.
+    // EF.ECC: the card's name for each number over the service category the call carries.
     if (sim.emergency.isNotEmpty()) {
         CapsHeading(stringResource(R.string.modem_caps_sim_emergency))
-        val none = stringResource(R.string.modem_caps_sim_emergency_none)
+        // With no category bit set the network takes the call to its default emergency centre (TS 24.008 §10.5.4.33).
+        val general = stringResource(R.string.modem_caps_sim_emergency_general)
         for (code in sim.emergency) {
-            val services = code.services.joinToString(", ").replaceFirstChar { it.uppercase() }.ifEmpty { null }
-            CapsLine(code.number, listOfNotNull(code.label, services ?: none.takeIf { code.category != null }).joinToString(" · ").ifEmpty { "–" })
+            val services = code.services.joinToString(", ").replaceFirstChar { it.uppercase() }.ifEmpty { general.takeIf { code.category != null } }
+            DetailLine(code.number, code.label ?: services ?: "–", services?.takeIf { code.label != null })
         }
     }
 
@@ -549,11 +576,18 @@ private fun SuciLine(sim: SimFiles, suci: Suci) {
     }
     val detail = listOfNotNull(schemes, sim.routingIndicator?.takeIf { suci != Suci.OFF }?.let { "routing indicator $it" })
         .joinToString(" · ").replaceFirstChar { it.uppercase() }
+    DetailLine("SUCI", value, detail, ink)
+}
+
+/** A row of the card: [value], and [detail] in small under it. */
+@Composable
+private fun DetailLine(title: String, value: String, detail: String?, ink: Color = appColors.foreground) {
+    val colors = appColors
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 3.dp)) {
-        Text("SUCI", style = AppType.smMedium, color = colors.foreground, modifier = Modifier.width(104.dp))
+        Text(title, style = AppType.smMedium, color = colors.foreground, modifier = Modifier.width(104.dp))
         Column(Modifier.weight(1f)) {
             Text(value, style = AppType.sm, color = ink)
-            if (detail.isNotEmpty()) Text(detail, style = AppType.xs, color = colors.mutedForeground)
+            if (!detail.isNullOrEmpty()) Text(detail, style = AppType.xs, color = colors.mutedForeground)
         }
     }
 }

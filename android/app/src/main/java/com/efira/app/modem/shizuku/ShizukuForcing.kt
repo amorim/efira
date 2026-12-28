@@ -115,6 +115,7 @@ class ShizukuForcing internal constructor(
     private fun log(line: String) = synchronized(journal) {
         journal.addLast(SimpleDateFormat("HH:mm:ss", Locale.US).format(Date()) + "  " + line)
         while (journal.size > JOURNAL_LINES) journal.removeFirst()
+        com.efira.app.modem.ModemJournal.note("Forcing: $line")
     }
 
     private val gate: Gate = lender.gate
@@ -487,11 +488,12 @@ class ShizukuForcing internal constructor(
     private fun registered(sim: Sim): String? = runCatching { telephony(sim)?.networkOperator }.getOrNull()?.takeIf { it.length >= 5 }
     private fun home(sim: Sim): String? = runCatching { telephony(sim)?.simOperator }.getOrNull()?.takeIf { it.length >= 5 }
 
-    /** Bands offered per RAT through the radio HAL: those the standard defines and this Android can name. */
-    private fun known(state: TypeForcing.State, kept: KeptSearches): Map<Rat, List<Int>> = buildMap {
+    /** Bands offered per RAT through the radio HAL: the modem's own where they are known, else those the standard defines and this Android can name. */
+    private fun known(way: Way, state: TypeForcing.State, kept: KeptSearches): Map<Rat, List<Int>> = buildMap {
+        val own = way.searches.modemBands().orEmpty()
         fun with(rat: Rat, every: List<Int>) = put(rat, (every + kept.bands(rat).orEmpty()).distinct().sorted())
-        with(Rat.LTE, EVERY_LTE)
-        if (state.hasNr || kept.bands(Rat.NR) != null) with(Rat.NR, EVERY_NR)
+        with(Rat.LTE, own[Rat.LTE] ?: EVERY_LTE)
+        if (state.hasNr || kept.bands(Rat.NR) != null) with(Rat.NR, own[Rat.NR] ?: EVERY_NR)
         if (Rat.WCDMA !in state.missing || kept.bands(Rat.WCDMA) != null) with(Rat.WCDMA, EVERY_WCDMA)
         if (Rat.GSM !in state.missing || kept.bands(Rat.GSM) != null) with(Rat.GSM, EVERY_GSM)
     }
@@ -546,7 +548,7 @@ class ShizukuForcing internal constructor(
 
         return when (way.kind) {
             Kind.ANDROID -> {
-                val known = known(state, kept)
+                val known = known(way, state, kept)
                 val hardware = known.entries.associate { (rat, every) -> familyOf(rat) to every.toSet() }
                 val maker = MakerMode(sim, state.hasNr, enDc)
                 val gsm1800 = way.searches.gsm1800(sim, kept)
@@ -680,7 +682,7 @@ class ShizukuForcing internal constructor(
     private suspend fun apply(way: Way, sim: Sim, command: ForcingCommand): List<Remark> {
         val state = types.read(sim)
         val searches = way.searches
-        val known = known(state, searches.kept(sim))
+        val known = known(way, state, searches.kept(sim))
         way.phone.fewNrBands = fewNr(sim)
         way.phone.ownWcdmaBands = ownWcdma(sim)
 

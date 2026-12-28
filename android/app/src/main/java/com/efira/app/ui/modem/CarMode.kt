@@ -301,7 +301,7 @@ internal fun carSite(cell: ResolvedCell, phone: LatLon?): CarSite? {
     val file = cell.file ?: return null
     val at = LatLon(file.site.lat, file.site.lon)
     return CarSite(
-        file.site.name + if (file.ambiguous) " ?" else "",
+        file.title + if (file.ambiguous) " ?" else "",
         file.distanceM ?: phone?.let { Geo.distance(it, at) },
         phone?.let { SiteWidget.SiteView.bearing(it, at) },
         file,

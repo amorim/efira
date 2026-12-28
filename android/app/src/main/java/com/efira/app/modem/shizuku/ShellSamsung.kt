@@ -272,6 +272,7 @@ internal class ShellSamsung(
             if (nr.ri != null) what += "rank"
             if (nr.mcs != null || nr.ulMcs != null) what += "MCS"
             if (nr.layers != null || nr.ulLayers != null) what += "layers"
+            if (nr.bler != null) what += "BLER"
         }
         if (report.rank != null) what += "rank"
         if (report.cqi != null) what += "CQI"
@@ -281,6 +282,7 @@ internal class ShellSamsung(
             if (listOf(t.lteDown, t.lteUp, t.nrDown, t.nrUp).any { it != null }) what += "Thput"
             if (t.lteTxPower != null || t.nrTxPower != null) what += "Tx"
         }
+        if (report.primary?.puschDbm != null) what += "Tx"
         report.gsm?.let { g -> if (g.rssiDbm != null) what += "RSSI" }
         when {
             report.secondaries.values.any { it.active } || report.nrSecondaries.any { it.active == true } -> what += "CA"

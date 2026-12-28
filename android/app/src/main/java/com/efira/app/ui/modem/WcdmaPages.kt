@@ -27,6 +27,7 @@ import com.efira.app.modem.Sample
 import com.efira.app.modem.SimSessions
 import com.efira.app.modem.UmtsCellInfo
 import com.efira.app.modem.qc.DiagWcdma
+import com.efira.app.modem.qc.WcdmaCellMeas
 import com.efira.app.ui.settings.Card
 import com.efira.app.ui.settings.hideId
 import java.util.Locale
@@ -46,7 +47,7 @@ internal fun WcdmaRachPage(sim: ResolvedSim, info: UmtsCellInfo?, under: Boolean
         Facts("Establish Cause", info?.cause?.let(::words), null, null)
         Facts("Preamble Count", wcdma?.rachPreambles?.toString(), "Max Preamble", wcdma?.rachMaxPreambles?.toString())
         Facts("Preamble Offset", wcdma?.rachPowerOffset?.let { "${trim(it.toDouble())} dB" }, "TxPower", wcdma?.rachTxPower?.let(::dbm))
-        Facts("Message Length", wcdma?.rachMessageLength?.let { "$it ms" }, "Max TxPower", (info?.maxTxPower ?: wcdma?.rachMaxTxPower)?.let { dbm(it.toDouble()) })
+        Facts("Message Length", wcdma?.rachMessageLength?.let { "$it ms" }, "Max TxPower", wcdmaMaxPower(wcdma, info)?.let { dbm(it.toDouble()) })
         Facts("AICH Status", wcdma?.rachAichStatus?.let(::aichName), null, null)
         Spacer(Modifier.height(4.dp))
     }
@@ -131,7 +132,7 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
         val c0 = h.carriers.firstOrNull { it.index == 0 }
         val c1 = h.carriers.firstOrNull { it.index == 1 }
         val cell0 = wcdma?.cells?.firstOrNull { it.set == 0 }
-        val cell1 = wcdma?.cells?.firstOrNull { it.set == 1 }
+        val cell1 = wcdmaSecondaryCell(wcdma, info)
         Column {
             Spacer(Modifier.height(8.dp))
             Card {
@@ -139,7 +140,7 @@ internal fun WcdmaDataPage(sim: ResolvedSim, history: List<Sample>, problem: Str
                 MatrixTitles(listOf("Primary (C0)", "Secondary (C1)"))
                 MatrixLine("UARFCN / PSC", 2) { col ->
                     val cell = if (col == 0) cell0 else cell1
-                    Plain(cell?.let { "${it.uarfcn}/${hideId(it.psc)}" })
+                    Plain(cell?.let { "${it.uarfcn}/${hideId(it.psc) ?: "–"}" })
                 }
                 MatrixLine("RSCP / EcNo", 2) { col ->
                     val cell = if (col == 0) cell0 else cell1
@@ -295,6 +296,20 @@ private const val ETFCI_TOP = 127.0
 
 /** Highest index of the scheduled grant tables (TS 25.321, 9.2.5.2.1.1). */
 private const val GRANT_TOP = 37.0
+
+/**
+ * DC-HSDPA's secondary cell as the modem names it. What it leaves out comes from RRC signalling's configuration ([info]):
+ * the whole cell, or the PSC while both name the same channel.
+ */
+internal fun wcdmaSecondaryCell(wcdma: DiagWcdma?, info: UmtsCellInfo?): WcdmaCellMeas? {
+    val cell = wcdma?.cells?.firstOrNull { it.set == 1 }
+    val uarfcn = info?.secondaryUarfcn ?: return cell
+    if (cell == null) return WcdmaCellMeas(uarfcn, info.secondaryPsc, null, null, set = 1)
+    return if (cell.psc == null && cell.uarfcn == uarfcn) cell.copy(psc = info.secondaryPsc) else cell
+}
+
+/** The limit on the random access power: the lower of the cell's and the phone's own. */
+internal fun wcdmaMaxPower(wcdma: DiagWcdma?, info: UmtsCellInfo?): Int? = listOfNotNull(info?.maxTxPower, wcdma?.rachMaxTxPower).minOrNull()
 
 /** Downlink throughput: HS-DSCH MAC, else RLC; null when neither was measured. */
 internal fun wcdmaDownMbps(wcdma: DiagWcdma?): Double? = wcdma?.hsdpa?.mbps ?: wcdma?.rlcDownMbps

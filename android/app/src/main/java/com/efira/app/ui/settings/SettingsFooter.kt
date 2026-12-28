@@ -40,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.EfiraApp
 import com.efira.app.R
 import com.efira.app.modem.SimControl
+import com.efira.app.modem.shizuku.ShizukuAccess
 import com.efira.app.ui.components.AppIcon
 import com.efira.app.ui.components.pressable
 import com.efira.app.ui.modem.DebugArchiveButton
@@ -56,6 +57,9 @@ internal fun SettingsFooter(services: EfiraApp.Services, below: Dp) {
     val context = LocalContext.current
     val access by services.modem.rootAccess.collectAsStateWithLifecycle()
     val problem by services.modem.rootProblem.collectAsStateWithLifecycle()
+    // Its phase changes as Shizuku starts, stops or lets the app in.
+    val shizuku by services.modem.shizuku.status.collectAsStateWithLifecycle()
+    val lent = remember(shizuku.phase, access) { ShizukuAccess.allowed() }
     var checks by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         EfiraLockup(Modifier.width(112.dp))
@@ -74,7 +78,7 @@ internal fun SettingsFooter(services: EfiraApp.Services, below: Dp) {
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     FooterLink(
                         stringResource(R.string.modem_checks), R.drawable.ic_alert_circle,
-                        iconTint = if (checksFail(access, problem, services.modem.heldByRoot)) colors.amber else colors.mutedForeground,
+                        iconTint = if (checksFail(access, problem, services.modem.heldByRoot, lent)) colors.amber else colors.mutedForeground,
                     ) { checks = true }
                     FooterLink(text, R.drawable.ic_bug, busy = making, onClick = onClick)
                 }

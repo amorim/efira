@@ -6,7 +6,7 @@ import com.efira.app.modem.qc.L3Message
 
 /**
  * State from a SIM's 3G RRC signalling (TS 25.331), for any modem: RRC state, the last connection request's cause,
- * uplink DPCH power control, and what the serving cell broadcasts about its uplink.
+ * uplink DPCH power control, DC-HSDPA's secondary cell, and what the serving cell broadcasts about its uplink.
  */
 data class UmtsCellInfo(
     /** "CELL_DCH", "CELL_FACH", "CELL_PCH" or "URA_PCH" as last set by the network; "IDLE" after release. */
@@ -22,6 +22,9 @@ data class UmtsCellInfo(
     val ulInterference: Int? = null,
     /** SIB 1's T3212, how often the phone renews its registration for calls: "60 min", "no periodic updating". */
     val t3212: String? = null,
+    /** DC-HSDPA's secondary HS-DSCH cell as last configured (dl-SecondaryCellInfoFDD): downlink UARFCN and PSC. */
+    val secondaryUarfcn: Int? = null,
+    val secondaryPsc: Int? = null,
 )
 
 /** Tracks [UmtsCellInfo] per SIM slot (0-based) from 3G RRC messages; [on] returns whether a message changed it. */
@@ -43,7 +46,7 @@ class UmtsCellTracker(private val decode: (L3Message) -> AsnNode?) {
     private fun read(message: L3Message, info: UmtsCellInfo): UmtsCellInfo? {
         val name = message.name
         // Any release or reject means idle (its cause is the message's detail).
-        if (!message.uplink.orFalse() && name.startsWith("RRC Connection Release") || name == "RRC Connection Reject") return info.copy(rrcState = IDLE)
+        if (!message.uplink.orFalse() && name.startsWith("RRC Connection Release") || name == "RRC Connection Reject") return info.copy(rrcState = IDLE, secondaryUarfcn = null, secondaryPsc = null)
         if (!wanted(message)) return null
         val tree = decode(message) ?: return null
         var out = info
@@ -56,6 +59,10 @@ class UmtsCellTracker(private val decode: (L3Message) -> AsnNode?) {
                 "algorithm2" -> out.copy(powerControlAlgorithm = 2, tpcStepDb = null)
                 else -> out
             }
+        }
+        // "continue" keeps the last one. A message without the element ends DC-HSDPA; the modem's carrier count says so.
+        tree.find("dl-SecondaryCellInfoFDD")?.find("newConfiguration")?.let { cell ->
+            out = out.copy(secondaryUarfcn = cell.find("uarfcn-DL")?.value?.toIntOrNull(), secondaryPsc = cell.find("primaryScramblingCode")?.value?.toIntOrNull())
         }
         if (broadcast(message)) {
             tree.find("maxAllowedUL-TX-Power")?.value?.toIntOrNull()?.let { out = out.copy(maxTxPower = it) }

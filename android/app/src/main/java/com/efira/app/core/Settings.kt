@@ -194,6 +194,8 @@ class Settings(private val context: Context) {
     val mapSatelliteLabels: Stored<Boolean> = boolValue("mapSatelliteLabels", false)
     /** Map lines from the phone to the sites (from imported cell files) its cells are named after. */
     val modemOnMap: Stored<Boolean> = boolValue("modemOnMap", true)
+    /** How the serving cell's is drawn. */
+    val modemMapLink: Stored<SiteLink> = enumValue("modemMapLink", SiteLink.LINE, SiteLink.entries) { it.key }
     /** Automatic download of new versions; off, the app only checks for them. */
     val autoUpdate: Stored<Boolean> = boolValue("autoUpdate", true)
     /** With root, installs a downloaded build right away rather than at the next start. Default off. */
@@ -236,6 +238,8 @@ class Settings(private val context: Context) {
      * only while a map is on screen (MapPresence), to save battery. Default on.
      */
     val locationAlways: Stored<Boolean> = boolValue("locationAlways", true)
+    /** Units of ways and speeds ([Lengths]); default metric. */
+    val lengthUnits: Stored<LengthUnits> = enumValue("lengthUnits", LengthUnits.METRIC, LengthUnits.entries) { it.key }
     // Keep the screen on while the app is in front (MainActivity); default off.
     val keepScreenOn: Stored<Boolean> = boolValue("keepScreenOn", false)
     // The app's own screenshot button (ui/shot); default off.
@@ -409,6 +413,8 @@ class Settings(private val context: Context) {
     val modemDensePages: SimScoped<Boolean> = scopedBool("modemDensePages", false)
     /** What IMS voice is registered over (VoLTE, VoNR, VoWiFi) after the network name in the title. Default off. */
     val modemTitleVoice: SimScoped<Boolean> = scopedBool("modemTitleVoice", false)
+    /** A mark after the network name in the title while the GNSS receiver has no fix (PhonePlace.skyLost). Default off. */
+    val modemTitleGps: SimScoped<Boolean> = scopedBool("modemTitleGps", false)
     /** SCell colours on the CA matrices and tables; default one step of the app's gradient each. */
     val modemSccInk: SimScoped<SccColors> = run {
         val all = Stored(SccColors.parse(prefs.getString("modemSccInk", null)) ?: SccColors()) {
@@ -467,7 +473,7 @@ class Settings(private val context: Context) {
     /** Every choice with per-SIM overrides, so a SIM's overrides can be reset together. */
     val simScoped: List<SimScoped<*>> = listOf(
         nrCellIdFormat, pciFormat, tacFormat, lteCellIdFormat, wcdmaLacFormat, wcdmaCellIdFormat, gsmLacFormat, gsmCellIdFormat, gnbLength,
-        modemNamesSide, modemDensePages, modemTitleVoice, modemCellsHead, modemCaLayout, modemCaColumns, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
+        modemNamesSide, modemDensePages, modemTitleVoice, modemTitleGps, modemCellsHead, modemCaLayout, modemCaColumns, modemSccInk, modemHighlights, modemRowsNrNsa, modemRowsNrSa, modemRowsLte, modemRowsOlder, modemDenseRows, modemServingShade, modemSameCellBeams, modemChartLine, modemChartFill,
         modemListOrder, modemSignallingHints, modemSignallingHeaders, modemSignallingFollow, modemMessagePane, modemLegends,
     ) + highlightPlaces.values
 

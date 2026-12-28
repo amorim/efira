@@ -127,6 +127,11 @@ internal class RrcMask(private val decoder: MessageDecoder) {
             !nrSide && name.startsWith("nr-RadioBearerConfig") -> nr("RadioBearerConfig")
             nrSide && (name == "secondaryCellGroup" || name == "masterCellGroup") -> nr("CellGroupConfig")
             nrSide && name == "targetRAT-MessageContainer" && field.beside["targetRAT-Type"] == "eutra" -> lte("DL-DCCH-Message")
+            !nrSide && name == "targetRAT-MessageContainer" -> when (field.beside["targetRAT-Type"]) {
+                "nr" -> nr("RRCReconfiguration")
+                "utra" -> go(Side.UMTS, "HandoverToUTRANCommand", work, at, field.bits, uplink)
+                else -> false
+            }
             name == "ueCapabilityRAT-Container" || name == "ue-CapabilityRAT-Container" -> when (field.beside["rat-Type"]) {
                 "eutra" -> lte("UE-EUTRA-Capability")
                 "nr" -> nr("UE-NR-Capability")
