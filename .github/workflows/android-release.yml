@@ -71,6 +71,17 @@ jobs:
         working-directory: android
         run: ./gradlew assembleRelease --max-workers=2 -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" -Dkotlin.daemon.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g"
 
+      - name: Build remote Qualcomm modem helpers (armv7 & arm64)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-linux-gnueabi libc6-dev-armel-cross gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sh ./android/modemd/build-remote.sh android/modemd/out
+          cp android/modemd/out/efira-diagd-linux-armv7 .
+          cp android/modemd/out/efira-diagd-linux-arm64 .
+          sha256sum efira-diagd-linux-armv7 > efira-diagd-linux-armv7.sha256
+          sha256sum efira-diagd-linux-arm64 > efira-diagd-linux-arm64.sha256
+          ls -lh efira-diagd-linux-armv7 efira-diagd-linux-arm64
+
       - name: Prepare release APK and version.json
         id: apk
         run: |
@@ -88,7 +99,7 @@ jobs:
           echo "sha=${OUT}.sha256" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Upload APK artifact
+      - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: efira-anatel-release-apk
@@ -96,6 +107,10 @@ jobs:
             ${{ steps.apk.outputs.apk }}
             ${{ steps.apk.outputs.sha }}
             version.json
+            efira-diagd-linux-armv7
+            efira-diagd-linux-armv7.sha256
+            efira-diagd-linux-arm64
+            efira-diagd-linux-arm64.sha256
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
@@ -109,3 +124,7 @@ jobs:
             ${{ steps.apk.outputs.apk }}
             ${{ steps.apk.outputs.sha }}
             version.json
+            efira-diagd-linux-armv7
+            efira-diagd-linux-armv7.sha256
+            efira-diagd-linux-arm64
+            efira-diagd-linux-arm64.sha256

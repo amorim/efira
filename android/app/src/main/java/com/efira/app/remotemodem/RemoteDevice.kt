@@ -98,6 +98,9 @@ data class RemoteModemStatus(
     val extraCount: Long = 0,
     val extraLabel: String = "",
     val error: String = "",
+    val hostName: String = "",
+    val kernel: String = "",
+    val hardware: String = "",
 ) {
     fun formatRate(): String = when {
         rateBps >= 1_048_576L -> "%.1f MB/s".format(rateBps / 1_048_576.0)

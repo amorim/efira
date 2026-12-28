@@ -102,6 +102,7 @@ internal fun ModemTitleBar(
     simSwitch: Boolean = true,
     /** Whether [line] opens the menu of an only SIM ([onlySim]). */
     simMenu: Boolean = false,
+    badge: (@Composable () -> Unit)? = null,
     leading: @Composable RowScope.() -> Unit = {},
     buttons: @Composable RowScope.() -> Unit = {},
 ) {
@@ -115,7 +116,17 @@ internal fun ModemTitleBar(
             { Text(title, style = AppType.xxl, color = colors.foreground, maxLines = 1) },
             {
                 OnlySimLine(only != null, press) {
-                    Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (badge != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
+                        ) {
+                            badge()
+                            Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    } else {
+                        Text(line, style = AppType.xs, color = colors.mutedForeground, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             },
             Modifier.weight(1f).opensOnlySim(only, press).then(fade?.title ?: Modifier),

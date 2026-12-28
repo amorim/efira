@@ -236,7 +236,7 @@ internal fun ColumnScope.EfsSnapshotsView(modem: ModemMonitor) {
                 }, kind = ButtonKind.OUTLINE, height = 32.dp, enabled = !busy)
             }
         }
-        item { PartitionBackupsSection(modem) }
+        if (!modem.remoteQualcommActive) item { PartitionBackupsSection(modem) }
         item { Spacer(Modifier.height(16.dp)) }
     }
 }

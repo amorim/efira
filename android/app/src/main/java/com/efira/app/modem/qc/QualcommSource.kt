@@ -35,7 +35,7 @@ internal const val DIAG_HELPER_VERSION = "efira-147"
  * [readings] throws [RootFailure] when there is no root or the helper can't be reached (e.g. not a Qualcomm modem);
  * the monitor then falls back to Android telephony.
  */
-class QualcommSource(
+class QualcommSource internal constructor(
     private val context: Context,
     /**
      * Whether the DIAG helper also reads the phone's own modem in memory-device mode (off by default). An external
@@ -49,8 +49,17 @@ class QualcommSource(
      * 2 everything the modem sends. [onDiag] receives it.
      */
     private val rawDiag: () -> Int = { 0 },
+    qmiLink: HelperLink? = null,
+    diagLink: HelperLink? = null,
+    internal val remote: Boolean = false,
 ) {
-    private val qmi = RootHelper(context, asset = "modem/efira-qmid", process = "efira-qmid", socketName = "efira_qmi", version = QMI_HELPER_VERSION)
+    constructor(
+        context: Context,
+        memoryDevice: () -> Boolean = { false },
+        rawDiag: () -> Int = { 0 },
+    ) : this(context, memoryDevice, rawDiag, null, null, false)
+
+    private val qmi: HelperLink = qmiLink ?: RootHelper(context, asset = "modem/efira-qmid", process = "efira-qmid", socketName = "efira_qmi", version = QMI_HELPER_VERSION)
     private val pipe = QmiPipe { line -> qmi.request(line) }
     private val nrLists = NrListsMemory(context)
     private val modem = QmiControl(pipe, journal = { sim, text -> com.efira.app.modem.ModemJournal.add(text, sim - 1) }, known = nrLists.get(), keep = nrLists::put, lteLocks = LteLockMemory(context))
@@ -59,7 +68,7 @@ class QualcommSource(
 
     /** Versions of the QMI and DIAG helpers bundled with the app (recorded in modem logs). */
     val helperVersions: Map<String, String> get() = mapOf("qmi" to QMI_HELPER_VERSION, "diag" to DIAG_HELPER_VERSION)
-    private val diag = RootHelper(
+    private val diag: HelperLink = diagLink ?: RootHelper(
         context, asset = "modem/efira-diagd", process = "efira-diagd", socketName = "efira_diag", version = DIAG_HELPER_VERSION,
         arguments = { "-md " + diagMdMode() },
     )
@@ -228,14 +237,14 @@ class QualcommSource(
      * good once seen. Null until GNSS has run beside the helper, and on a modem whose log has no name.
      */
     private fun gnssTransceiver(): String? {
-        val prefs = context.getSharedPreferences("rf_front_end", Context.MODE_PRIVATE)
-        prefs.getString("transceiver", null)?.let { return it }
+        val prefs = if (remote) null else context.getSharedPreferences("rf_front_end", Context.MODE_PRIVATE)
+        prefs?.getString("transceiver", null)?.let { return it }
         diag.ensure()
         val logs = diag.request(JSONObject().put("cmd", "raw").put("code", "%04X".format(RfFrontEnds.GNSS_STATUS))).optJSONArray("logs") ?: return null
         val name = (logs.length() - 1 downTo 0).firstNotNullOfOrNull { index ->
             logs.optJSONObject(index)?.optString("hex")?.let { RfFrontEnds.fromGnss(hexToBytes(it)) }
         } ?: return null
-        prefs.edit().putString("transceiver", name).apply()
+        prefs?.edit()?.putString("transceiver", name)?.apply()
         return name
     }
 
@@ -679,7 +688,8 @@ class QualcommSource(
 
     /** Reads the kernel's modem recovery mode and whether it allows restarting the modem alone. */
     internal fun restartCheck(): ModemRestartLevel.Check =
-        ModemRestartLevel.check(RootShell.run(ModemRestartLevel.PROBE)?.takeIf { it.code == 0 }?.out)
+        if (remote) ModemRestartLevel.Check(label = "remote", refusal = null)
+        else ModemRestartLevel.check(RootShell.run(ModemRestartLevel.PROBE)?.takeIf { it.code == 0 }?.out)
 
     /** Why the kernel would not restart the modem alone ([ModemRestartLevel]); null when it would. */
     fun restartRefusal(): String? = restartCheck().refusal
@@ -1135,7 +1145,7 @@ class QualcommSource(
             diag.ensure()
             val asked = JSONObject().put("cmd", "stats").put("sim", sim)
             // Such a modem serves the SIM with mobile data, which its logs do not name.
-            if (diagNrModem != null) com.efira.app.modem.SimControl.dataSlot(context)?.let { asked.put("data", it + 1) }
+            if (!remote && diagNrModem != null) com.efira.app.modem.SimControl.dataSlot(context)?.let { asked.put("data", it + 1) }
             val line = diag.requestLine(asked)
             val reply = JSONObject(line)
             if (!reply.optBoolean("ok")) throw IOException(reply.optString("error", "refused"))
@@ -1167,7 +1177,7 @@ class QualcommSource(
             // Running with a different choice than the current setting (changed since, or left from the last run):
             // the next round restarts it.
             val wanted = diagMdMode()
-            if (reply.has("md_mode") && reply.optString("md_mode") != wanted) {
+            if (!remote && reply.has("md_mode") && reply.optString("md_mode") != wanted) {
                 com.efira.app.modem.ModemJournal.add("DIAG: the helper is started again to read ${if (wanted == "auto") "in memory-device mode" else "the phone's own modem over DCI"}")
                 diag.stop()
                 diagMd = "off"
@@ -1250,7 +1260,7 @@ class QualcommSource(
      * the modem is missing from the kernel's DIAG driver: a new helper would find the same, and this one keeps checking.
      */
     private fun watchDiag(onCell: Boolean) {
-        if (diagAbsent) return
+        if (diagAbsent || remote) return
         val quiet = diagQuiet
         if (!diagWatch.due(android.os.SystemClock.elapsedRealtime(), quiet, diagLogs, onCell)) return
         com.efira.app.modem.ModemJournal.add("DIAG silent for ${(quiet ?: 0) / 1000} s on a cell ($diagLogs logs before): the helper is started again")
@@ -1277,7 +1287,7 @@ class QualcommSource(
 
     /** One round for every SIM: raw (as a log stores it), then decoded the same way as a replayed log. */
     private fun read(): Reading {
-        receivedKbps = traffic.rate(android.os.SystemClock.elapsedRealtime(), android.net.TrafficStats.getMobileRxBytes(), android.net.TrafficStats.getMobileTxBytes())?.first
+        receivedKbps = if (remote) null else traffic.rate(android.os.SystemClock.elapsedRealtime(), android.net.TrafficStats.getMobileRxBytes(), android.net.TrafficStats.getMobileTxBytes())?.first
         val sims = ArrayList<QcSimRaw>()
         for (card in cards()) {
             val frames = try {
@@ -1314,7 +1324,7 @@ class QualcommSource(
 
     /** One SIM's QMI replies for a round by [QmiReads] key; failed reads are absent. */
     private fun round(sim: Int): Map<String, ByteArray> {
-        val answers = pipe.ask(QmiService.NAS, ROUND, simClient(sim), waitMs = ROUND_WAIT_MS)
+        val answers = pipe.ask(QmiService.NAS, ROUND, simClient(sim), waitMs = if (remote) REMOTE_ROUND_WAIT_MS else ROUND_WAIT_MS)
         val frames = LinkedHashMap<String, ByteArray>()
         QmiReads.ROUND.forEachIndexed { index, key -> answers[index].bytes?.let { frames[key] = it } }
         return frames
@@ -1340,6 +1350,7 @@ class QualcommSource(
 
         /** Reply timeout: in a round (a down modem must not stall the page), and on a client opened for one job. */
         const val ROUND_WAIT_MS = 300
+        const val REMOTE_ROUND_WAIT_MS = 1_500
         const val ONCE_WAIT_MS = 1_500
 
         /** A network scan unanswered after this long is abandoned. */
@@ -1406,6 +1417,7 @@ class QualcommSource(
      */
     @SuppressLint("MissingPermission")
     private fun cards(): List<Card> {
+        if (remote) return (0..1).map { slot -> Card(slot + 1, slot, "", known = false) }
         val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
         val subscriptions = context.getSystemService(SubscriptionManager::class.java)
         val telephony = context.getSystemService(TelephonyManager::class.java)

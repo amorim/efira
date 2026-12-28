@@ -9,6 +9,9 @@ internal interface HelperLink {
 
     fun request(body: JSONObject): JSONObject
 
+    /** [request] returning the raw JSON reply line. */
+    fun requestLine(body: JSONObject): String = request(body).toString()
+
     /** A request whose reply line is followed by as many bytes as its "bytes" says. */
     fun requestBytes(body: JSONObject): Pair<JSONObject, ByteArray>
 

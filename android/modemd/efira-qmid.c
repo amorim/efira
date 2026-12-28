@@ -863,7 +863,33 @@ static void answer(const char *line, Out *o) {
     }
 }
 
-#ifndef EFIRA_HOST_TEST
+#ifdef EFIRA_QMI_EMBED
+void efira_qmi_init(void) {
+    for (int i = 0; i < CLIENTS; i++) clients[i].fd = -1;
+}
+
+int efira_qmi_available(void) {
+    struct sockaddr_qrtr where;
+    return find_service(NAS, &where);
+}
+
+char *efira_qmi_answer(const char *line, size_t *out_len) {
+    Out o = { NULL, 0, 0 };
+    answer(line, &o);
+    if (out_len) *out_len = o.len;
+    return o.text;
+}
+
+void efira_qmi_turn(void) {
+    later_turn();
+}
+
+void efira_qmi_shutdown(void) {
+    for (int i = 0; i < CLIENTS; i++) client_close(&clients[i]);
+}
+#endif
+
+#if !defined(EFIRA_HOST_TEST) && !defined(EFIRA_QMI_EMBED)
 
 #include "efira_socket.h"
 

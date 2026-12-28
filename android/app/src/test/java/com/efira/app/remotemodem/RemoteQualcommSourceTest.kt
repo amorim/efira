@@ -58,7 +58,7 @@ class RemoteQualcommSourceTest {
                         val line = reader.readLine() ?: break
                         val req = JSONObject(line)
                         when (req.optString("cmd")) {
-                            "version" -> out.write("""{"ok":true,"version":"efira-147"}""" .toByteArray() + '\n'.code.toByte())
+                            "version" -> out.write("""{"ok":true,"version":"efira-147","qmi":true}""".toByteArray() + '\n'.code.toByte())
                             "stats" -> out.write("""{"ok":true,"version":"efira-147","logs":42,"carriers":[]}""".toByteArray() + '\n'.code.toByte())
                             "diag" -> {
                                 out.write("""{"ok":true,"level":1,"bytes":${payloadBytes.size},"last":1,"more":false}""".toByteArray() + '\n'.code.toByte())
@@ -75,6 +75,7 @@ class RemoteQualcommSourceTest {
         try {
             link.ensure()
             assertEquals("efira-147", link.remoteVersion)
+            assertTrue(link.remoteHasQmi)
             assertTrue(link.isConnected)
 
             val stats = link.request(JSONObject().put("cmd", "stats").put("sim", 1))

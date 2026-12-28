@@ -74,10 +74,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun ModemPart(details: ModemDetails?, reading: Boolean, set: CaComboSet?, hardware: Map<String, List<Int>>, onReport: (() -> Unit)? = null) {
+internal fun ModemPart(
+    details: ModemDetails?,
+    reading: Boolean,
+    set: CaComboSet?,
+    hardware: Map<String, List<Int>>,
+    remoteDevice: com.efira.app.remotemodem.RemoteDevice? = null,
+    remoteStatus: com.efira.app.remotemodem.RemoteModemStatus? = null,
+    onReport: (() -> Unit)? = null,
+) {
     val colors = appColors
     val dms = details?.dms
-    DeviceLines()
+    if (remoteDevice != null) RemoteDeviceLines(remoteDevice, remoteStatus) else DeviceLines()
 
     CapsHeading(stringResource(R.string.modem_caps_modem))
     when {
@@ -141,6 +149,19 @@ internal fun DeviceLines() {
     if (Build.VERSION.SDK_INT >= 31) CapsLine("SoC", listOf(Build.SOC_MANUFACTURER, Build.SOC_MODEL).filter { it.isNotEmpty() && it != Build.UNKNOWN }.joinToString(" "))
     CapsLine("Android", "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
     System.getProperty("os.version")?.let { CapsLine(stringResource(R.string.modem_caps_kernel), it) }
+}
+
+@Composable
+internal fun RemoteDeviceLines(
+    device: com.efira.app.remotemodem.RemoteDevice,
+    status: com.efira.app.remotemodem.RemoteModemStatus?,
+) {
+    CapsHeading(stringResource(R.string.modem_caps_device))
+    CapsLine(stringResource(R.string.modem_caps_device), device.name)
+    CapsLine("Endpoint", "${device.type.label} · ${device.endpoint}")
+    status?.hardware?.takeIf { it.isNotEmpty() }?.let { CapsLine("Hardware", it) }
+    status?.hostName?.takeIf { it.isNotEmpty() }?.let { CapsLine("Host", it) }
+    status?.kernel?.takeIf { it.isNotEmpty() }?.let { CapsLine(stringResource(R.string.modem_caps_kernel), it) }
 }
 
 /**

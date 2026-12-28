@@ -32,6 +32,24 @@ internal class TcpHelperLink(
     var remoteVersion: String = ""
         private set
 
+    /** True when the remote helper announced embedded QMI support in its handshake. */
+    @Volatile
+    var remoteHasQmi: Boolean = false
+        private set
+
+    /** Remote device hostname, kernel release/arch, and hardware string from the handshake (empty if absent). */
+    @Volatile
+    var remoteHost: String = ""
+        private set
+
+    @Volatile
+    var remoteKernel: String = ""
+        private set
+
+    @Volatile
+    var remoteHardware: String = ""
+        private set
+
     private val receivedBytes = AtomicLong(0L)
 
     /** Total payload bytes received over this link since creation. */
@@ -60,6 +78,10 @@ internal class TcpHelperLink(
                 throw IOException("remote helper refused handshake")
             }
             remoteVersion = reply.optString("version")
+            remoteHasQmi = reply.optBoolean("qmi", false)
+            remoteHost = reply.optString("host")
+            remoteKernel = reply.optString("kernel")
+            remoteHardware = reply.optString("hardware")
         } catch (failure: Exception) {
             runCatching { s.close() }
             close()
@@ -79,7 +101,7 @@ internal class TcpHelperLink(
     }
 
     @Synchronized
-    fun requestLine(body: JSONObject): String {
+    override fun requestLine(body: JSONObject): String {
         val out = writer ?: throw IOException("$LABEL not connected")
         val input = reader ?: throw IOException("$LABEL not connected")
         try {

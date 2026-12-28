@@ -929,6 +929,7 @@ internal fun ModemMapPage(
     val remoteDevices by settings.remoteDevices.state.collectAsStateWithLifecycle()
     val activeRemoteId by settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
     val remoteStatus by services.modem.remoteStatus.collectAsStateWithLifecycle()
+    val showDeviceSwitcher = cursor?.log == null && remoteDevices.isNotEmpty()
     val activeRemoteDevice = remember(remoteDevices, activeRemoteId, cursor?.log) {
         if (cursor?.log != null) null else activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } }
     }
@@ -941,9 +942,11 @@ internal fun ModemMapPage(
             lockHeld = cursor != null,
             gps = if (spoofed != null) GpsSource.NETWORK else gps,
             spoofed = spoofed != null,
-            remoteName = activeRemoteDevice?.name,
-            remoteConnected = remoteStatus.connected,
-            remoteConnecting = remoteStatus.connecting,
+            remoteDevices = if (showDeviceSwitcher) remoteDevices else emptyList(),
+            activeRemoteId = if (showDeviceSwitcher) activeRemoteId else null,
+            remoteStatus = remoteStatus,
+            onSelectRemote = { settings.activeRemoteDeviceId.set(it) },
+            remoteActive = activeRemoteDevice != null,
         ),
     )
     val planLayer: (@Composable () -> Unit)? = indoorUi?.let { ui ->
@@ -1499,9 +1502,11 @@ private data class MapTitle(
     val lockHeld: Boolean,
     val gps: GpsSource,
     val spoofed: Boolean,
-    val remoteName: String? = null,
-    val remoteConnected: Boolean = false,
-    val remoteConnecting: Boolean = false,
+    val remoteDevices: List<com.efira.app.remotemodem.RemoteDevice> = emptyList(),
+    val activeRemoteId: String? = null,
+    val remoteStatus: com.efira.app.remotemodem.RemoteModemStatus = com.efira.app.remotemodem.RemoteModemStatus(),
+    val onSelectRemote: (String?) -> Unit = {},
+    val remoteActive: Boolean = false,
 )
 
 @Composable
@@ -1546,19 +1551,20 @@ private fun MapTitleBar(
                 Text(text, Modifier.weight(1f, fill = false), style = TITLE_MODE, color = colors.foreground, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
             }
             Row(Modifier.titleSide(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (title.remoteName != null) {
-                    com.efira.app.remotemodem.RemoteDeviceHeaderBadge(
-                        name = title.remoteName,
-                        connected = title.remoteConnected,
-                        connecting = title.remoteConnecting,
+                if (title.remoteDevices.isNotEmpty()) {
+                    com.efira.app.remotemodem.RemoteDeviceSwitcher(
+                        devices = title.remoteDevices,
+                        activeId = title.activeRemoteId,
+                        status = title.remoteStatus,
+                        onSelect = title.onSelectRemote,
                         compact = true,
                     )
                 }
                 val networkText = title.network.ifEmpty {
-                    if (title.remoteName == null) ""
+                    if (!title.remoteActive) ""
                     else when {
-                        title.remoteConnected -> stringResource(R.string.remote_status_live)
-                        title.remoteConnecting -> stringResource(R.string.remote_status_connecting)
+                        title.remoteStatus.connected -> stringResource(R.string.remote_status_live)
+                        title.remoteStatus.connecting -> stringResource(R.string.remote_status_connecting)
                         else -> stringResource(R.string.remote_status_offline)
                     }
                 }

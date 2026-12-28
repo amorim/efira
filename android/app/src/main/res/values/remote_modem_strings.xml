@@ -27,4 +27,6 @@
     <string name="remote_delete">Delete</string>
     <string name="remote_edit_desc">Edit device</string>
     <string name="remote_delete_desc">Delete device</string>
+    <string name="remote_picker_title">Modem source</string>
+    <string name="remote_picker_desc">Switch between this phone\'s local modem and your saved remote devices</string>
 </resources>

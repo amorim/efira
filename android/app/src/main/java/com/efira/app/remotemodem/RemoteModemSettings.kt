@@ -32,6 +32,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.core.Settings
 import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.pressable
 import com.efira.app.ui.settings.BtnKind
 import com.efira.app.ui.settings.BtnSize
 import com.efira.app.ui.settings.FieldError
@@ -327,8 +328,9 @@ private fun RemoteDeviceDialog(
 }
 
 /**
- * Compact header pill showing the currently connected remote device's user-chosen name alongside a live status dot.
- * Rendered inside both the modem pages' [TitleBar] and the map's [MapTitleBar].
+ * Compact, tappable header pill showing the currently selected modem (a remote device's user-chosen name with live
+ * status dot, or "This device" when remote devices exist). Tapping opens [RemoteDevicePickerDialog] so the user can
+ * switch devices right from the top header of Live Data, Map, Info, or Forcing.
  */
 @Composable
 fun RemoteDeviceHeaderBadge(
@@ -337,20 +339,29 @@ fun RemoteDeviceHeaderBadge(
     connecting: Boolean,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    isLocal: Boolean = false,
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = appColors
     val shape = RoundedCornerShape(999.dp)
     Row(
         modifier
-            .widthIn(max = if (compact) 128.dp else 160.dp)
+            .widthIn(max = if (compact) 136.dp else 172.dp)
             .clip(shape)
             .background(colors.muted)
             .border(0.75.dp, colors.border, shape)
-            .padding(horizontal = if (compact) 5.dp else 6.dp, vertical = if (compact) 1.dp else 1.5.dp),
+            .then(
+                if (onClick != null) Modifier.pressable(onClick, shape = shape, pressedScale = 0.96f) else Modifier,
+            )
+            .padding(horizontal = if (compact) 5.dp else 6.5.dp, vertical = if (compact) 1.dp else 1.5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        StatusDot(connected = connected, connecting = connecting, size = if (compact) 6.dp else 6.5.dp)
+        if (isLocal) {
+            AppIcon(R.drawable.ic_phone, tint = colors.mutedForeground, size = if (compact) 10.dp else 11.dp)
+        } else {
+            StatusDot(connected = connected, connecting = connecting, size = if (compact) 6.dp else 6.5.dp)
+        }
         Text(
             name,
             style = AppType.xs.copy(
@@ -358,10 +369,123 @@ fun RemoteDeviceHeaderBadge(
                 lineHeight = if (compact) 13.sp else 14.sp,
                 fontWeight = FontWeight(600),
             ),
-            color = colors.foreground,
+            color = if (isLocal) colors.mutedForeground else colors.foreground,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
         )
+        if (onClick != null) {
+            AppIcon(
+                R.drawable.ic_unfold_more,
+                tint = colors.mutedForeground,
+                size = if (compact) 10.dp else 11.dp,
+            )
+        }
+    }
+}
+
+/**
+ * Self-contained top-header device switcher: renders [RemoteDeviceHeaderBadge] whenever at least one remote device is
+ * saved (or active) and opens [RemoteDevicePickerDialog] on tap.
+ */
+@Composable
+fun RemoteDeviceSwitcher(
+    devices: List<RemoteDevice>,
+    activeId: String?,
+    status: RemoteModemStatus,
+    onSelect: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+) {
+    if (devices.isEmpty()) return
+    val active = remember(devices, activeId) { activeId?.let { id -> devices.firstOrNull { it.id == id } } }
+    var open by remember { mutableStateOf(false) }
+
+    RemoteDeviceHeaderBadge(
+        name = active?.name ?: stringResource(R.string.remote_local_title),
+        connected = status.connected,
+        connecting = status.connecting,
+        modifier = modifier,
+        compact = compact,
+        isLocal = active == null,
+        onClick = { open = true },
+    )
+
+    if (open) {
+        RemoteDevicePickerDialog(
+            devices = devices,
+            activeId = active?.id,
+            status = status,
+            onPick = { picked ->
+                open = false
+                onSelect(picked)
+            },
+            onDismiss = { open = false },
+        )
+    }
+}
+
+@Composable
+fun RemoteDevicePickerDialog(
+    devices: List<RemoteDevice>,
+    activeId: String?,
+    status: RemoteModemStatus,
+    onPick: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    SetDialog(
+        title = stringResource(R.string.remote_picker_title),
+        description = stringResource(R.string.remote_picker_desc),
+        onDismiss = onDismiss,
+        footer = {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                SetButton(
+                    text = stringResource(R.string.remote_cancel),
+                    onClick = onDismiss,
+                    kind = BtnKind.OUTLINE,
+                )
+            }
+        },
+    ) {
+        com.efira.app.ui.settings.CardRows {
+            val localActive = activeId == null
+            SettingsRow(
+                title = stringResource(R.string.remote_local_title),
+                description = plain(stringResource(R.string.remote_local_hint)),
+                onClick = { onPick(null) },
+                icon = R.drawable.ic_phone,
+                trailing = {
+                    if (localActive) {
+                        AppIcon(R.drawable.ic_check, tint = appColors.primary, size = 18.dp)
+                    }
+                },
+            )
+            for (device in devices) {
+                val selected = activeId == device.id
+                val subtitle = if (selected) {
+                    "${device.type.label} · ${status.statusLine(device.endpoint)}"
+                } else {
+                    "${device.type.label} · ${device.endpoint}"
+                }
+                SettingsRow(
+                    title = device.name,
+                    description = plain(subtitle),
+                    onClick = { onPick(device.id) },
+                    icon = R.drawable.ic_antenna,
+                    trailing = {
+                        if (selected) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                StatusDot(connected = status.connected, connecting = status.connecting, size = 8.dp)
+                                AppIcon(R.drawable.ic_check, tint = appColors.primary, size = 18.dp)
+                            }
+                        }
+                    },
+                )
+            }
+        }
     }
 }
 

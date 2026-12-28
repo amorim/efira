@@ -111,9 +111,32 @@ class ModemMonitor(
     )
     val remoteMediatek = com.efira.app.remotemtk.RemoteMediatekSource(rawDiag = { settings.modemRawDiag.value.level })
     val remoteQualcomm = com.efira.app.remotemodem.RemoteQualcommSource(
+        context = context,
         rawDiag = { settings.modemRawDiag.value.level },
         decoder = { decoder },
     )
+    /** True while the user has selected a remote Qualcomm wireless device. */
+    val remoteQualcommActive: Boolean
+        get() = settings.activeRemoteDevice?.type == com.efira.app.remotemodem.RemoteDeviceType.QUALCOMM
+    val remoteDevices: StateFlow<List<com.efira.app.remotemodem.RemoteDevice>>
+        get() = settings.remoteDevices.state
+    val activeRemoteDeviceId: StateFlow<String?>
+        get() = settings.activeRemoteDeviceId.state
+    fun selectRemoteDevice(id: String?) = settings.activeRemoteDeviceId.set(id)
+    /** Active Qualcomm source: the connected remote wireless source when selected, else the local rooted modem. */
+    private val qc: QualcommSource
+        get() = if (remoteQualcommActive) {
+            remoteQualcomm.activeSource ?: throw java.io.IOException("Remote Qualcomm modem is not connected")
+        } else {
+            qualcomm
+        }
+    private val qcOrNull: QualcommSource?
+        get() = if (remoteQualcommActive) remoteQualcomm.activeSource else qualcomm
+    private fun activeFamily(): SourceKind = when (settings.activeRemoteDevice?.type) {
+        com.efira.app.remotemodem.RemoteDeviceType.QUALCOMM -> SourceKind.QUALCOMM
+        com.efira.app.remotemodem.RemoteDeviceType.MEDIATEK -> SourceKind.MEDIATEK
+        null -> familyNow()
+    }
     /** Unified live status of whichever remote device is currently active. */
     val remoteStatus: StateFlow<com.efira.app.remotemodem.RemoteModemStatus> = combine(
         settings.remoteDevices.state,
@@ -310,15 +333,15 @@ class ModemMonitor(
 
     /** Whether Forcing uses root while the modem is read from [source] ([forcesByRoot]). */
     fun forcibleWithRoot(source: SourceKind?): Boolean =
-        forcesByRoot(source, readsWithoutRoot, heldByRoot, rootAccess.value == com.efira.app.modem.qc.RootAccess.GRANTED, rootProblem.value?.reason)
+        remoteQualcommActive || forcesByRoot(source, readsWithoutRoot, heldByRoot, rootAccess.value == com.efira.app.modem.qc.RootAccess.GRANTED, rootProblem.value?.reason)
 
     /** Other modem queries go through the shell user: without root, or beside [heldByRoot] with Shizuku. */
-    private val throughShell: Boolean get() = forcingViaShizuku || heldByRoot && com.efira.app.modem.shizuku.ShizukuAccess.allowed()
+    private val throughShell: Boolean get() = !remoteQualcommActive && (forcingViaShizuku || heldByRoot && com.efira.app.modem.shizuku.ShizukuAccess.allowed())
 
     val decoder = com.efira.app.modem.asn1.MessageDecoder { context.assets.open(it) }
 
     /** The bands the modem's hardware has, by technology ("lte" → 1, 3, 7…); empty until read with root. */
-    val hardwareBands: Map<String, List<Int>> get() = qualcomm.hardwareBands
+    val hardwareBands: Map<String, List<Int>> get() = qcOrNull?.hardwareBands.orEmpty()
 
     val logs = LogStore(context)
 
@@ -343,7 +366,15 @@ class ModemMonitor(
     /** Band combinations the modem last wrote per slot (Qualcomm with root; MediaTek, [mediatekCombos]), kept on disk. */
     val combos: StateFlow<Map<Int, com.efira.app.modem.qc.CaComboSet>> get() = caught
     private val caught = MutableStateFlow<Map<Int, com.efira.app.modem.qc.CaComboSet>>(emptyMap())
-    private val comboCatcher = com.efira.app.modem.qc.CaComboCatcher(File(context.filesDir, "modem"))
+    private val localComboCatcher = com.efira.app.modem.qc.CaComboCatcher(File(context.filesDir, "modem"))
+    private val remoteComboCatchers = java.util.concurrent.ConcurrentHashMap<String, com.efira.app.modem.qc.CaComboCatcher>()
+    private fun activeComboCatcher(): com.efira.app.modem.qc.CaComboCatcher {
+        val id = settings.activeRemoteDeviceId.value?.takeIf { it.isNotEmpty() } ?: return localComboCatcher
+        val safe = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return remoteComboCatchers.getOrPut(safe) {
+            com.efira.app.modem.qc.CaComboCatcher(File(context.filesDir, "modem/remote_$safe"))
+        }
+    }
 
     /** MediaTek: what of the modem's log its combinations are read from, and how far that is known. */
     val mediatekCombos = com.efira.app.modem.mtk.MtkComboLists(context, scope) { found -> caught.update { it + found } }
@@ -356,11 +387,11 @@ class ModemMonitor(
             if (raws.isNotEmpty()) {
                 sessionFor(raws.last().at).addSignals(raws)
                 changes.update { it + 1 }
-                comboCatcher.on(raws)?.let { caught.value = it }
+                activeComboCatcher().on(raws)?.let { caught.value = it }
             }
         }
         scope.launch(Dispatchers.IO) {
-            val known = runCatching { comboCatcher.known() }.getOrDefault(emptyMap())
+            val known = runCatching { activeComboCatcher().known() }.getOrDefault(emptyMap())
             caught.update { now -> known + now }
         }
         if (com.efira.app.modem.mtk.MediatekSource.likely()) scope.launch(Dispatchers.IO) { mediatekCombos.recall() }
@@ -722,7 +753,7 @@ class ModemMonitor(
         runCatching {
             val at = System.currentTimeMillis()
             if ((halted.value && !stopping) || !session.sampled || at - session.lastAt > SAMPLE_WHILE_READ_MS) return
-            val sample = qualcomm.diagRaws()?.let(com.efira.app.modem.log.RawSample::parse) ?: return
+            val sample = qcOrNull?.diagRaws()?.let(com.efira.app.modem.log.RawSample::parse) ?: return
             session.addRaws(at, sample, all)
         }
     }
@@ -795,6 +826,9 @@ class ModemMonitor(
         Pair(stop, activeId?.let { id -> devices.firstOrNull { it.id == id } })
     }.flatMapLatest { (stop, remoteDevice) ->
         flow {
+            // Switching between local and remote devices clears cached forcing state and loads that device's CA combos.
+            held.value = emptyMap()
+            caught.value = runCatching { activeComboCatcher().known() }.getOrDefault(emptyMap())
             // Halted: nothing is read and no helper started until [resume].
             if (stop) return@flow
             if (remoteDevice != null) {
@@ -1067,12 +1101,12 @@ class ModemMonitor(
     /** [force] for one command. */
     private suspend fun carry(slot: Int, command: ForcingCommand?, hold: Boolean = false): ForcingResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         asked(slot, command)
-        if (forcingViaShizuku || rootShellForcing(menulessNow(), false) { familyNow() }) return@withContext forceWithoutRoot(slot, command)
+        if (forcingViaShizuku || (!remoteQualcommActive && rootShellForcing(menulessNow(), false) { activeFamily() })) return@withContext forceWithoutRoot(slot, command)
         try {
-            val family = familyNow()
+            val family = activeFamily()
             // Locks set without root: Android gives them to the modem again each time its radio comes on, whatever root
             // released since. Shannon's own forcing sees to it.
-            if (command is ForcingCommand.ClearAll) {
+            if (command is ForcingCommand.ClearAll && !remoteQualcommActive) {
                 if (family != SourceKind.SHANNON && shellByRoot.recorded(slot)) shellByRoot.wholeChannel(slot, null)
                 shellByRoot.giveBackTypes(slot)
             }
@@ -1117,7 +1151,7 @@ class ModemMonitor(
                     page != null && types?.containsAll(page.openTechnologies) == true -> AndroidTypes.Ask.ALL
                     else -> AndroidTypes.Ask.THESE
                 }
-                val byAndroid = types != null && typesByAndroid(slot, types, ask, page?.available.orEmpty())
+                val byAndroid = !remoteQualcommActive && types != null && typesByAndroid(slot, types, ask, page?.available.orEmpty())
                 val left = when {
                     !byAndroid -> command
                     // ClearAll: the rest of it, from a state whose technologies are already open.
@@ -1135,19 +1169,19 @@ class ModemMonitor(
                     left != null -> { now -> com.efira.app.modem.qc.QmiForcing.requests(left, now, carriers, told) }
                     else -> null
                 }
-                val (answer, refused) = qualcomm.control(slot, change)
+                val (answer, refused) = qc.control(slot, change)
                 // Watch a choice written past Android; any other technology change or ClearAll ends the watch.
                 if (types != null || command is ForcingCommand.ClearAll) {
                     typesPutBackSaid.remove(slot)
-                    if (command is ForcingCommand.Technologies && !byAndroid && refused == null) typesPastAndroid[slot] = command.technologies else typesPastAndroid.remove(slot)
+                    if (!remoteQualcommActive && command is ForcingCommand.Technologies && !byAndroid && refused == null) typesPastAndroid[slot] = command.technologies else typesPastAndroid.remove(slot)
                 }
                 val channelError = when {
                     slot != 0 -> sim2Channel
                     // A refused cell change keeps the channel lock it was to replace; Clear all releases it whatever
                     // else was refused.
                     refused != null && command !is ForcingCommand.ClearAll -> null
-                    toChannel -> qualcomm.lteChannelLock(listOf((command as ForcingCommand.LockCells).earfcn))
-                    dropChannel -> qualcomm.lteChannelLock(emptyList())
+                    toChannel -> qc.lteChannelLock(listOf((command as ForcingCommand.LockCells).earfcn))
+                    dropChannel -> qc.lteChannelLock(emptyList())
                     else -> null
                 }
                 val read = if (channels) lteChannels(slot) else emptyList()
@@ -1164,9 +1198,9 @@ class ModemMonitor(
                     )
                 }?.let { read ->
                     // Without the modem's files its GSM and 3G locks are not known, so none is offered.
-                    val older = runCatching { qualcomm.olderHeld(slot) }.getOrNull()
+                    val older = runCatching { qc.olderHeld(slot) }.getOrNull()
                     (if (older == null) read else com.efira.app.modem.qc.OlderLocks.shown(read, older).copy(lockPending = read.lockPending || slot in channelPending))
-                        .copy(gsmBlocked = qualcomm.gsmBlocked(slot).takeIf { Rat.GSM in read.available }, lteBlocked = qualcomm.lteBlocked(slot))
+                        .copy(gsmBlocked = qc.gsmBlocked(slot).takeIf { Rat.GSM in read.available }, lteBlocked = qc.lteBlocked(slot))
                 }?.let { read -> if (typesPutBack(slot, read)) read.copy(technologiesNote = context.getString(com.efira.app.R.string.modem_forcing_types_put_back)) else read }
                 state to listOfNotNull(refused, channelError, unread, olderError).joinToString("; ").ifEmpty { null }
             }
@@ -1193,8 +1227,8 @@ class ModemMonitor(
      */
     private suspend fun lteChannels(slot: Int): List<Int>? {
         for (attempt in 1..CHANNEL_READS) {
-            runCatching { qualcomm.lteChannels(slot) }.onSuccess { return it }
-            if (qualcomm.filesAway) return null
+            runCatching { qc.lteChannels(slot) }.onSuccess { return it }
+            if (qcOrNull?.filesAway == true) return null
             if (attempt < CHANNEL_READS) kotlinx.coroutines.delay(CHANNEL_READ_MS)
         }
         return null
@@ -1346,13 +1380,13 @@ class ModemMonitor(
      */
     suspend fun reattach(slot: Int): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         try {
-            val failure = when (familyNow()) {
+            val failure = when (activeFamily()) {
                 SourceKind.SHANNON -> {
                     com.efira.app.modem.sec.ShannonNv.of(context).reattach(slot, SimSlots.home(context, slot))
                     null
                 }
                 SourceKind.MEDIATEK -> mediatek.reattach(slot)
-                else -> qualcomm.reattach(slot)
+                else -> qc.reattach(slot)
             }
             live.value?.addNote(System.currentTimeMillis(), slot, "PS re-attach" + (failure?.let { " — $it" } ?: ""))
             failure
@@ -1367,7 +1401,7 @@ class ModemMonitor(
      */
     suspend fun nrCycle(slot: Int): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         try {
-            val failure = qualcomm.nrCycle(slot)
+            val failure = qc.nrCycle(slot)
             live.value?.addNote(System.currentTimeMillis(), slot, "NR off and on" + (failure?.let { " — $it" } ?: ""))
             failure
         } catch (failure: Exception) {
@@ -1755,54 +1789,64 @@ class ModemMonitor(
             }
             return@withContext com.efira.app.modem.qc.ModemDetails(null, null, sim, System.currentTimeMillis())
         }
-        val base = journaled("Modem details read", slot) { qualcomm.details(slot) }
+        val base = journaled("Modem details read", slot) { qc.details(slot) }
         // Transmit limits (kernel thermal + QMI SAR) and the modem's policy (EFS).
         val limits = runCatching {
-            com.efira.app.modem.qc.TxLimits.parse(com.efira.app.modem.qc.RootShell.run(com.efira.app.modem.qc.TxLimits.SCRIPT)?.out.orEmpty(), qualcomm.sarState())
+            val thermal = if (remoteQualcommActive) "" else com.efira.app.modem.qc.RootShell.run(com.efira.app.modem.qc.TxLimits.SCRIPT)?.out.orEmpty()
+            com.efira.app.modem.qc.TxLimits.parse(thermal, qc.sarState())
         }.getOrNull()
         val policy = runCatching {
-            fun text(path: String) = qualcomm.efsRead(path, 32_768)?.toString(Charsets.UTF_8)
+            fun text(path: String) = qc.efsRead(path, 32_768)?.toString(Charsets.UTF_8)
             com.efira.app.modem.qc.ModemPolicy.of(
-                limited = qualcomm.efsRead(com.efira.app.modem.qc.ModemPolicy.LIMITED_BANDS, 8_192),
-                currentMcc = qualcomm.efsRead(com.efira.app.modem.qc.ModemPolicy.CURRENT_MCC, 16),
+                limited = qc.efsRead(com.efira.app.modem.qc.ModemPolicy.LIMITED_BANDS, 8_192),
+                currentMcc = qc.efsRead(com.efira.app.modem.qc.ModemPolicy.CURRENT_MCC, 16),
                 lteFeatures = text(com.efira.app.modem.qc.ModemPolicy.LTE_FEATURES),
                 rules = com.efira.app.modem.qc.ModemPolicy.RULE_FILES.associateWith { runCatching { text(it) }.getOrNull() },
-                hardwareLte = qualcomm.hardwareBands["lte"].orEmpty().toSet(),
-                hardwareNr = qualcomm.hardwareBands["nr"].orEmpty().toSet(),
+                hardwareLte = qc.hardwareBands["lte"].orEmpty().toSet(),
+                hardwareNr = qc.hardwareBands["nr"].orEmpty().toSet(),
                 serving = base.sim?.home?.let { "${it.mcc}-${it.mnc}" },
             )
         }.getOrNull()
-        val license = runCatching { qualcomm.diagLicense() }.getOrNull()
-        val frontEnd = runCatching { qualcomm.rfFrontEnd() }.getOrNull()
+        val license = runCatching { qc.diagLicense() }.getOrNull()
+        val frontEnd = runCatching { qc.rfFrontEnd() }.getOrNull()
         com.efira.app.modem.qc.ModemDetails(base.dms, base.ims, base.sim, base.at, license, limits, policy, frontEnd)
     }
 
     /** The modem's capability settings files, decoded (root, Qualcomm; read-only). */
-    suspend fun efsDecoded(): List<com.efira.app.modem.qc.EfsMisc.Item> = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS settings read") { qualcomm.efsDecoded() } }
+    suspend fun efsDecoded(): List<com.efira.app.modem.qc.EfsMisc.Item> = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS settings read") { qc.efsDecoded() } }
 
     /** Lists a directory of the modem's file system (root, Qualcomm; read-only). */
-    suspend fun efsList(path: String): com.efira.app.modem.qc.EfsListing = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS list of $path") { qualcomm.efsListing(path) } }
+    suspend fun efsList(path: String): com.efira.app.modem.qc.EfsListing = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS list of $path") { qc.efsListing(path) } }
 
     /** Reads up to [max] bytes of a modem file, null if absent (root, Qualcomm); [listed]: its listed size. */
     suspend fun efsRead(path: String, max: Int = 65_536, listed: Int? = null): ByteArray? =
-        kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS read of $path") { qualcomm.efsRead(path, max, listed) } }
+        kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS read of $path") { qc.efsRead(path, max, listed) } }
 
     /** Stat of a modem file system path; null when nothing is there. */
-    suspend fun efsStat(path: String): com.efira.app.modem.qc.EfsStat? = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS stat of $path") { qualcomm.efsStat(path) } }
+    suspend fun efsStat(path: String): com.efira.app.modem.qc.EfsStat? = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("EFS stat of $path") { qc.efsStat(path) } }
 
     /** Editor backend (root, Qualcomm): writes anywhere with the helper's flag; originals kept for undo (EfsEdits). */
     private val efsStore = object : com.efira.app.modem.qc.EfsStore {
-        override fun list(path: String) = qualcomm.efsListing(path)
-        override fun stat(path: String) = qualcomm.efsStat(path)
-        override fun read(path: String, max: Int, listed: Int?) = qualcomm.efsRead(path, max, listed)
-        override fun write(path: String, content: ByteArray, item: Boolean) = qualcomm.efsWrite(path, content, item, wide = true)
-        override fun delete(path: String, directory: Boolean) = qualcomm.efsDelete(path, wide = true, directory = directory)
-        override fun mkdir(path: String) = qualcomm.efsMkdir(path)
-        override fun chmod(path: String, mode: Int) = qualcomm.efsChmod(path, mode)
-        override fun nvRead(item: Int, slot: Int) = qualcomm.nvItemRead(item, slot)
-        override fun nvWrite(item: Int, slot: Int, content: ByteArray) = qualcomm.nvItemWrite(item, slot, content)
+        override fun list(path: String) = qc.efsListing(path)
+        override fun stat(path: String) = qc.efsStat(path)
+        override fun read(path: String, max: Int, listed: Int?) = qc.efsRead(path, max, listed)
+        override fun write(path: String, content: ByteArray, item: Boolean) = qc.efsWrite(path, content, item, wide = true)
+        override fun delete(path: String, directory: Boolean) = qc.efsDelete(path, wide = true, directory = directory)
+        override fun mkdir(path: String) = qc.efsMkdir(path)
+        override fun chmod(path: String, mode: Int) = qc.efsChmod(path, mode)
+        override fun nvRead(item: Int, slot: Int) = qc.nvItemRead(item, slot)
+        override fun nvWrite(item: Int, slot: Int, content: ByteArray) = qc.nvItemWrite(item, slot, content)
     }
-    private val efsEdits = com.efira.app.modem.qc.EfsEdits(File(context.filesDir, "modem/efs_edits"), efsStore)
+    private val localEfsEdits = com.efira.app.modem.qc.EfsEdits(File(context.filesDir, "modem/efs_edits"), efsStore)
+    private val remoteEfsEdits = java.util.concurrent.ConcurrentHashMap<String, com.efira.app.modem.qc.EfsEdits>()
+    private val efsEdits: com.efira.app.modem.qc.EfsEdits
+        get() {
+            val id = settings.activeRemoteDeviceId.value?.takeIf { it.isNotEmpty() } ?: return localEfsEdits
+            val safe = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            return remoteEfsEdits.getOrPut(safe) {
+                com.efira.app.modem.qc.EfsEdits(File(context.filesDir, "modem/remote_$safe/efs_edits"), efsStore)
+            }
+        }
 
     /** Zips a modem directory tree to [out] (read-only); [progress]: files so far. */
     suspend fun efsZip(path: String, out: java.io.OutputStream, progress: (Int) -> Unit): com.efira.app.modem.qc.EfsExport.Saved =
@@ -1817,7 +1861,7 @@ class ModemMonitor(
         try {
             journaled("EFS: $what") { block() }
         } finally {
-            efsSync = runCatching { qualcomm.efsCommit() }.getOrNull()
+            efsSync = runCatching { qc.efsCommit() }.getOrNull()
             live.value?.addNote(System.currentTimeMillis(), 0, "EFS: $what")
         }
     }
@@ -1838,7 +1882,7 @@ class ModemMonitor(
     suspend fun efsChmod(path: String, mode: Int) = efsEdit("$path permissions " + mode.toString(8).padStart(4, '0')) { efsEdits.chmod(path, mode) }
 
     /** Modem file system space; null where the modem doesn't tell (read-only). */
-    suspend fun efsSpace(): com.efira.app.modem.qc.EfsSpace? = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { qualcomm.efsSpace() }.getOrNull() }
+    suspend fun efsSpace(): com.efira.app.modem.qc.EfsSpace? = kotlinx.coroutines.withContext(Dispatchers.IO) { runCatching { qc.efsSpace() }.getOrNull() }
 
     /** Restores kept paths; null when all went, else the first failure. */
     suspend fun efsPutBack(list: List<com.efira.app.modem.qc.EfsKept>): String? = efsEdit("${list.size} put back: " + list.take(6).joinToString(", ") { it.label.substringAfterLast('/') }) { efsEdits.restore(list) }
@@ -1856,30 +1900,35 @@ class ModemMonitor(
 
     /** Whether the last edit is in flash, polling up to [waitMs] (X52: seconds for tens of kB); null if unknown. */
     suspend fun efsAwaitSync(waitMs: Long = 8_000): Boolean? = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        efsSync?.await(waitMs, pause = { kotlinx.coroutines.delay(it) }, ask = { token -> runCatching { qualcomm.efsSynced(token) }.getOrNull() })
+        efsSync?.await(waitMs, pause = { kotlinx.coroutines.delay(it) }, ask = { token -> runCatching { qc.efsSynced(token) }.getOrNull() })
     }
 
     /** A SIM's numbered NV item (root, Qualcomm; read-only). */
-    suspend fun nvItemRead(item: Int, slot: Int): com.efira.app.modem.qc.NvItem = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("NV $item read", slot) { qualcomm.nvItemRead(item, slot) } }
+    suspend fun nvItemRead(item: Int, slot: Int): com.efira.app.modem.qc.NvItem = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("NV $item read", slot) { qc.nvItemRead(item, slot) } }
 
     /** Writes a numbered NV item through the editor (old value kept); returns the modem's status, 0 = taken. */
     suspend fun nvItemWrite(item: Int, slot: Int, content: ByteArray): Int = efsEdit("NV $item written" + if (slot > 0) " (SIM ${slot + 1})" else "") { efsEdits.writeNv(item, slot, content) }
 
     /** Sends the service programming code (needed to write NV items); true if taken. */
-    suspend fun serviceCode(code: String): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Service programming code") { qualcomm.serviceCode(code) } }
+    suspend fun serviceCode(code: String): Boolean = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Service programming code") { qc.serviceCode(code) } }
 
     /** Sends a raw DIAG packet and returns the answer; the packet is noted in the log. */
     suspend fun diagPacket(packet: ByteArray): ByteArray = kotlinx.coroutines.withContext(Dispatchers.IO) {
         live.value?.addNote(System.currentTimeMillis(), 0, "DIAG packet sent: " + packet.take(8).joinToString("") { "%02x".format(it) } + if (packet.size > 8) "…" else "")
-        journaled("DIAG packet") { qualcomm.diagPacket(packet) }
+        journaled("DIAG packet") { qc.diagPacket(packet) }
     }
 
     /** NV items behind RadioSettings (root, Qualcomm), with the app's changes kept for undo. */
     private val radio = com.efira.app.modem.qc.RadioControl(qualcomm, File(context.filesDir, "modem")) {
         SystemSettings.Global.getInt(context.contentResolver, SystemSettings.Global.BOOT_COUNT, 0)
     }
+    private fun radioNow(): com.efira.app.modem.qc.RadioControl = if (remoteQualcommActive) {
+        com.efira.app.modem.qc.RadioControl(qc, File(context.filesDir, "modem/remote_radio")) { 0 }
+    } else {
+        radio
+    }
 
-    suspend fun radioRead(slot: Int): com.efira.app.modem.qc.RadioControl.State = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Radio settings read", slot) { radio.read(slot) } }
+    suspend fun radioRead(slot: Int): com.efira.app.modem.qc.RadioControl.State = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Radio settings read", slot) { radioNow().read(slot) } }
 
     /** Applies [switches] (radio on), then the NV items of [changes] (radio off about 2 s); noted in the log. */
     suspend fun radioApply(
@@ -1898,12 +1947,13 @@ class ModemMonitor(
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             fun failed(failure: Throwable) = com.efira.app.modem.qc.RadioControl.Applied(failure.message ?: failure.javaClass.simpleName, false)
             val hasRadio = changes.isNotEmpty() || mimoBands != null || rxMask?.first == true
-            var result = if (switches.isEmpty()) com.efira.app.modem.qc.RadioControl.Applied(null, false) else runCatching { radio.switch(slot, switches) }.getOrElse(::failed)
+            val radioCtrl = radioNow()
+            var result = if (switches.isEmpty()) com.efira.app.modem.qc.RadioControl.Applied(null, false) else runCatching { radioCtrl.switch(slot, switches) }.getOrElse(::failed)
             if (result.error == null && filter != null) {
-                result = runCatching { radio.filter(slot, filter.first, filter.second, window = category == null && !hasRadio) }.getOrElse(::failed)
+                result = runCatching { radioCtrl.filter(slot, filter.first, filter.second, window = category == null && !hasRadio) }.getOrElse(::failed)
             }
-            if (result.error == null && category != null) result = runCatching { radio.category(slot, category) }.getOrElse(::failed)
-            if (result.error == null && hasRadio) result = runCatching { radio.apply(slot, changes, mimoBands, rxMask) }.getOrElse(::failed)
+            if (result.error == null && category != null) result = runCatching { radioCtrl.category(slot, category) }.getOrElse(::failed)
+            if (result.error == null && hasRadio) result = runCatching { radioCtrl.apply(slot, changes, mimoBands, rxMask) }.getOrElse(::failed)
             val said = (switches.entries.map { "${it.key} ${if (it.value) "on" else "off"}" } + listOfNotNull(filter?.let { "lte_ca_filter " + if (it.first) "«${it.second}»" else "off" }) +
                 listOfNotNull(category?.let { "lte_ul_ca ${if (it.uplinkCa) "on" else "off"}, lte_dl_256qam ${if (it.dl256) "on" else "off"}" }) +
                 listOfNotNull(mimoBands?.let { rows -> "nr_mimo_bands " + if (rows.isEmpty()) "default" else rows.joinToString(";") { "n${it.band}:${it.ul}/${it.dl}" } }) +
@@ -1915,7 +1965,7 @@ class ModemMonitor(
 
     /** Puts back every radio setting the app changed. */
     suspend fun radioUndo(slot: Int): com.efira.app.modem.qc.RadioControl.Applied = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val result = runCatching { radio.undo(slot) }.getOrElse { com.efira.app.modem.qc.RadioControl.Applied(it.message ?: it.javaClass.simpleName, false) }
+        val result = runCatching { radioNow().undo(slot) }.getOrElse { com.efira.app.modem.qc.RadioControl.Applied(it.message ?: it.javaClass.simpleName, false) }
         live.value?.addNote(System.currentTimeMillis(), slot, "Radio settings put back" + ((result.error ?: result.note)?.let { " — $it" } ?: ""))
         result
     }
@@ -1924,7 +1974,7 @@ class ModemMonitor(
     suspend fun networkScan(slot: Int, onProgress: (Int) -> Unit): com.efira.app.modem.qc.NetworkScanResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         // Without root: Android's own scan via Shizuku, which also gives each network's cells.
         if (throughShell) return@withContext shellScan(slot, onProgress)
-        val family = familyNow()
+        val family = activeFamily()
         if (family == SourceKind.MEDIATEK) throw java.io.IOException("MediaTek: the network scan is not available yet")
         if (family == SourceKind.UNISOC) return@withContext shellScan(slot, onProgress)
         // Shannon scans over its AT channel with one answer at the end, so count seconds here.
@@ -1942,11 +1992,11 @@ class ModemMonitor(
                 ticking.cancel()
             }
         }
-        qualcomm.scanStart(slot, 0x07)
+        qc.scanStart(slot, 0x07)
         try {
             while (true) {
                 kotlinx.coroutines.delay(1_500)
-                val (state, seconds, result) = qualcomm.scanPoll()
+                val (state, seconds, result) = qc.scanPoll()
                 when (state) {
                     "running" -> onProgress(seconds)
                     "done" -> return@withContext result ?: throw java.io.IOException("the scan came back empty")
@@ -1957,7 +2007,7 @@ class ModemMonitor(
             @Suppress("UNREACHABLE_CODE")
             throw IllegalStateException()
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
-            qualcomm.scanCancel()
+            qc.scanCancel()
             throw cancelled
         }
     }
@@ -2006,12 +2056,21 @@ class ModemMonitor(
         return result
     }
 
-    private val efsSnapshots = com.efira.app.modem.qc.EfsSnapshots(File(context.filesDir, "modem/efs_snapshots"))
+    private val localEfsSnapshots = com.efira.app.modem.qc.EfsSnapshots(File(context.filesDir, "modem/efs_snapshots"))
+    private val remoteEfsSnapshots = java.util.concurrent.ConcurrentHashMap<String, com.efira.app.modem.qc.EfsSnapshots>()
+    private val efsSnapshots: com.efira.app.modem.qc.EfsSnapshots
+        get() {
+            val id = settings.activeRemoteDeviceId.value?.takeIf { it.isNotEmpty() } ?: return localEfsSnapshots
+            val safe = id.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            return remoteEfsSnapshots.getOrPut(safe) {
+                com.efira.app.modem.qc.EfsSnapshots(File(context.filesDir, "modem/remote_$safe/efs_snapshots"))
+            }
+        }
 
     private val efsReader = object : com.efira.app.modem.qc.EfsSnapshots.Reader {
-        override fun list(path: String) = qualcomm.efsList(path)
-        override fun read(path: String) = qualcomm.efsRead(path)
-        override fun read(path: String, listed: com.efira.app.modem.qc.EfsEntry) = qualcomm.efsRead(path, com.efira.app.modem.qc.EfsSnapshots.MAX_READ, listed.size)
+        override fun list(path: String) = qc.efsList(path)
+        override fun read(path: String) = qc.efsRead(path)
+        override fun read(path: String, listed: com.efira.app.modem.qc.EfsEntry) = qc.efsRead(path, com.efira.app.modem.qc.EfsSnapshots.MAX_READ, listed.size)
     }
 
     fun efsSnapshotList(): List<com.efira.app.modem.qc.EfsSnapshotInfo> = efsSnapshots.list()
@@ -2057,35 +2116,35 @@ class ModemMonitor(
         if (chosen.isEmpty()) return@withContext null
         var failure: String? = null
         try {
-            qualcomm.modemMode(lowPower = true)
+            qc.modemMode(lowPower = true)
             Thread.sleep(1_200)
             for (change in chosen) {
                 val old = change.before
                 try {
-                    if (old?.content == null) qualcomm.efsDelete(change.path) else qualcomm.efsWrite(change.path, old.content, item = old.type == 15)
+                    if (old?.content == null) qc.efsDelete(change.path) else qc.efsWrite(change.path, old.content, item = old.type == 15)
                 } catch (error: Exception) {
                     failure = failure ?: "${change.path}: ${error.message ?: error.javaClass.simpleName}"
                 }
             }
-            qualcomm.efsCommit()
+            qc.efsCommit()
         } catch (error: Exception) {
             failure = failure ?: (error.message ?: error.javaClass.simpleName)
         } finally {
-            runCatching { qualcomm.modemMode(lowPower = false) }.onFailure { failure = failure ?: (it.message ?: "online failed") }
+            runCatching { qc.modemMode(lowPower = false) }.onFailure { failure = failure ?: (it.message ?: "online failed") }
         }
         live.value?.addNote(System.currentTimeMillis(), 0, "EFS restored from a snapshot: " + chosen.joinToString(", ") { it.path.substringAfterLast('/') } + (failure?.let { " — $it" } ?: ""))
         failure
     }
 
     /** LTE cells in the modem's acquisition database for a SIM, newest first (root, Qualcomm). */
-    suspend fun knownCells(slot: Int): List<com.efira.app.modem.qc.KnownCell> = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Known cells read", slot) { qualcomm.knownCells(slot) } }
+    suspend fun knownCells(slot: Int): List<com.efira.app.modem.qc.KnownCell> = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("Known cells read", slot) { qc.knownCells(slot) } }
 
     /** Carrier configurations (MBN) loaded and in use per SIM (root, Qualcomm). */
-    suspend fun mbnRead(): com.efira.app.modem.qc.MbnState = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("MBN read") { qualcomm.mbnRead() } }
+    suspend fun mbnRead(): com.efira.app.modem.qc.MbnState = kotlinx.coroutines.withContext(Dispatchers.IO) { journaled("MBN read") { qc.mbnRead() } }
 
     /** Selects a SIM's carrier configuration (the modem restarts); null on success, else the error. */
     suspend fun mbnSelect(slot: Int, id: String, name: String?): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
-        val failure = runCatching { qualcomm.mbnSelect(slot, id) }.getOrElse { it.message ?: it.javaClass.simpleName }
+        val failure = runCatching { qc.mbnSelect(slot, id) }.getOrElse { it.message ?: it.javaClass.simpleName }
         if (failure == null) modemRestarting()
         live.value?.addNote(System.currentTimeMillis(), slot, "MBN ${name ?: id}" + (failure?.let { " — $it" } ?: ""))
         failure
@@ -2099,7 +2158,7 @@ class ModemMonitor(
      * without service on both SIMs) shown in [restart]. Null on success, else the error.
      */
     private suspend fun lteChannelOnRestart(slot: Int, channels: List<Int>): String? =
-        qualcomm.lteChannelItem(slot, channels) ?: modemStartFor(slot, "the channel lock")
+        qc.lteChannelItem(slot, channels) ?: modemStartFor(slot, "the channel lock")
 
     /**
      * The GSM and 3G locks, blocked GSM cells and blocked LTE channels of a Qualcomm modem, which are no QMI preference:
@@ -2108,17 +2167,17 @@ class ModemMonitor(
      */
     private suspend fun qualcommOlder(slot: Int, command: ForcingCommand?): String? {
         suspend fun wcdma(channel: Int?, stay: Boolean): String? {
-            val now = runCatching { qualcomm.olderHeld(slot) }.getOrNull()
+            val now = runCatching { qc.olderHeld(slot) }.getOrNull()
             if (now != null && now.wcdma == channel && (now.stay == true) == stay) return null
-            return qualcomm.wcdmaItem(slot, channel, stay) ?: modemStartFor(slot, "the 3G lock")
+            return qc.wcdmaItem(slot, channel, stay) ?: modemStartFor(slot, "the 3G lock")
         }
-        suspend fun lte(channels: List<Int>): String? = when (qualcomm.lteBlocked(slot)?.toSet()) {
+        suspend fun lte(channels: List<Int>): String? = when (qc.lteBlocked(slot)?.toSet()) {
             null -> "this modem has no list of LTE channels to avoid"
             channels.toSet() -> null
-            else -> qualcomm.lteBlockItem(slot, channels) ?: modemStartFor(slot, "the list of LTE channels")
+            else -> qc.lteBlockItem(slot, channels) ?: modemStartFor(slot, "the list of LTE channels")
         }
         suspend fun gsm(channels: List<Int>): String? {
-            val done = qualcomm.gsmLock(slot, channels)
+            val done = qc.gsmLock(slot, channels)
             return done.error ?: if (done.read) null else modemStartFor(slot, "the GSM lock")
         }
         return when (command) {
@@ -2128,11 +2187,11 @@ class ModemMonitor(
                 else -> "this modem has no ${command.rat.label} lock of this kind"
             }
             is ForcingCommand.ReleaseCellOf -> if (command.rat == Rat.GSM) gsm(emptyList()) else wcdma(null, false)
-            is ForcingCommand.BlockGsm -> qualcomm.blockGsm(slot, command.cells)
+            is ForcingCommand.BlockGsm -> qc.blockGsm(slot, command.cells)
             is ForcingCommand.BlockLte -> lte(command.channels)
             is ForcingCommand.ClearAll -> listOfNotNull(
                 if (command.state.lteBlocked.isNullOrEmpty()) null else lte(emptyList()),
-                if (command.state.gsmBlocked.isNullOrEmpty()) null else qualcomm.blockGsm(slot, emptyList()),
+                if (command.state.gsmBlocked.isNullOrEmpty()) null else qc.blockGsm(slot, emptyList()),
                 if (command.state.gsmCells.isNullOrEmpty()) null else gsm(emptyList()),
                 if (command.state.wcdmaCells.isNullOrEmpty() && command.state.wcdmaStay != true) null else wcdma(null, false),
             ).joinToString("; ").ifEmpty { null }
@@ -2190,7 +2249,11 @@ class ModemMonitor(
 
     /** [restartBlock] for the way the modem restarts now, read when needed; null where it isn't over DIAG. */
     private fun restartRefusal(): String? {
-        val overDiag = !(throughShell || menuless.value) && familyNow() == SourceKind.QUALCOMM
+        if (remoteQualcommActive) {
+            restartBlockState.value = null
+            return null
+        }
+        val overDiag = !(throughShell || menuless.value) && activeFamily() == SourceKind.QUALCOMM
         // Asking `su` before the user granted root would raise the root manager's prompt.
         if (!overDiag || com.efira.app.modem.qc.RootShell.access.value != com.efira.app.modem.qc.RootAccess.GRANTED) {
             restartBlockState.value = null
@@ -2229,8 +2292,8 @@ class ModemMonitor(
     ): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         var platform: String? = null
-        val family = familyNow()
-        val failure = if (throughShell || menulessNow()) {
+        val family = activeFamily()
+        val failure = if (throughShell || (!remoteQualcommActive && menulessNow())) {
             // Telephony's modem reboot via Shizuku (else the SIM's radio off and on), or via root's shell user without
             // the menu.
             shellForcing.restartModem(slot).also { if (it == null) modemRestarting() }
@@ -2252,7 +2315,7 @@ class ModemMonitor(
             shellForcing.restartModem(slot).also { if (it == null) modemRestarting() }
         } else {
             restartRefusal() ?: runCatching {
-                qualcomm.restartModem { stage ->
+                qc.restartModem { stage ->
                     // The modem answers again; its radio is still to be turned off and on.
                     if (stage == com.efira.app.modem.qc.QualcommSource.RestartStage.REATTACHING) modemStarts.update { it + 1 }
                     onStage(stage)
@@ -2272,12 +2335,12 @@ class ModemMonitor(
     /** Cycles the radio through low power / flight mode and back online; null on success, else the error. */
     suspend fun cycleRadio(slot: Int = 0): String? = kotlinx.coroutines.withContext(Dispatchers.IO) {
         val failure = runCatching {
-            when (familyNow()) {
+            when (activeFamily()) {
                 SourceKind.SHANNON -> {
                     shannonForcing.cycleRadio(slot)
                     null
                 }
-                SourceKind.QUALCOMM -> qualcomm.cycleRadio()
+                SourceKind.QUALCOMM -> qc.cycleRadio()
                 else -> NOT_ON_THIS_MODEM
             }
         }.getOrElse { it.message ?: it.javaClass.simpleName }
@@ -2301,7 +2364,7 @@ class ModemMonitor(
     /** Flushes pending EFS writes to flash and waits for completion. */
     suspend fun flushEfs(): com.efira.app.modem.qc.QualcommSource.EfsFlushResult = kotlinx.coroutines.withContext(Dispatchers.IO) {
         if (familyNow() != SourceKind.QUALCOMM) throw java.io.IOException(NOT_ON_THIS_MODEM)
-        val result = qualcomm.flushEfs()
+        val result = qc.flushEfs()
         val detail = when {
             result.alreadyClean -> "already clean"
             result.synced == true -> "done (${result.elapsedMs} ms)"
@@ -2313,10 +2376,10 @@ class ModemMonitor(
     }
 
     /** Why diagnostics aren't read while root reading is on; null while they are. */
-    val diagProblem: String? get() = qualcomm.diagProblem
+    val diagProblem: String? get() = qcOrNull?.diagProblem
 
     /** SIMs whose carriers are not coming though diagnostics are read, by slot. */
-    val carrierGaps: StateFlow<Map<Int, com.efira.app.modem.qc.CarrierGap>> get() = qualcomm.carrierGaps
+    val carrierGaps: StateFlow<Map<Int, com.efira.app.modem.qc.CarrierGap>> get() = qcOrNull?.carrierGaps ?: qualcomm.carrierGaps
 
     /** Newest raw log payloads of the diagnostics helper ([QualcommSource.diagRaws]). */
     fun diagRaws(): String? = when {

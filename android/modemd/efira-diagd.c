@@ -54,6 +54,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/time.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 
@@ -1263,9 +1264,30 @@ static int say_subscribe(int fd, const char *line) {
     return say(fd, subscribe_again() ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"the subscription was refused\"}\n");
 }
 
+#ifdef EFIRA_WITH_QMI
+extern void efira_qmi_init(void);
+extern int efira_qmi_available(void);
+extern char *efira_qmi_answer(const char *line, size_t *out_len);
+extern void efira_qmi_turn(void);
+extern void efira_qmi_shutdown(void);
+static int qmi_ready;
+
+static int say_qmi(int fd, const char *line) {
+    size_t len = 0;
+    char *reply = efira_qmi_answer(line, &len);
+    if (!reply) return say(fd, "{\"ok\":false,\"error\":\"out of memory\"}\n");
+    int r = write_all(fd, reply, len);
+    free(reply);
+    return r;
+}
+#endif
+
 /* Commands that count as the app being alive, tried in this order: a command is matched by its quoted name anywhere
  * in the line, so the order decides for a line with two. */
 static const struct { const char *name; int (*answer)(int fd, const char *line); } COMMANDS[] = {
+#ifdef EFIRA_WITH_QMI
+    { "\"qmi\"", say_qmi }, { "\"later\"", say_qmi }, { "\"taken\"", say_qmi }, { "\"drop\"", say_qmi }, { "\"close\"", say_qmi },
+#endif
     { "\"stats\"", say_stats }, { "\"l3\"", say_l3 }, { "\"combos\"", say_combos }, { "\"efs_ls\"", write_efs_ls },
     { "\"efs_write\"", write_efs_write }, { "\"modem_mode\"", write_modem_mode }, { "\"efs_commit\"", write_efs_commit },
     { "\"efs_delete\"", write_efs_delete }, { "\"subscribe\"", say_subscribe }, { "\"modem_restart\"", say_modem_restart },
@@ -1275,6 +1297,49 @@ static const struct { const char *name; int (*answer)(int fd, const char *line);
     { "\"efs_synced\"", write_efs_synced }, { "\"efs_space\"", write_efs_space }, { "\"efs_chmod\"", write_efs_chmod },
     { "\"diag\"", write_stream },
 };
+
+static char host_info_json[384];
+
+/* Sanitizes a string for embedding inside JSON quotes. */
+static void json_safe(char *dst, size_t cap, const char *src) {
+    size_t j = 0;
+    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\' || c < 0x20) continue;
+        dst[j++] = (char)c;
+    }
+    dst[j] = 0;
+}
+
+/* Reads remote device kernel, arch, hostname, and /proc/cpuinfo Hardware once at startup for -tcp mode. */
+static void init_host_info(void) {
+    struct utsname u;
+    char host[64] = "", kernel[128] = "", hw[128] = "";
+    if (uname(&u) == 0) {
+        json_safe(host, sizeof host, u.nodename);
+        char kbuf[160];
+        snprintf(kbuf, sizeof kbuf, "%s %s", u.release, u.machine);
+        json_safe(kernel, sizeof kernel, kbuf);
+    }
+    FILE *f = fopen("/proc/cpuinfo", "r");
+    if (f) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "Hardware", 8)) {
+                char *colon = strchr(line, ':');
+                if (colon) {
+                    colon++;
+                    while (*colon == ' ' || *colon == '\t') colon++;
+                    json_safe(hw, sizeof hw, colon);
+                    break;
+                }
+            }
+        }
+        fclose(f);
+    }
+    snprintf(host_info_json, sizeof host_info_json,
+             ",\"host\":\"%s\",\"kernel\":\"%s\",\"hardware\":\"%s\"", host, kernel, hw);
+}
 
 /* Answers one line from the app. Below 0: the answer could not be written and the connection is finished. "stop" and
  * a non-command line (answered with the version) do not count as the app being alive. */
@@ -1288,24 +1353,41 @@ static int answer(int fd, const char *line, long *last_request) {
         say(fd, "{\"ok\":true,\"stopping\":true}\n");
         ending = 1;
     } else {
-        say(fd, "{\"ok\":true,\"version\":\"" HELPER_VERSION "\"}\n");
+        char reply[512];
+#ifdef EFIRA_WITH_QMI
+        snprintf(reply, sizeof reply, "{\"ok\":true,\"version\":\"" HELPER_VERSION "\",\"qmi\":%s%s}\n",
+                 qmi_ready ? "true" : "false", host_info_json);
+#else
+        snprintf(reply, sizeof reply, "{\"ok\":true,\"version\":\"" HELPER_VERSION "\"%s}\n", host_info_json);
+#endif
+        say(fd, reply);
     }
     return 0;
 }
 
-/* The app's connection (one at a time) and the partial line read so far. The line buffer starts small and grows to
- * REQUEST_MAX for the one long request: a file piece to write, in hex. */
-struct client { int fd; size_t held, room; char *text; };
+/* The app's connection(s) and the partial line read so far. Local Unix mode keeps one connection (new replaces old);
+ * TCP mode keeps up to TCP_CLIENTS concurrent connections so QMI and DIAG links can stay open side by side. */
+struct client { int fd; size_t held, room; char *text; long since; };
 #define REQUEST_FIRST 512
 #define REQUEST_MAX (64 * 1024)
+#define TCP_CLIENTS 6
 
-/* Accepts the waiting connection (Unix SO_PEERCRED or TCP); it replaces the previous one. */
-static void client_accept(struct client *c, int listener, long app_uid, int tcp) {
+static void client_accept(struct client *clients, int max_clients, int listener, long app_uid, int tcp) {
     int fd = tcp ? helper_accept_tcp(listener) : helper_accept(listener, app_uid);
     if (fd < 0) return;
-    if (c->fd >= 0) close(c->fd);
-    c->fd = fd;
-    c->held = 0;
+    int pick = 0;
+    if (tcp) {
+        pick = -1;
+        for (int i = 0; i < max_clients; i++) if (clients[i].fd < 0) { pick = i; break; }
+        if (pick < 0) {
+            pick = 0;
+            for (int i = 1; i < max_clients; i++) if (clients[i].since < clients[pick].since) pick = i;
+        }
+    }
+    if (clients[pick].fd >= 0) close(clients[pick].fd);
+    clients[pick].fd = fd;
+    clients[pick].held = 0;
+    clients[pick].since = now_ms();
 }
 
 static void client_drop(struct client *c) {
@@ -1467,7 +1549,16 @@ int main(int argc, char **argv) {
         else fprintf(stderr, "cannot listen as @%s: %s\n", socket_name, strerror(errno));
         return 1;
     }
-    if (tcp) fprintf(stderr, "efira-diagd %s listening on TCP %s\n", HELPER_VERSION, tcp);
+    if (tcp) {
+        init_host_info();
+#ifdef EFIRA_WITH_QMI
+        efira_qmi_init();
+        qmi_ready = efira_qmi_available();
+        fprintf(stderr, "efira-diagd %s listening on TCP %s (QMI: %s)\n", HELPER_VERSION, tcp, qmi_ready ? "on" : "unavailable");
+#else
+        fprintf(stderr, "efira-diagd %s listening on TCP %s\n", HELPER_VERSION, tcp);
+#endif
+    }
     /* No DCI client, or an external modem: the helper's own memory-device session; where none can be had but the
      * modem's DIAG service is on QRTR, commands alone, no logs. On phones with userspace IMS (secims), keep running for
      * SIP capture even when no DIAG or QRTR path is open yet. */
@@ -1501,13 +1592,20 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&lock);
     if (!heard_ms) heard_ms = last_request;
     pthread_mutex_unlock(&lock);
-    struct client app = { .fd = -1 };
+    const int max_clients = tcp ? TCP_CLIENTS : 1;
+    struct client apps[TCP_CLIENTS];
+    for (int i = 0; i < TCP_CLIENTS; i++) apps[i] = (struct client){ .fd = -1 };
     for (;;) {
         /* Until told to exit, or (in local Unix mode) the app has been silent too long. */
         if (ending || (!tcp && now_ms() - last_request >= WATCHDOG_MS)) break;
-        /* poll() skips a descriptor of -1, so the app's slot stays in the list while nobody is connected. */
-        struct pollfd wait[] = { { .fd = listener, .events = POLLIN }, { .fd = app.fd, .events = POLLIN } };
-        if (poll(wait, 2, TURN_MS) < 0 && errno != EINTR) break;
+        /* poll() skips a descriptor of -1, so free client slots stay in the list. */
+        struct pollfd wait[1 + TCP_CLIENTS];
+        wait[0] = (struct pollfd){ .fd = listener, .events = POLLIN };
+        for (int i = 0; i < max_clients; i++) wait[1 + i] = (struct pollfd){ .fd = apps[i].fd, .events = POLLIN };
+        if (poll(wait, (nfds_t)(1 + max_clients), TURN_MS) < 0 && errno != EINTR) break;
+#ifdef EFIRA_WITH_QMI
+        if (tcp) efira_qmi_turn();
+#endif
         if (md_only) session_refused();    /* the only session could not be had: commands alone, over QRTR */
         if (md_want >= 0) {                /* the MD child ended, was refused or lost its session */
             pthread_mutex_lock(&lock);
@@ -1528,10 +1626,15 @@ int main(int argc, char **argv) {
         if (!probe_ms && now_ms() - started >= PROBE_AFTER_MS) modem_probe();
         stream_idle(now_ms());
         stream_tick(now_ms());
-        if (wait[0].revents & POLLIN) client_accept(&app, listener, app_uid, tcp != NULL);
-        if (app.fd >= 0 && (wait[1].revents & (POLLIN | POLLHUP | POLLERR))) client_read(&app, &last_request);
+        if (wait[0].revents & POLLIN) client_accept(apps, max_clients, listener, app_uid, tcp != NULL);
+        for (int i = 0; i < max_clients; i++) {
+            if (apps[i].fd >= 0 && (wait[1 + i].revents & (POLLIN | POLLHUP | POLLERR))) client_read(&apps[i], &last_request);
+        }
     }
 
+#ifdef EFIRA_WITH_QMI
+    if (tcp) efira_qmi_shutdown();
+#endif
     sip_cap_stop();
     second_tell(SIGTERM);
     md_finish();   /* modem back to USB mode; first, so the stream going off sends its child no masks */
@@ -1539,7 +1642,7 @@ int main(int argc, char **argv) {
     stream_set(0);
     if (qrtr.on) qrtr_lost();
     else if (!md_only && !sip_only) diag_stop();
-    if (app.fd >= 0) close(app.fd);
+    for (int i = 0; i < max_clients; i++) if (apps[i].fd >= 0) close(apps[i].fd);
     close(listener);
     return 0;
 }

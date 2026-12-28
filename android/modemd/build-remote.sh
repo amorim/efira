@@ -15,9 +15,9 @@ mkdir -p "$out"
 built=0
 
 if command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
-  arm-linux-gnueabi-gcc -O2 -D_GNU_SOURCE -DEFIRA_NO_LIBDIAG -static \
+  arm-linux-gnueabi-gcc -O2 -D_GNU_SOURCE -DEFIRA_NO_LIBDIAG -DEFIRA_WITH_QMI -DEFIRA_QMI_EMBED -static \
     -Wall -Wextra -Wno-format-truncation \
-    -o "$out/efira-diagd-linux-armv7" "$here/efira-diagd.c" -lm -lpthread
+    -o "$out/efira-diagd-linux-armv7" "$here/efira-diagd.c" "$here/efira-qmid.c" -lm -lpthread
   if command -v arm-linux-gnueabi-strip >/dev/null 2>&1; then
     arm-linux-gnueabi-strip "$out/efira-diagd-linux-armv7"
   fi
@@ -26,9 +26,9 @@ if command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
 fi
 
 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
-  aarch64-linux-gnu-gcc -O2 -D_GNU_SOURCE -DEFIRA_NO_LIBDIAG -static \
+  aarch64-linux-gnu-gcc -O2 -D_GNU_SOURCE -DEFIRA_NO_LIBDIAG -DEFIRA_WITH_QMI -DEFIRA_QMI_EMBED -static \
     -Wall -Wextra -Wno-format-truncation \
-    -o "$out/efira-diagd-linux-arm64" "$here/efira-diagd.c" -lm -lpthread
+    -o "$out/efira-diagd-linux-arm64" "$here/efira-diagd.c" "$here/efira-qmid.c" -lm -lpthread
   if command -v aarch64-linux-gnu-strip >/dev/null 2>&1; then
     aarch64-linux-gnu-strip "$out/efira-diagd-linux-arm64"
   fi

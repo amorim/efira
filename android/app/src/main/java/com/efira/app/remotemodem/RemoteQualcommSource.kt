@@ -1,5 +1,6 @@
 package com.efira.app.remotemodem
 
+import android.content.Context
 import com.efira.app.modem.LteCellId
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.RadioSnapshot
@@ -16,6 +17,7 @@ import com.efira.app.modem.qc.IphoneTrace
 import com.efira.app.modem.qc.L3
 import com.efira.app.modem.qc.L3Stream
 import com.efira.app.modem.qc.QcLogRaw
+import com.efira.app.modem.qc.QualcommSource
 import com.efira.app.modem.qc.RawStream
 import com.efira.app.modem.qc.SignallingDrain
 import com.efira.app.modem.qc.hexToBytes
@@ -32,17 +34,18 @@ import org.json.JSONObject
 import java.io.IOException
 
 /**
- * Remote Qualcomm diagnostic source over TCP, talking to `efira-diagd -tcp <port>` running on a rooted Qualcomm
- * hotspot, router, or phone.
+ * Remote Qualcomm source over TCP, talking to `efira-diagd -tcp <port>` running on a rooted Qualcomm hotspot, router,
+ * or phone.
  *
- * Because `efira-diagd` decodes physical-layer DIAG logs on the remote device and only sends compact JSON summaries
- * (plus on-demand L3 signalling, combos, and optional raw DIAG), wireless bandwidth stays around a few KB/s.
+ * When the remote helper advertises embedded QMI support (`"qmi":true` in its handshake), this drives a full
+ * [QualcommSource] over two TCP links (QMI + DIAG) to the same port — providing full Live Data, Map, Info (DMS, SIM,
+ * IMS, CA, MBN, EFS, NV), and Forcing (RAT/band/cell/PLMN locks, scans).
  *
- * Cell identities (PLMN, TAC, Cell ID, bandwidth) are learned directly from the remote modem's DIAG logs:
- * `0xB0C2` (LTE RRC Serving Cell Info), `0xB0C0` + `0xB0C1` (LTE SIB1 + MIB), and `0xB821` (NR SIB1). The phone's
- * own cellular telephony is never mixed in.
+ * On DIAG-only helpers without QMI (`"qmi":false`), it falls back to DIAG-only telemetry (`stats`, `l3`, `combos`,
+ * `0xB0C2`) while still exposing EFS/NV/DIAG commands through [activeSource].
  */
 class RemoteQualcommSource internal constructor(
+    private val context: Context? = null,
     private val rawDiag: () -> Int = { 0 },
     private val decoder: () -> MessageDecoder? = { null },
     private val linkFactory: (String, Int) -> HelperLink = { host, port -> TcpHelperLink(host, port) },
@@ -50,26 +53,49 @@ class RemoteQualcommSource internal constructor(
     private val wallMs: () -> Long = { System.currentTimeMillis() },
 ) {
     constructor(
+        context: Context,
         rawDiag: () -> Int = { 0 },
         decoder: () -> MessageDecoder? = { null },
-    ) : this(rawDiag, decoder, { host, port -> TcpHelperLink(host, port) })
+    ) : this(context, rawDiag, decoder, { host, port -> TcpHelperLink(host, port) })
+
     private val statusState = MutableStateFlow(RemoteModemStatus())
 
-    /** Live TCP connection and helper status for Settings and the header indicator. */
+    /** Live TCP connection and helper status for Settings and the header switcher. */
     val status: StateFlow<RemoteModemStatus> get() = statusState
+
+    /** Active remote [QualcommSource] for Info, Forcing, EFS, NV, MBN, and scans; null when disconnected. */
+    @Volatile
+    var activeSource: QualcommSource? = null
+        private set
+
+    /** True when the active remote helper supports QMI in addition to DIAG. */
+    @Volatile
+    var hasQmi: Boolean = false
+        private set
 
     /** Signalling and RACH logs (wired to ModemMonitor's signal sink). */
     @Volatile
     var onLogs: ((List<QcLogRaw>) -> Unit)? = null
+        set(value) {
+            field = value
+            activeSource?.onLogs = value
+        }
 
     /** Optional raw DIAG stream chunks (wired to ModemMonitor's raw DIAG sink). */
     @Volatile
     var onDiag: ((DiagRecord) -> Unit)? = null
+        set(value) {
+            field = value
+            activeSource?.onDiag = value
+        }
 
     @Volatile
-    private var activeLink: HelperLink? = null
+    private var activeDiagLink: HelperLink? = null
 
-    // Per-session state reset on each readings() start or reconnect
+    @Volatile
+    private var activeQmiLink: HelperLink? = null
+
+    // Per-session DIAG-only fallback state
     private var signallingSince = 0L
     private var combos: ComboDrain? = null
     private var rawStream = RawStream(DiagRecord.QUALCOMM)
@@ -93,37 +119,74 @@ class RemoteQualcommSource internal constructor(
         var backoffMs = RECONNECT_MIN_MS
         try {
             while (currentCoroutineContext().isActive) {
-                val link = linkFactory(host, port)
-                activeLink = link
-                resetLinkState(link)
+                val diagLink = linkFactory(host, port)
+                val qmiLink = linkFactory(host, port)
+                activeDiagLink = diagLink
+                activeQmiLink = qmiLink
+                resetLinkState(diagLink)
                 statusState.value = RemoteModemStatus(
                     active = true,
                     connecting = true,
                     connected = false,
                     endpoint = endpoint,
                 )
+                val ctx = context
+                val qc = ctx?.let {
+                    QualcommSource(
+                        context = it,
+                        rawDiag = rawDiag,
+                        qmiLink = qmiLink,
+                        diagLink = diagLink,
+                        remote = true,
+                    ).also { src ->
+                        src.onLogs = onLogs
+                        src.onDiag = onDiag
+                    }
+                }
+                activeSource = qc
                 try {
-                    link.ensure()
+                    diagLink.ensure()
                     backoffMs = RECONNECT_MIN_MS
-                    val version = (link as? TcpHelperLink)?.remoteVersion.orEmpty()
-                    ModemJournal.add("Remote Qualcomm: connected to $endpoint" + if (version.isNotEmpty()) " ($version)" else "")
+                    val tcpDiag = diagLink as? TcpHelperLink
+                    val tcpQmi = qmiLink as? TcpHelperLink
+                    val version = tcpDiag?.remoteVersion.orEmpty()
+                    val qmiSupported = tcpDiag?.remoteHasQmi == true && qc != null
+                    hasQmi = qmiSupported
+                    val modeTag = if (qmiSupported) "QMI+DIAG" else "DIAG"
+                    ModemJournal.add(
+                        "Remote Qualcomm: connected to $endpoint ($modeTag" +
+                            (if (version.isNotEmpty()) " · $version" else "") + ")",
+                    )
                     statusState.value = RemoteModemStatus(
                         active = true,
                         connecting = false,
                         connected = true,
                         endpoint = endpoint,
-                        detail = version,
+                        detail = listOf(modeTag, version).filter { it.isNotEmpty() }.joinToString(" · "),
+                        hostName = tcpDiag?.remoteHost.orEmpty(),
+                        kernel = tcpDiag?.remoteKernel.orEmpty(),
+                        hardware = tcpDiag?.remoteHardware.orEmpty(),
                     )
                     rateAtMono = monoMs()
-                    rateBytes = (link as? TcpHelperLink)?.bytesReceived ?: 0L
+                    rateBytes = (tcpDiag?.bytesReceived ?: 0L) + (tcpQmi?.bytesReceived ?: 0L)
                     lastRateBps = 0L
 
-                    while (currentCoroutineContext().isActive) {
-                        val started = monoMs()
-                        val reading = pollRound(link, endpoint)
-                        emit(reading)
-                        val wait = (intervalMs() - (monoMs() - started)).coerceAtLeast(MIN_GAP_MS)
-                        delay(wait)
+                    if (qmiSupported && qc != null) {
+                        var rounds = 0L
+                        qc.readings(intervalMs).collect { reading ->
+                            rounds++
+                            updateQmiStatus(tcpDiag, tcpQmi, endpoint, version, rounds)
+                            emit(reading)
+                        }
+                    } else {
+                        runCatching { qmiLink.close() }
+                        while (currentCoroutineContext().isActive) {
+                            val started = monoMs()
+                            val reading = pollRound(diagLink, endpoint)
+                            emit(reading)
+                            val wait = (intervalMs() - (monoMs() - started)).coerceAtLeast(MIN_GAP_MS)
+                            delay(wait)
+                        }
                     }
                 } catch (error: Exception) {
                     if (!currentCoroutineContext().isActive) break
@@ -136,34 +199,81 @@ class RemoteQualcommSource internal constructor(
                         error = message,
                     )
                     emit(emptyReading(wallMs()))
-                    runCatching { link.close() }
-                    if (activeLink === link) activeLink = null
+                    runCatching { diagLink.close() }
+                    runCatching { qmiLink.close() }
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(RECONNECT_MAX_MS)
                 } finally {
-                    runCatching { link.close() }
-                    if (activeLink === link) activeLink = null
+                    runCatching { diagLink.close() }
+                    runCatching { qmiLink.close() }
+                    if (activeDiagLink === diagLink) activeDiagLink = null
+                    if (activeQmiLink === qmiLink) activeQmiLink = null
+                    if (activeSource === qc) activeSource = null
+                    hasQmi = false
                 }
             }
         } finally {
-            activeLink?.let { runCatching { it.close() } }
-            activeLink = null
+            activeDiagLink?.let { runCatching { it.close() } }
+            activeQmiLink?.let { runCatching { it.close() } }
+            activeDiagLink = null
+            activeQmiLink = null
+            activeSource = null
+            hasQmi = false
             statusState.value = RemoteModemStatus()
         }
     }.flowOn(Dispatchers.IO)
 
     /** Snapshot of the remote helper's `raws` for the debug archive; null when disconnected. */
-    fun raws(): String? = activeLink?.let { link ->
+    fun raws(): String? = activeSource?.diagRaws() ?: activeDiagLink?.let { link ->
         runCatching { link.request(JSONObject().put("cmd", "raws")).toString() }.getOrNull()
     }
 
     fun shutdown() {
-        val link = activeLink
-        activeLink = null
-        if (link != null) {
-            Thread { runCatching { link.close() } }.start()
+        val d = activeDiagLink
+        val q = activeQmiLink
+        activeDiagLink = null
+        activeQmiLink = null
+        activeSource = null
+        hasQmi = false
+        if (d != null || q != null) {
+            Thread {
+                runCatching { d?.close() }
+                runCatching { q?.close() }
+            }.start()
         }
         statusState.value = RemoteModemStatus()
+    }
+
+    private fun updateQmiStatus(
+        tcpDiag: TcpHelperLink?,
+        tcpQmi: TcpHelperLink?,
+        endpoint: String,
+        version: String,
+        rounds: Long,
+    ) {
+        val nowMono = monoMs()
+        val dt = nowMono - rateAtMono
+        if (dt >= RATE_WINDOW_MS) {
+            val nowBytes = (tcpDiag?.bytesReceived ?: 0L) + (tcpQmi?.bytesReceived ?: 0L)
+            lastRateBps = ((nowBytes - rateBytes).coerceAtLeast(0L) * 1000L) / dt
+            rateAtMono = nowMono
+            rateBytes = nowBytes
+        }
+        val detail = listOf("QMI+DIAG", version).filter { it.isNotEmpty() }.joinToString(" · ")
+        statusState.value = RemoteModemStatus(
+            active = true,
+            connecting = false,
+            connected = true,
+            endpoint = endpoint,
+            detail = detail,
+            rateBps = lastRateBps,
+            count = rounds,
+            countLabel = "polls",
+            error = "",
+            hostName = tcpDiag?.remoteHost.orEmpty(),
+            kernel = tcpDiag?.remoteKernel.orEmpty(),
+            hardware = tcpDiag?.remoteHardware.orEmpty(),
+        )
     }
 
     private fun resetAll() {
@@ -194,7 +304,6 @@ class RemoteQualcommSource internal constructor(
         }
         figures += sim1Reply.toString()
 
-        // Detect dual-SIM activity on the remote modem so single-SIM hotspots avoid a second stats RPC.
         if (!checkSim2) {
             val mdLogs = sim1Reply.optJSONArray("md_logs")
             val sim2MdLogs = mdLogs?.optLong(2, 0L) ?: 0L
@@ -207,10 +316,8 @@ class RemoteQualcommSource internal constructor(
             figures += sim2Reply?.takeIf { it.optBoolean("ok", true) }?.toString()
         }
 
-        // Drain L3 signalling, combos, and optional raw DIAG stream.
         val drained = drainSignalling(link, now)
 
-        // Periodically pull 0xB0C2 (LTE RRC Serving Cell Info) to learn Cell ID, TAC, PLMN, and bandwidth.
         if (roundsSinceB0c2 == 0 || roundsSinceB0c2 >= B0C2_POLL_ROUNDS || drained) {
             roundsSinceB0c2 = 1
             runCatching { pollServingCellInfo(link) }
@@ -360,6 +467,9 @@ class RemoteQualcommSource internal constructor(
             count = logs,
             countLabel = "logs",
             error = "",
+            hostName = tcpLink?.remoteHost.orEmpty(),
+            kernel = tcpLink?.remoteKernel.orEmpty(),
+            hardware = tcpLink?.remoteHardware.orEmpty(),
         )
     }
 

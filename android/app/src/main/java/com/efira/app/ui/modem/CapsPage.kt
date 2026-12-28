@@ -189,9 +189,14 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
     // rooted one then.
     val withoutRoot = source == SourceKind.MEDIATEK &&
         (logState != com.efira.app.modem.mtk.MediatekSource.LogState.Off || logHere && access != com.efira.app.modem.qc.RootAccess.GRANTED)
+    val remoteDevices by services.settings.remoteDevices.state.collectAsStateWithLifecycle()
+    val activeRemoteId by services.settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
+    val remoteStatus by modem.remoteStatus.collectAsStateWithLifecycle()
+    val activeRemote = remember(remoteDevices, activeRemoteId) { activeRemoteId?.let { id -> remoteDevices.firstOrNull { it.id == id } } }
+    val remoteQualcomm = activeRemote?.type == com.efira.app.remotemodem.RemoteDeviceType.QUALCOMM
     // Qualcomm out of Samsung's own logger: its combinations from the log, the SIM through telephony; the rest is root's.
     val samsungLog = if (modem.samsungLogHere) modem.samsungLogState.collectAsStateWithLifecycle().value else null
-    val qualcommLog = source == SourceKind.QUALCOMM && (samsungLog == com.efira.app.modem.shizuku.SamsungSilentLog.State.Reading || access != com.efira.app.modem.qc.RootAccess.GRANTED)
+    val qualcommLog = source == SourceKind.QUALCOMM && !remoteQualcomm && (samsungLog == com.efira.app.modem.shizuku.SamsungSilentLog.State.Reading || access != com.efira.app.modem.qc.RootAccess.GRANTED)
     // MediaTek: the helper's modem log and AT channel status, and the SIM cards, read by AT command (the other SIM's
     // with the channel turned to its side).
     val mediatek = source == SourceKind.MEDIATEK && !withoutRoot
@@ -338,7 +343,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         }
     }
     // Shannon files aren't per SIM, so a SIM change doesn't reread them.
-    LaunchedEffect(visible, slot.takeUnless { shannon }) {
+    LaunchedEffect(visible, slot.takeUnless { shannon }, activeRemoteId, remoteStatus.connected) {
         if (visible && shannon) {
             readFiles()
         } else if (visible && slot != null && !mediatek) {
@@ -560,7 +565,21 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
         // switch shows there alone.
         val perSim = !shannon || shannonShown == CapsPart.SIM || (shannonShown == CapsPart.CA && sentMode)
         val line = listOf(sourceTitle(source), simLine(sim.takeIf { perSim })).filter { it.isNotEmpty() }.joinToString(" · ")
-        ModemTitleBar(AnnotatedString(stringResource(R.string.nav_modem_info)), line, sims, picked, onSim, simSwitch = perSim, leading = {
+        ModemTitleBar(
+            AnnotatedString(stringResource(R.string.nav_modem_info)), line, sims, picked, onSim, simSwitch = perSim,
+            badge = if (remoteDevices.isNotEmpty()) {
+                {
+                    com.efira.app.remotemodem.RemoteDeviceSwitcher(
+                        devices = remoteDevices,
+                        activeId = activeRemoteId,
+                        status = remoteStatus,
+                        onSelect = { services.settings.activeRemoteDeviceId.set(it) },
+                    )
+                }
+            } else {
+                null
+            },
+            leading = {
             if (fishing || reading || readingFiles || unisocFish) Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Spinner(colors.mutedForeground) }
             if (mediatek && part == CapsPart.SIM) HeaderIcon(R.drawable.ic_refresh, stringResource(R.string.modem_caps_reread)) { if (!reading) simAsked++ }
             // The buttons of the parts beside each other here take and give up their width smoothly: the lock is to their left.
@@ -718,7 +737,7 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                         CapsPart.NV -> ShannonNvPart(modem, visible)
                         CapsPart.MODEM -> if (shannon) ShannonModemPart(modem, visible, modemRefresh) else Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(bottom = LocalCapsBottom.current)) {
                             readError?.let { Problem(stringResource(R.string.modem_caps_read_failed, it)) }
-                            ModemPart(details, reading, set, modem.hardwareBands) { efsPlace.open(com.efira.app.modem.qc.RfFrontEnds.REPORT); part = CapsPart.EFS }
+                            ModemPart(details, reading, set, modem.hardwareBands, activeRemote, remoteStatus) { efsPlace.open(com.efira.app.modem.qc.RfFrontEnds.REPORT); part = CapsPart.EFS }
                         }
                         CapsPart.SIM -> {
                             val simScroll = rememberScrollState()
@@ -727,8 +746,8 @@ internal fun CapsPage(services: com.efira.app.EfiraApp.Services, sim: ResolvedSi
                                 SimPart(details?.sim, reading, simScroll)
                             }
                         }
-                        CapsPart.MBN -> MbnPart(modem, visible, slot)
-                        CapsPart.EFS -> EfsBrowser(modem, visible, slot ?: 0, efsLock, efsPlace)
+                        CapsPart.MBN -> androidx.compose.runtime.key(activeRemoteId) { MbnPart(modem, visible, slot) }
+                        CapsPart.EFS -> androidx.compose.runtime.key(activeRemoteId) { EfsBrowser(modem, visible, slot ?: 0, efsLock, efsPlace) }
                         CapsPart.CA -> EditorSwitch(shannon && editing && files != null) { editorShown ->
                         if (editorShown) {
                             files?.let { read -> UeCapEditor(modem, read, { editing = false }) { readFiles() } }
