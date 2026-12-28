@@ -1,5 +1,6 @@
 package com.efira.app.remotemtk
 
+import android.content.Context
 import com.efira.app.modem.CellRole
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.NetworkMode
@@ -45,9 +46,10 @@ import org.json.JSONObject
  * so the phone's own cellular modem does not interfere with the remote modem's telemetry.
  */
 class RemoteMediatekSource(
+    context: Context? = null,
     private val rawDiag: () -> Int = { 0 },
 ) {
-    private val client = RemoteMtkClient(rawDiagLevel = rawDiag)
+    private val client = RemoteMtkClient(context = context, rawDiagLevel = rawDiag)
 
     /** Live TCP connection and frame parser status for the Settings UI. */
     val status: StateFlow<RemoteMtkStatus> get() = client.status

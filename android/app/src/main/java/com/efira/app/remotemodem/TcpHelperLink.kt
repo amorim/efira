@@ -1,13 +1,20 @@
 package com.efira.app.remotemodem
 
+import android.content.Context
+import android.system.ErrnoException
+import android.system.OsConstants
 import com.efira.app.modem.qc.HelperInput
 import com.efira.app.modem.qc.HelperLink
 import com.efira.app.modem.qc.helperReply
+import com.efira.app.speedtest.LocalNetwork
 import org.json.JSONObject
 import java.io.IOException
 import java.io.OutputStream
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.UnknownHostException
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -22,6 +29,7 @@ internal class TcpHelperLink(
     private val port: Int,
     private val connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
     private val readTimeoutMs: Int = READ_TIMEOUT_MS,
+    private val context: Context? = null,
 ) : HelperLink {
     private var socket: Socket? = null
     private var reader: HelperInput? = null
@@ -62,9 +70,10 @@ internal class TcpHelperLink(
     override fun ensure() {
         if (isConnected) return
         close()
+        val endpoint = resolveEndpoint()
         val s = Socket()
         try {
-            s.connect(InetSocketAddress(host, port), connectTimeoutMs)
+            s.connect(endpoint, connectTimeoutMs)
             s.soTimeout = readTimeoutMs
             s.tcpNoDelay = true
             s.keepAlive = true
@@ -85,8 +94,29 @@ internal class TcpHelperLink(
         } catch (failure: Exception) {
             runCatching { s.close() }
             close()
+            if (context != null && !LocalNetwork.allowed(context) && isEperm(failure)) {
+                throw LocalNetwork.Blocked()
+            }
             throw if (failure is IOException) failure else IOException(failure.message ?: "connection failed", failure)
         }
+    }
+
+    private fun resolveEndpoint(): InetSocketAddress {
+        val ctx = context ?: return InetSocketAddress(host, port)
+        val all = try {
+            InetAddress.getAllByName(host).toList()
+        } catch (e: UnknownHostException) {
+            if (!LocalNetwork.allowed(ctx) && LocalNetwork.localHost(host)) throw LocalNetwork.Blocked()
+            throw e
+        }
+        val open = LocalNetwork.open(ctx, null, all)
+        val address = open.firstOrNull { it is Inet4Address } ?: open.firstOrNull() ?: throw UnknownHostException(host)
+        return InetSocketAddress(address, port)
+    }
+
+    private fun isEperm(error: Throwable): Boolean = generateSequence(error) { it.cause }.any { cause ->
+        val errno = (cause as? ErrnoException)?.let { runCatching { it.errno }.getOrDefault(-1) } ?: -1
+        (errno > 0 && errno == OsConstants.EPERM) || cause.message?.contains("EPERM", ignoreCase = true) == true
     }
 
     @Synchronized

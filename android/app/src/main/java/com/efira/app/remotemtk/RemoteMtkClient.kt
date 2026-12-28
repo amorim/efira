@@ -1,14 +1,21 @@
 package com.efira.app.remotemtk
 
+import android.content.Context
+import android.system.ErrnoException
+import android.system.OsConstants
 import com.efira.app.modem.ModemJournal
 import com.efira.app.modem.mtk.MtkCall
+import com.efira.app.speedtest.LocalNetwork
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 
 /** Live status of the remote MediaTek TCP diagnostic stream. */
 data class RemoteMtkStatus(
@@ -628,6 +635,7 @@ internal class MtkFrameParser(
  * performing the bidirectional logging-agent handshake and continuously feeding [MtkFrameParser].
  */
 internal class RemoteMtkClient(
+    private val context: Context? = null,
     private val rawDiagLevel: () -> Int = { 0 },
 ) {
     val parser = MtkFrameParser(rawDiagLevel = rawDiagLevel)
@@ -678,12 +686,13 @@ internal class RemoteMtkClient(
             var sock: Socket? = null
             try {
                 _status.value = _status.value.copy(active = true, connecting = true, connected = false, endpoint = endpoint, error = "")
+                val target = resolveEndpoint(host, port)
                 val s = Socket()
                 activeSocket = s
                 sock = s
                 s.tcpNoDelay = true
                 s.receiveBufferSize = 256 * 1024
-                s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+                s.connect(target, CONNECT_TIMEOUT_MS)
                 s.soTimeout = HANDSHAKE_READ_MS
                 parser.resetStream()
 
@@ -745,9 +754,11 @@ internal class RemoteMtkClient(
                 }
             } catch (e: Exception) {
                 if (!running) break
-                val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                val localBlocked = LocalNetwork.blocked(e) || (context != null && !LocalNetwork.allowed(context) && isEperm(e))
+                val msg = if (localBlocked) LocalNetwork.BLOCKED else e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 if (_status.value.error != msg) ModemJournal.add("Remote MediaTek ($endpoint): $msg")
                 _status.value = _status.value.copy(active = true, connecting = false, connected = false, endpoint = endpoint, rateBps = 0L, error = msg)
+                if (localBlocked) backoffMs = 1_000L
             } finally {
                 runCatching { sock?.close() }
                 if (activeSocket === sock) activeSocket = null
@@ -760,6 +771,24 @@ internal class RemoteMtkClient(
             }
             backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
         }
+    }
+
+    private fun resolveEndpoint(host: String, port: Int): InetSocketAddress {
+        val ctx = context ?: return InetSocketAddress(host, port)
+        val all = try {
+            InetAddress.getAllByName(host).toList()
+        } catch (e: UnknownHostException) {
+            if (!LocalNetwork.allowed(ctx) && LocalNetwork.localHost(host)) throw LocalNetwork.Blocked()
+            throw e
+        }
+        val open = LocalNetwork.open(ctx, null, all)
+        val address = open.firstOrNull { it is Inet4Address } ?: open.firstOrNull() ?: throw UnknownHostException(host)
+        return InetSocketAddress(address, port)
+    }
+
+    private fun isEperm(error: Throwable): Boolean = generateSequence(error) { it.cause }.any { cause ->
+        val errno = (cause as? ErrnoException)?.let { runCatching { it.errno }.getOrDefault(-1) } ?: -1
+        (errno > 0 && errno == OsConstants.EPERM) || cause.message?.contains("EPERM", ignoreCase = true) == true
     }
 
     private class HandshakeResult(

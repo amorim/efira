@@ -109,7 +109,10 @@ class ModemMonitor(
     private val mediatekLog = com.efira.app.modem.mtk.MediatekSource(
         context, android, rawDiag = { settings.modemRawDiag.value.level }, shell = com.efira.app.modem.mtk.MediatekSource.logHelper(context),
     )
-    val remoteMediatek = com.efira.app.remotemtk.RemoteMediatekSource(rawDiag = { settings.modemRawDiag.value.level })
+    val remoteMediatek = com.efira.app.remotemtk.RemoteMediatekSource(
+        context = context,
+        rawDiag = { settings.modemRawDiag.value.level },
+    )
     val remoteQualcomm = com.efira.app.remotemodem.RemoteQualcommSource(
         context = context,
         rawDiag = { settings.modemRawDiag.value.level },

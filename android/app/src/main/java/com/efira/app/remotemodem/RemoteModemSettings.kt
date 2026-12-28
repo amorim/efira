@@ -31,8 +31,11 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.efira.app.R
 import com.efira.app.core.Settings
+import com.efira.app.speedtest.LocalNetwork
 import com.efira.app.ui.components.AppIcon
+import com.efira.app.ui.components.LocalNetworkPermission
 import com.efira.app.ui.components.pressable
+import com.efira.app.ui.components.rememberLocalNetworkPermission
 import com.efira.app.ui.settings.BtnKind
 import com.efira.app.ui.settings.BtnSize
 import com.efira.app.ui.settings.FieldError
@@ -65,6 +68,8 @@ fun RemoteModemSettingsGroup(
     val activeId by settings.activeRemoteDeviceId.state.collectAsStateWithLifecycle()
     val status by statusFlow.collectAsStateWithLifecycle()
     val activeDevice = remember(devices, activeId) { activeId?.let { id -> devices.firstOrNull { it.id == id } } }
+    val localNetwork = rememberLocalNetworkPermission()
+    val showLocalNetworkPrompt = !localNetwork.allowed && (status.localNetworkBlocked || devices.any { LocalNetwork.localHost(it.host) })
 
     var editing by remember { mutableStateOf<DeviceEditorState?>(null) }
 
@@ -74,6 +79,7 @@ fun RemoteModemSettingsGroup(
             if (activeDevice != null) {
                 val badge = when {
                     status.connected -> stringResource(R.string.remote_status_live)
+                    status.localNetworkBlocked -> stringResource(R.string.remote_status_blocked)
                     status.connecting -> stringResource(R.string.remote_status_connecting)
                     else -> stringResource(R.string.remote_status_offline)
                 }
@@ -88,6 +94,9 @@ fun RemoteModemSettingsGroup(
             )
         },
     ) {
+        if (showLocalNetworkPrompt) {
+            LocalNetworkPermissionRow(localNetwork)
+        }
         if (devices.isEmpty()) {
             SettingsRow(
                 title = stringResource(R.string.remote_empty_title),
@@ -119,8 +128,14 @@ fun RemoteModemSettingsGroup(
                     title = device.name,
                     description = plain(subtitle),
                     onClick = {
-                        if (selected) settings.activeRemoteDeviceId.set(null)
-                        else settings.activeRemoteDeviceId.set(device.id)
+                        if (selected) {
+                            settings.activeRemoteDeviceId.set(null)
+                        } else {
+                            settings.activeRemoteDeviceId.set(device.id)
+                            if (LocalNetwork.localHost(device.host) && !localNetwork.allowed) {
+                                localNetwork.request()
+                            }
+                        }
                     },
                     icon = R.drawable.ic_antenna,
                     trailing = {
@@ -169,6 +184,9 @@ fun RemoteModemSettingsGroup(
                 }
                 settings.remoteDevices.set(next)
                 editing = null
+                if (LocalNetwork.localHost(saved.host) && !localNetwork.allowed) {
+                    localNetwork.request()
+                }
             },
             onDelete = state.existing?.let { target ->
                 {
@@ -399,6 +417,7 @@ fun RemoteDeviceSwitcher(
 ) {
     if (devices.isEmpty()) return
     val active = remember(devices, activeId) { activeId?.let { id -> devices.firstOrNull { it.id == id } } }
+    val localNetwork = rememberLocalNetworkPermission()
     var open by remember { mutableStateOf(false) }
 
     RemoteDeviceHeaderBadge(
@@ -416,9 +435,14 @@ fun RemoteDeviceSwitcher(
             devices = devices,
             activeId = active?.id,
             status = status,
+            localNetwork = localNetwork,
             onPick = { picked ->
                 open = false
                 onSelect(picked)
+                val target = picked?.let { id -> devices.firstOrNull { it.id == id } }
+                if (target != null && LocalNetwork.localHost(target.host) && !localNetwork.allowed) {
+                    localNetwork.request()
+                }
             },
             onDismiss = { open = false },
         )
@@ -433,6 +457,20 @@ fun RemoteDevicePickerDialog(
     onPick: (String?) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val localNetwork = rememberLocalNetworkPermission()
+    RemoteDevicePickerDialog(devices, activeId, status, localNetwork, onPick, onDismiss)
+}
+
+@Composable
+private fun RemoteDevicePickerDialog(
+    devices: List<RemoteDevice>,
+    activeId: String?,
+    status: RemoteModemStatus,
+    localNetwork: LocalNetworkPermission,
+    onPick: (String?) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val showLocalNetworkPrompt = !localNetwork.allowed && (status.localNetworkBlocked || devices.any { LocalNetwork.localHost(it.host) })
     SetDialog(
         title = stringResource(R.string.remote_picker_title),
         description = stringResource(R.string.remote_picker_desc),
@@ -448,6 +486,9 @@ fun RemoteDevicePickerDialog(
         },
     ) {
         com.efira.app.ui.settings.CardRows {
+            if (showLocalNetworkPrompt) {
+                LocalNetworkPermissionRow(localNetwork)
+            }
             val localActive = activeId == null
             SettingsRow(
                 title = stringResource(R.string.remote_local_title),
@@ -487,6 +528,23 @@ fun RemoteDevicePickerDialog(
             }
         }
     }
+}
+
+@Composable
+private fun LocalNetworkPermissionRow(localNetwork: LocalNetworkPermission) {
+    SettingsRow(
+        title = stringResource(R.string.remote_local_network_title),
+        description = plain(stringResource(R.string.remote_local_network_hint)),
+        icon = R.drawable.ic_alert_circle,
+        trailing = {
+            SetButton(
+                text = stringResource(if (localNetwork.permanentlyDenied) R.string.modem_permission_settings else R.string.modem_permission_button),
+                onClick = { localNetwork.allowOrOpenSettings() },
+                kind = BtnKind.OUTLINE,
+                size = BtnSize.SM,
+            )
+        },
+    )
 }
 
 @Composable
