@@ -39,13 +39,22 @@ Without the file — and in release builds always — the real modem is read.
 
 | Package (`app/src/main/java/com/efira/app`) | What it does |
 |---|---|
+| `core/` | Settings and their file, cell files, networks and their looks |
 | `modem/` | Reading the modem: Android's telephony, the root helpers, logs, events, sessions |
-| `modem/qc`, `modem/sec`, `modem/mtk` | Qualcomm, Samsung Shannon and MediaTek: their diagnostics, locks, capabilities |
-| `modem/asn1` | The RRC and NAS decoders behind the Signalling page |
+| `modem/qc`, `modem/sec`, `modem/mtk`, `modem/unisoc` | Qualcomm, Samsung Shannon, MediaTek and UNISOC: their diagnostics, locks, capabilities |
+| `modem/shizuku` | Without root: the helpers run as the shell user, the makers' own modem loggers, locks |
+| `modem/moto`, `modem/pixel` | Without root: Motorola's log service and recorder, a Pixel's bug reports |
+| `modem/asn1` | The RRC and NAS decoders behind the Signaling page |
 | `modem/log` | Recording, playing back and the anonymous copy of modem logs |
 | `map/`, `ui/map` | The map: the track, handovers, the person's own cell files |
 | `speedtest/`, `ui/speedtest` | Speed tests and scripts |
 | `ui/modem` | The modem pages, Forcing and Info |
+| `ui/files` | Cell files: adding, searching, editing |
+| `ui/settings`, `ui/shot`, `ui/splash` | Settings, the app's own screenshots, the launch animation |
+| `ui/main`, `ui/components`, `ui/filters`, `ui/glass`, `ui/statistics`, `ui/theme` | The main screen and the parts the pages share |
+| `links/` | Links on efira.app: settings, scripts, combinations, modem logs |
+| `remote/` | Tests and logs controlled from a computer over USB |
+| `update/` | Updates of official builds |
 | `widget/` | Home-screen widgets |
 
 Formats the app reads are described in [`docs/`](docs): [cell files](docs/cell-file.md) and

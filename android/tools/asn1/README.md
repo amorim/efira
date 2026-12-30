@@ -1,6 +1,6 @@
 # RRC message schemas for the decoder
 
-The app decodes the contents of LTE, NB-IoT, NR, WCDMA (3G), PC5/V2X sidelink RRC, LPP, and ULP (SUPL) messages (Modem → Signalling) with the schemas
+The app decodes the contents of LTE, NB-IoT, NR, WCDMA (3G), PC5/V2X sidelink RRC, LPP, and ULP (SUPL) messages (Modem → Signaling) with the schemas
 `app/src/main/assets/asn1/lte-rrc.schema`, `nr-rrc.schema`, `umts-rrc.schema`, `lpp.schema` and `ulp.schema`. A schema is the ASN.1 of the 3GPP/OMA
 specifications, compiled and laid out as a compact list of nodes (gzip over JSON); the decoder itself
 (`modem/asn1/Uper.kt`) knows nothing of the messages and reads only what the schema describes.

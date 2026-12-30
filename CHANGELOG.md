@@ -2,9 +2,9 @@
 
 ## v1.95-beta (1943) · 2026-12-28
 
-- Xiaomi with Snapdragon without root (Shizuku): the modem's own log, live — carriers, speeds, MCS, power, RACH, sessions, calls, Signalling and Events. On Android 14 and later the phone's logger starts by itself, on older phones (Mi 8 … Xiaomi 12) Efira starts it through the dialer.
-- Motorola without root (Shizuku): the modem's own log, live, on Snapdragon and MediaTek — carriers, speeds, sessions, calls and Signalling. Some Snapdragon models need «Enable verbose vendor logging» in Developer options.
-- Google Pixel 6–10 without root (Shizuku): RRC and NAS messages in Signalling, and Sessions, 11–25s late; LTE connections and radio link failures in Events within about a second.
+- Xiaomi with Snapdragon without root (Shizuku): the modem's own log, live — carriers, speeds, MCS, power, RACH, sessions, calls, Signaling and Events. On Android 14 and later the phone's logger starts by itself, on older phones (Mi 8 … Xiaomi 12) Efira starts it through the dialer.
+- Motorola without root (Shizuku): the modem's own log, live, on Snapdragon and MediaTek — carriers, speeds, sessions, calls and Signaling. Some Snapdragon models need «Enable verbose vendor logging» in Developer options.
+- Google Pixel 6–10 without root (Shizuku): RRC and NAS messages in Signaling, and Sessions, 11–25s late; LTE connections and radio link failures in Events within about a second.
 - Without root: the phone's logger no longer keeps recording and draining the battery after Shizuku is killed or the phone restarts (Samsung, MediaTek).
 - Without root: if Shizuku is not running, the modem page says so and opens it.
 - Without root: Sessions on LTE shows QCI at once, without airplane mode.
@@ -30,7 +30,7 @@
 - Map, collected sites: a new azimuth editor by sectors; «Omni» for antennas that look everywhere; «Split» for one eNB / gNB in several places; eNB and gNB under the site's name.
 - Map: a line or a beam to the site (Line / Beam); sectors are easier to see (Faint / Clear / Bold); estimated azimuths are rounded to tens.
 - Cell files: where a site has no name, the cell is shown by its own name.
-- Signalling: LTE handovers to 5G and 3G are decoded field by field, with the target cell in the hint; cell power from SIB2 names its band; MIB shows the cell's own EARFCN; highlighted bands are coloured in UE Capability.
+- Signaling: LTE handovers to 5G and 3G are decoded field by field, with the target cell in the hint; cell power from SIB2 names its band; MIB shows the cell's own EARFCN; highlighted bands are coloured in UE Capability.
 - Calls: Loss Rate and RoHC Rate as bars; numbers of one or two digits in SIP.
 - Settings: Units — feet, miles and mph.
 - Customize → Pages: a mark in the title after 10s without a GPS fix (off by default).
@@ -45,13 +45,13 @@
 
 ## v1.9-beta (1826) · 2026-12-26
 
-- Modem log without root (Shizuku), MediaTek: carriers, neighbours, speeds, RACH, sessions, calls and Signalling from the phone's own logger, on Dimensity and Helio (Xiaomi/Samsung/vivo); also Info → Modem and NVRAM (Xiaomi).
-- Modem log without root (Shizuku), Samsung with Exynos/Snapdragon: carriers, speeds, MCS, power, Signalling and calls, live from Samsung's own logger.
+- Modem log without root (Shizuku), MediaTek: carriers, neighbours, speeds, RACH, sessions, calls and Signaling from the phone's own logger, on Dimensity and Helio (Xiaomi/Samsung/vivo); also Info → Modem and NVRAM (Xiaomi).
+- Modem log without root (Shizuku), Samsung with Exynos/Snapdragon: carriers, speeds, MCS, power, Signaling and calls, live from Samsung's own logger.
 - UNISOC without root (Shizuku): both SIMs on 5G SA / NSA, LTE and 2G — speeds, MCS, RB, CQI, rank, power, RACH, sessions, VoLTE / VoNR calls, Info and CA combinations.
 - UNISOC: modem logs open in the app (.smpraw, md_*.log).
 - Motorola without root (Shizuku): 5G carriers, LTE transmit power, RRC state and call codec; on Snapdragon also RRC and SIP events and RACH.
 - Samsung without root, *#0011#: real SS-RSRP and SS-RSRQ, BLER, DRX and BWP on Exynos, LTE and 5G SCells in NSA, Timing Advance in 2G.
-- Samsung without root: a call's SIP messages in Signalling; on Wi-Fi calls also codec, packets, loss and jitter.
+- Samsung without root: a call's SIP messages in Signaling; on Wi-Fi calls also codec, packets, loss and jitter.
 - Without root: readings up to four times a second where the modem can send them (Options → Refresh interval).
 - Forcing without root: NR mode on Xiaomi.
 - Forcing: «Find 2G channels» and a lock to E-GSM right from LTE or 5G; up to 20 GSM channels on Qualcomm with root.
@@ -77,14 +77,14 @@
 - Qualcomm: LTE CA no longer blinks at rest; a 5G carrier just added shows a dash, not −156 dBm; messages are not lost in bursts; long EN-DC lists are complete.
 - MediaTek: the modem's own CA combinations in Info → CA; right times in the log; two SIMs no longer mix in NSA.
 - Pixel 11 with root: the modem log starts at once (not tested).
-- Signalling hints: LTE cell power from SIB2, p-a, TDD pattern.
-- Forcing, Pixel with root: lock to a whole LTE channel without a modem restart — 2-5s instead of 11, a change of template in 5-7s instead of 14-18.
-- Forcing without root (Shizuku) is faster: on Xiaomi bands and channels in about a second, on Pixel bands in 2.5-6 s; if the phone finds no cell by bands alone, the lock holds the channels seen on this network.
+- Signaling hints: LTE cell power from SIB2, p-a, TDD pattern.
+- Forcing, Pixel with root: lock to a whole LTE channel without a modem restart — 2–5s instead of 11s, a change of template in 5–7s instead of 14–18s.
+- Forcing without root (Shizuku) is faster: on Xiaomi bands and channels in about a second, on Pixel bands in 2.5–6s; if the phone finds no cell by bands alone, the lock holds the channels seen on this network.
 - Forcing: «Clear all» with root also removes locks set without root; an NR lock no longer leaves 5G switched off.
 - Forcing, Pixel: the page opens after another app left the modem's menu open, instead of «the modem drew no menu».
 - Forcing, Pixel 6/6a: LTE cell lock with PCI.
 - Forcing, MediaTek with root: NR mode can be set (SA + NSA/NSA/SA); a band the phone turned off itself no longer looks like a lock.
-- Samsung with root: SIP replies from the network in Signalling; on Qualcomm the call's SIP, codec, Payload and Throughput are shown on the SIM that makes the call.
+- Samsung with root: SIP replies from the network in Signaling; on Qualcomm the call's SIP, codec, Payload and Throughput are shown on the SIM that makes the call.
 - Samsung without root (Shizuku): the same SCells in Cell Table and CA Matrix, 5G neighbours, rank as a line, steady Throughput, the call page only on the calling SIM.
 - Pixel: no more root request pop-ups during a VoLTE call.
 - NSA CA Matrix DL: PDCP is split between LTE and NR instead of «LTE 0» and the sum under NR.
@@ -98,7 +98,7 @@
 - Battery: on Pixel with root the modem helper no longer keeps a processor core busy — in the background the phone draws about a third of the power it did with 1.7.
 - Forcing with root: lock to 2G channels and to a 3G channel or cell; on Qualcomm also «Block this cell» for 2G and blocked LTE channels.
 - Forcing without root (Shizuku), Pixel: lock to up to six 2G channels; a 3G lock the phone doesn't hold is taken back.
-- Forcing is much faster: on Pixel bands in 1-1.5s and a template with a cell lock in 5-10 s instead of up to a minute and a half; on Qualcomm most locks apply almost at once.
+- Forcing is much faster: on Pixel bands in 1–1.5s and a template with a cell lock in 5–10s instead of up to a minute and a half; on Qualcomm most locks apply almost at once.
 - Forcing: a network lock holds after a band change and a modem restart; a template that fails brings back what was set before.
 - Forcing, Pixel 6/6a: bands, network types, NR mode and locks work, for SIM 2 too. Pixel 7/8: the choice of NR SA bands takes effect.
 - Samsung without root (Shizuku): *#0011# starts by itself and follows the SIM on the page; speeds and power from its screen, and «VxLTE / VoNR Analysis» with the codec during a call.
@@ -110,11 +110,11 @@
 - NR uplink: no more false second carrier when the network gave only one.
 - LTE Cell Configurations: DeltaF PUCCH from SIB2.
 - SA Sessions: without 5G NAS logs, sessions come from Android and RRC; the page says when the modem encrypts these logs.
-- Signalling search: short names (mib, sib1, tau, smc), PCI and channel (PCI 245, EARFCN 1300), words in any order; message fields by short names too (pci, tac, scs).
-- Signalling hints (LTE and 5G): measurement and idle thresholds, secondary carriers, SSB beams, lost cell, access barring, sessions not resumed, time until a retry.
-- Signalling hints (2G and 3G): events and thresholds, cell levels and load, reports during a call.
-- Signalling: position, speed and GNSS time in measurement reports as fields, not bytes.
-- Pixel: RACH with Msg3, Msg4 and PRACH settings, no false «OK»; signalling keeps the right time after a modem restart.
+- Signaling search: short names (mib, sib1, tau, smc), PCI and channel (PCI 245, EARFCN 1300), words in any order; message fields by short names too (pci, tac, scs).
+- Signaling hints (LTE and 5G): measurement and idle thresholds, secondary carriers, SSB beams, lost cell, access barring, sessions not resumed, time until a retry.
+- Signaling hints (2G and 3G): events and thresholds, cell levels and load, reports during a call.
+- Signaling: position, speed and GNSS time in measurement reports as fields, not bytes.
+- Pixel: RACH with Msg3, Msg4 and PRACH settings, no false «OK»; signaling keeps the right time after a modem restart.
 - GPS spoofing: false satellite time counts as a sign of it.
 - «Hide in screenshots and recordings»: the covers no longer lie over menus, sheets and Settings.
 - MediaTek: the two SIMs no longer swap places on Dimensity 800U; NVRAM records are read on it.
@@ -130,7 +130,7 @@
 - Modem logs: a trimmed part holds exactly its time span; a damaged log is never replaced by its part.
 - Cell files: any size; each operator in its own colour and shape, site names on the map, sector petals with the serving one lit; tap the legend to hide an operator.
 - Cell files: «Record new data» collects what your files lack — new cells, a changed PCI, channel or TAC, new sites placed by Timing Advance (fix them with a pin); also from saved logs; merge into your CSV.
-- Cell files: site address and description, shown in Cell Table too; cells in Signalling are named from your files.
+- Cell files: site address and description, shown in Cell Table too; cells in Signaling are named from your files.
 - Map: a flag button marks the moment in the current log, a tap on «Mark N» opens all marks; the logs menu opens from the map too.
 - Map: «5G only» in Layers — only the points with 5G; stations from files show without internet again.
 - Satellite networks: a satellite before the network type; for Starlink, the satellite and its beam instead of eNB / Cell.
@@ -139,9 +139,9 @@
 - CA Matrix: up to five carriers in a row, the sixth and more below.
 - 5G band: on a channel shared by several bands (n77/n78, n41/n90) it shows only when the modem or the network names it, otherwise a dash.
 - LTE vendor detection: Nokia is no longer taken for Ericsson.
-- Signalling filter: «Clear all» and a search of message types with «Only these».
-- Signalling: bytes are folded by default, a long press copies only them; LPP, SUPL and more of 5G NAS and 3G system information are decoded.
-- Samsung with root: IMS SIP messages in Signalling, decrypted from IPsec, even when DIAG is closed.
+- Signaling filter: «Clear all» and a search of message types with «Only these».
+- Signaling: bytes are folded by default, a long press copies only them; LPP, SUPL and more of 5G NAS and 3G system information are decoded.
+- Samsung with root: IMS SIP messages in Signaling, decrypted from IPsec, even when DIAG is closed.
 - Without root (Shizuku), Samsung: cells from *#0011# in a hidden window (testing).
 - Without root (Shizuku), OPPO / OnePlus / Realme: LTE and NR SINR, channel, PCI and band from the system log (testing).
 - Without root: an NSA leg no longer shows as a cell with PCI 0; on Exynos the previous cell's ID no longer stays on a new PCI.
@@ -152,9 +152,9 @@
 - Exynos, LTE CA: an SCell with the same PCI as the PCell shows its own antennas and RSRP / RSRQ per antenna.
 - Forcing: «Clear all» goes on after a step the modem refuses; a helper that did not answer says why.
 - MediaTek NVRAM (root): records with search, export and backup, editing with «Put back», 30 known settings as plain switches.
-- MediaTek: SIM 2 with root, 0.5 / 0.25 s refresh at once, RRC state, Access Delay, LTE layers and PMI; real SINR instead of 40 dB on idle carriers.
+- MediaTek: SIM 2 with root, 0.5 / 0.25s refresh at once, RRC state, Access Delay, LTE layers and PMI; real SINR instead of 40 dB on idle carriers.
 - MediaTek: dropped and failed IMS calls from the modem, the call's access (VoLTE, VoNR, VoWiFi) and latency; right width of 5G carriers.
-- MediaTek Helio: 2G signalling, coding schemes, TBF and cell parameters.
+- MediaTek Helio: 2G signaling, coding schemes, TBF and cell parameters.
 - 2G: C/I during EDGE, every frequency of a hopping channel, a «GSM C/I by Frequency» table.
 - 3G on Exynos: RRC state, HSDPA / HSUPA and RLC statistics, transmit powers, speech codec and quality of calls.
 - 3G on Qualcomm: WCDMA Data Metrics — DC-HSDPA, HSUPA, RLC.
@@ -179,7 +179,7 @@
 - Modem logs: marks on the timeline and the map — tap one to jump to it; trim a log to the part you need.
 - Map: scrubbing a log moves the dot and the camera together at once.
 - Stations and cells: export the track as CSV.
-- Signalling and Events: an arrow back to the newest.
+- Signaling and Events: an arrow back to the newest.
 - Speed test: «Repeat» runs tests one after another, with a pause and a data limit.
 - Options: Timing Advance step of 78 or 144m, without root.
 - EFS: a warning before editing, with a backup of the modem partitions.
@@ -203,11 +203,11 @@
 - Modem restart: where the phone can't restart the modem alone, the button says why, and a channel lock waits for a phone restart.
 - Forcing without root (Qualcomm): GSM 1800 no longer goes missing after a lock or «Clear all»; a warning before a 2G/3G lock on older radios.
 - Forcing without root (MediaTek): LTE locks by channel fixed; a lock that leaves the phone without service is undone.
-- No service from the start (flight mode): Cell Table, Signalling and Events stay, «No service» in red in the title.
+- No service from the start (flight mode): Cell Table, Signaling and Events stay, «No service» in red in the title.
 - Modem logs: «Discard» deletes the current log; a new one starts with the next reading.
 - Modem logs: an opened log no longer starts with «No service».
 - Screenshots: «Hide pop-ups» chooses which pop-ups stay; «Pop-ups» in the viewer and on full pages; with the timeline hidden, the caption names the log and its moment.
-- Info → SIM: emergency numbers from the card; Signalling names the service of an emergency call.
+- Info → SIM: emergency numbers from the card; Signaling names the service of an emergency call.
 - UE Capability: answers to separate requests are joined — EN-DC with layers, every list of the exchange, «Message in hex».
 - Cell Configurations: NW requested / UE reported bands on separate LTE and NR rows.
 - Sessions: a session set up before recording started shows up once it's modified.
@@ -215,9 +215,9 @@
 - Scripts: ping counts toward the data limit; on Android 17 local network addresses ask for permission instead of showing 100% loss.
 - Pixel 6/6a: Forcing reads bands, technologies, NR mode and PLMN, LTE locks by channel; Info → CA from the last UE Capability Information.
 - Pixel 7/8: Info → CA with EN-DC and NR CA from the carrier's file for the phone's hardware variant.
-- Shannon: outgoing SIP INVITE back in Signalling; signalling sent at session start keeps its own times; LTE Layers from the share of two-codeword TTIs.
+- Shannon: outgoing SIP INVITE back in Signaling; signaling sent at session start keeps its own times; LTE Layers from the share of two-codeword TTIs.
 - Galaxy with root (testing): «Modem menu via diagnostic port» for Forcing and the engineering menu.
-- MediaTek: Cell Configurations rows from signalling, Vendor too; LTE Rx only from four-chain records, SCell Tx from RRC.
+- MediaTek: Cell Configurations rows from signaling, Vendor too; LTE Rx only from four-chain records, SCell Tx from RRC.
 - Qualcomm: the QMI helper runs on old kernels without QRTR (4.4 / 4.9).
 - Fixes: a gone NSA leg no longer lingers; an NR SA SCell with the PCell's PCI keeps its own width; NR PCell CSI ports in EN-DC.
 - Android 10–13: the modem service keeps location in the background.
@@ -225,14 +225,14 @@
 
 ## v1.41-beta (1022) · 2026-12-13
 
-- Signalling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.
+- Signaling: SMS shows its text, sender and time; SMS over IMS is no longer garbled.
 - Sessions: AMBR from Extended APN-AMBR too, up to Tbps.
 - Qualcomm: Raw DIAG follows «DIAG reading» again.
 
 ## v1.4-beta (1011) · 2026-12-13
 
-- Signalling: SMS inside LTE and 5G NAS is decoded; ciphering chips name the layer — «RRC ciphering AES», «NAS ciphering AES».
-- Signalling: share combos straight from UE Capability Information; search and filter stay pinned with newest on top too.
+- Signaling: SMS inside LTE and 5G NAS is decoded; ciphering chips name the layer — «RRC ciphering AES», «NAS ciphering AES».
+- Signaling: share combos straight from UE Capability Information; search and filter stay pinned with newest on top too.
 - UE Capability: DL 1024QAM per LTE band; choose how the peak counts 1024QAM.
 - Info → SIM: a SUCI row — whether the IMSI is hidden at 5G registration, and whether the phone or the SIM does it.
 - Info → SIM: network names checked worldwide, 479 more networks.
@@ -294,7 +294,7 @@
 - Uplink values stay while the cell is the same.
 - Forcing: «Whole channel» LTE lock without a PCI, also on SIM 2 (Qualcomm); templates can lock an NR cell.
 - Logs: «Export as .qmdl» (.sdmraw, .muxraw) in the log's ⋯ menu.
-- Qualcomm: NR and EN-DC combinations on more phones, like Fairphone 6; the cause of a lost LTE link; Signalling keeps up on busy logs.
+- Qualcomm: NR and EN-DC combinations on more phones, like Fairphone 6; the cause of a lost LTE link; Signaling keeps up on busy logs.
 - Galaxy with Exynos: NR carriers, cell identity and RRC state on older modems.
 - 5G mmWave: logs of the NR-DC second cell group are read.
 - Screenshots: «Full page by default».
@@ -306,7 +306,7 @@
 
 - Screenshots: a shutter next to the floating bar takes the screen or the whole page, with crop and a caption (Settings → Screenshot button).
 - Modem logs: folders and «Record here»; logs are kept in Documents/Efira by default.
-- Signalling: far more decoded field by field — 5G / LTE NAS, 2G and 3G; Filter templates; a very long message can be shared or saved as .txt.
+- Signaling: far more decoded field by field — 5G / LTE NAS, 2G and 3G; Filter templates; a very long message can be shared or saved as .txt.
 - Speed test: public LibreSpeed servers to pick from.
 - Qualcomm: Info → Modem → RF front end; Info → EFS → Decoded shows the modem's settings in plain words.
 - Galaxy with Exynos and root: Forcing without the engineering menu; NR next to LTE on older Galaxy modems.
@@ -326,11 +326,11 @@
 - MediaTek: a cell lock now holds during a connection too.
 - Forcing reads the modem again when you come back to Efira or pull the page down.
 - The modem notification shows both SIMs, the one with mobile data first.
-- Signalling → Fields: levels and thresholds in dBm / dB, like «rsrp : 88 (−69 … −68 dBm)».
+- Signaling → Fields: levels and thresholds in dBm / dB, like «rsrp : 88 (−69 … −68 dBm)».
 - Cell table: «Mark the beams of the cells in use» in Customize → Cell table.
 - 5G SA: CSI-RSRP for secondary cells too; NR CQI bars are amber, as in LTE.
 - Qualcomm: modem pages on phones with diag-router, like Motorola signature.
-- Fixed: PCell in the SA CA Matrix right after start (Qualcomm), search arrows in Signalling, a crash in the combinations editor.
+- Fixed: PCell in the SA CA Matrix right after start (Qualcomm), search arrows in Signaling, a crash in the combinations editor.
 
 ## v0.95-alpha (535) · 2026-12-02
 
@@ -344,8 +344,8 @@
 
 ## v0.9-alpha (502) · 2026-12-01
 
-- Signalling: many more hints on messages — LTE and 5G link, capabilities, cell settings, registration etc.
-- Signalling → Customize: a message can open on Overview or Fields.
+- Signaling: many more hints on messages — LTE and 5G link, capabilities, cell settings, registration etc.
+- Signaling → Customize: a message can open on Overview or Fields.
 - LTE CA Matrix and MIMO: transmission mode by name, like «TM3-OL SM».
 - Cell tables: «Dense rows» fit more cells, «Shade the cells in use», and the table header can be turned off.
 - Speed test: data used, live during the test; long tests run their full time.
@@ -373,7 +373,7 @@
 - Log links on efira.app: keep for 1 hour/12 hours/a day, 7 or 30 days.
 - VoNR / VxLTE Analysis on Qualcomm: codec with bandwidth and rate, like «EVS-SWB 13.2 kbps».
 - Qualcomm: RRC messages the modem writes in segments are joined (UE capabilities on newer modems).
-- Signalling: going to an opened message's time in a log no longer moves the list.
+- Signaling: going to an opened message's time in a log no longer moves the list.
 - Fixed: Car mode trip summary counts from the first second.
 
 ## v0.8-alpha (433) · 2026-11-29
@@ -393,7 +393,7 @@
 - 5G NAS: URSP rules with slices, also in anonymous logs.
 - Peak rates: TDD bands by their frame pattern, which you can pick.
 - Start button for scripts/speedtests on the right (Settings → Appearance).
-- Signalling: the opened message stays marked; long SIP lines wrap.
+- Signaling: the opened message stays marked; long SIP lines wrap.
 - Data preferences: a switch the modem refused shows what it will be after a modem restart, with a restart button.
 - Fixed: the app no longer closes when a root helper is lost; Back closes a sheet, not the page under it.
 - Other fixes.
@@ -404,18 +404,18 @@
 - Charts: values in the legend, hold to read a moment, time under the chart.
 - SA: BWP table and BWP-ID; SSB Index, SC Offset and TDD slots in Cell Configurations.
 - NR-NSA: fixed LTE CA Matrix UL page; Cell Configurations show the NR leg.
-- Signalling: coloured hints next to the message name.
+- Signaling: coloured hints next to the message name.
 - Fixed: scripts and speed tests on the mobile network with a VPN on.
 - Other fixes.
 
 ## v0.65-alpha (251) · 2026-11-26
 
 - Forcing: Usage setting, voice- or data-centric for each SIM (Qualcomm with root; Shannon on Android 13+).
-- MediaTek Dimensity (experimental): GSM signalling and measurements, LTE secondary carriers in the cell table.
+- MediaTek Dimensity (experimental): GSM signaling and measurements, LTE secondary carriers in the cell table.
 - The first launch after an update is faster.
 - Smoother floating bar on 60 Hz screens.
 - Modem map: fewer switches in Layers; My files and map lines are also in Settings.
-- Signalling: very long values wrap.
+- Signaling: very long values wrap.
 - Fixed: long screenshots of Speed test and Scripts.
 - Other fixes.
 
@@ -435,11 +435,11 @@
 - Modem logs: share or save an anonymous copy.
 - Privacy: cell IDs stay on screen but are covered in screenshots and recordings (Android 12+).
 - Long-press an NR cell to lock it or its channel.
-- MediaTek Dimensity (experimental): signalling, LTE, neighbours, more NR data; fixed the modem not being found after
+- MediaTek Dimensity (experimental): signaling, LTE, neighbours, more NR data; fixed the modem not being found after
   reopening the app.
 - Swipes: floating bar, modem pages, Speed test and script windows.
 - Modem map: search in your own cell files.
-- Signalling: arrows to the previous and next message.
+- Signaling: arrows to the previous and next message.
 - CA combos: show or hide repeated bands (n78+n78).
 - Qualcomm: fixed NR CA and UL MIMO switches, CA combos filter, SIM 2 and logs after a modem restart.
 - After a crash, its cause is saved to the Debug archive.
@@ -450,7 +450,7 @@
 ## v0.4-alpha (129) · 2026-11-23
 
 - Logs open 4–5× faster.
-- Signalling: many more message hints, and new headers (Customization → Signaling and events).
+- Signaling: many more message hints, and new headers (Customization → Signaling and events).
 - Modem map: speed and value labels along the track, cell names, search, movement speed.
 - Modulation and rank charts: a summary of shares under the legend.
 - Speed test can run for up to an hour.
@@ -467,7 +467,7 @@
 ## v0.35-alpha (101) · 2026-11-22
 
 - Customization: sections, and your own SCell colours.
-- Signalling: message hints in the list (Customization → Signaling and events).
+- Signaling: message hints in the list (Customization → Signaling and events).
 - Other fixes.
 
 ## v0.3-alpha (90) · 2026-11-22
@@ -480,7 +480,7 @@
 - Qualcomm: a network lock survives airplane mode, and Limited service shows the cell the phone is on.
 - SA CA matrices: more rows in DL and UL, and table and card layouts.
 - Shannon: per-carrier values, uplink CA, VoLTE packet loss, steadier RB, MCS and BLER.
-- Signalling: scroll bars, and messages can be selected and copied.
+- Signaling: scroll bars, and messages can be selected and copied.
 - Scripts: delete several at once; http:// works for scripts and your own speed server.
 - Fixes: map tracks, replay timeline on long logs, false locks in Forcing, root dropping out.
 
@@ -490,7 +490,7 @@
 - What's new: this list, in Settings → Updates.
 - Hide cell IDs for screenshots: double-tap a PCI, TAC or cell ID.
 - Requirements and Debug archive are now at the bottom of Settings.
-- Signalling: message meanings for 5G NAS, 2G and 3G.
+- Signaling: message meanings for 5G NAS, 2G and 3G.
 - Open .mlog files shared from other apps.
 - More display formats, and separate settings for SIM 1 and SIM 2.
 - Shannon forcing fixed: bands can be changed after «NR SA only».
@@ -498,7 +498,7 @@
 
 ## v0.1-alpha (22) · 2026-11-20
 
-- Modem pages for Qualcomm, Shannon and MediaTek (with root or Shizuku): serving cells, CA, MIMO, signalling, events and
+- Modem pages for Qualcomm, Shannon and MediaTek (with root or Shizuku): serving cells, CA, MIMO, signaling, events and
   more.
 - Modem logs with replay; a map with the track and your own cell files.
 - Forcing: technologies, bands, frequency and cell locks.

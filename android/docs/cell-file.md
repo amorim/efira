@@ -96,7 +96,7 @@ to be in each row. Sites that should look different from the rest (planned ones,
 name of their own in `operator`.
 
 A tap on an operator in «My files» takes its sites off the map and out of the search, and back; a long press leaves only
-its. The modem's cells are named by the hidden ones all the same.
+its sites. The modem's cells are named by the hidden ones all the same.
 
 Networks whose marks would cover each other even close up, as on a shared mast, stand side by side, the one with the most
 sites first.

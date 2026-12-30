@@ -3,7 +3,7 @@
 Modem logs from Efira (`.mlog`), iPhone baseband traces from a sysdiagnose, and field-test logs (`.trp`, `.log`, `.log.gz`)
 in the browser — on your own computer.
 The logs are read by the app's own decoders, so the viewer shows what the phone showed: every page of the modem,
-signalling decoded field by field, charts, events and the drive on the map, played back second by second.
+signaling decoded field by field, charts, events and the drive on the map, played back second by second.
 
 Everything stays on your machine: the viewer listens on `127.0.0.1` only, and an open log's copy is deleted after five
 minutes without use. The map's tiles come from their public servers (OpenStreetMap, OpenFreeMap,
