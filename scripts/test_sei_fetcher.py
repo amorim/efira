@@ -344,6 +344,23 @@ class SeiFetcherTests(unittest.TestCase):
         self.assertEqual(len(store.sites), 0)
         self.assertFalse(lic_approved[0].get("is_sei", False))
 
+    def test_uf_drop_overrides(self) -> None:
+        overrides = bac.parse_uf_drop_overrides("SP=1000, mg=400")
+        self.assertEqual(overrides, {"SP": 1000, "MG": 400})
+
+        prev = {"SP": 26572, "RJ": 10822, "MG": 14341}
+        # SP drop of 383 passes with SP=1000; RJ drop of 150 passes with default 200
+        curr_ok = {"SP": 26189, "RJ": 10672, "MG": 14000}
+        self.assertEqual(bac.find_suspicious_uf_drops(curr_ok, prev, 200, overrides), [])
+
+        # SP drop of 1000 triggers override; RJ drop of 200 triggers default
+        curr_bad = {"SP": 25572, "RJ": 10622, "MG": 14341}
+        drops = bac.find_suspicious_uf_drops(curr_bad, prev, 200, overrides)
+        self.assertEqual(
+            drops,
+            [("RJ", 10822, 10622, 200, 200), ("SP", 26572, 25572, 1000, 1000)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

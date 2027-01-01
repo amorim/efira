@@ -2,8 +2,10 @@ name: Daily Anatel Data Cache
 
 on:
   schedule:
-    # 12:00 PM GMT-3 (America/Sao_Paulo) = 15:00 UTC every day
-    - cron: '0 15 * * *'
+    # Target 12:00 PM GMT-3 (America/Sao_Paulo) = 15:00 UTC every day.
+    # Use an off-peak minute (:47 at 14:xx UTC = 11:47 GMT-3) to avoid GitHub Actions'
+    # top-of-the-hour (:00) cron queue congestion that previously delayed runs to ~18:00 GMT-3.
+    - cron: '47 14 * * *'
   workflow_dispatch:
     inputs:
       sei_force_backfill:
@@ -50,6 +52,7 @@ jobs:
             --retries 5 \
             --min-sites 50000 \
             --max-uf-drop 200 \
+            --max-uf-drop-override SP=1000 \
             --preset 6 \
             $EXTRA_ARGS 2>&1 | tee build.log
           ls -lh dist/

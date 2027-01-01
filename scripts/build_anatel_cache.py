@@ -1127,6 +1127,50 @@ def encode_binary(sites: List[dict], generated_at: int, equipments: Optional[Lis
     return bytes(buf)
 
 
+def parse_uf_drop_overrides(raw: str) -> Dict[str, int]:
+    """Parses comma-separated per-UF drop threshold overrides, e.g. 'SP=1000,MG=500'."""
+    overrides: Dict[str, int] = {}
+    if not raw:
+        return overrides
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"Invalid --max-uf-drop-override entry '{item}' (expected UF=COUNT)")
+        uf_raw, count_raw = item.split("=", 1)
+        uf = uf_raw.strip().upper()
+        if len(uf) != 2 or not uf.isalpha():
+            raise ValueError(f"Invalid UF '{uf_raw}' in --max-uf-drop-override")
+        try:
+            threshold = int(count_raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"Invalid threshold '{count_raw}' for {uf} in --max-uf-drop-override") from exc
+        if threshold < 0:
+            raise ValueError(f"Threshold for {uf} must be >= 0, got {threshold}")
+        overrides[uf] = threshold
+    return overrides
+
+
+def find_suspicious_uf_drops(
+    uf_counts: Dict[str, int],
+    prev_uf_counts: Dict[str, int],
+    default_max_drop: int,
+    overrides: Optional[Dict[str, int]] = None,
+) -> List[Tuple[str, int, int, int, int]]:
+    """Returns [(uf, prev_cnt, new_cnt, drop, threshold)] for UFs meeting/exceeding their drop limit."""
+    ov = overrides or {}
+    drops: List[Tuple[str, int, int, int, int]] = []
+    for uf, new_cnt in sorted(uf_counts.items()):
+        prev_cnt = prev_uf_counts.get(uf)
+        if prev_cnt is None:
+            continue
+        threshold = ov.get(uf, default_max_drop)
+        if threshold > 0 and (prev_cnt - new_cnt) >= threshold:
+            drops.append((uf, prev_cnt, new_cnt, prev_cnt - new_cnt, threshold))
+    return drops
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build compressed Anatel binary cache for Efira")
     parser.add_argument("--out-dir", type=Path, default=Path("dist"), help="Output directory")
@@ -1135,6 +1179,12 @@ def main() -> int:
     parser.add_argument("--retries", type=int, default=5, help="Retries per UF on transient errors")
     parser.add_argument("--min-sites", type=int, default=50000, help="Minimum expected total site count")
     parser.add_argument("--max-uf-drop", type=int, default=200, help="Abort if any UF drops by >= this many sites vs previous manifest")
+    parser.add_argument(
+        "--max-uf-drop-override",
+        type=str,
+        default="",
+        help="Comma-separated per-UF drop threshold overrides, e.g. 'SP=1000,MG=400'",
+    )
     parser.add_argument(
         "--prev-manifest-url",
         type=str,
@@ -1164,6 +1214,7 @@ def main() -> int:
     args = parser.parse_args()
 
     t0 = time.time()
+    uf_drop_overrides = parse_uf_drop_overrides(args.max_uf_drop_override)
     prev_uf_counts = fetch_previous_uf_counts(args.prev_manifest_url)
     if prev_uf_counts:
         print(f"[check] Loaded previous manifest baseline ({sum(prev_uf_counts.values())} sites across {len(prev_uf_counts)} UFs)", flush=True)
@@ -1209,19 +1260,15 @@ def main() -> int:
         print(f"ERROR: Aborting cache publish — 0 sites parsed for UFs: {', '.join(sorted(zero_ufs))}", file=sys.stderr)
         return 1
 
-    if prev_uf_counts and args.max_uf_drop > 0:
-        drops = []
-        for uf, new_cnt in sorted(uf_counts.items()):
-            prev_cnt = prev_uf_counts.get(uf)
-            if prev_cnt is not None and (prev_cnt - new_cnt) >= args.max_uf_drop:
-                drops.append((uf, prev_cnt, new_cnt, prev_cnt - new_cnt))
+    if prev_uf_counts and (args.max_uf_drop > 0 or uf_drop_overrides):
+        drops = find_suspicious_uf_drops(uf_counts, prev_uf_counts, args.max_uf_drop, uf_drop_overrides)
         if drops:
             print(
-                f"ERROR: Aborting cache publish — suspicious site drop (>= {args.max_uf_drop}) detected (likely incomplete Anatel CSV):",
+                "ERROR: Aborting cache publish — suspicious site drop detected (likely incomplete Anatel CSV):",
                 file=sys.stderr,
             )
-            for uf, prev_cnt, new_cnt, diff in drops:
-                print(f"  - {uf}: {prev_cnt} -> {new_cnt} (-{diff} sites)", file=sys.stderr)
+            for uf, prev_cnt, new_cnt, diff, threshold in drops:
+                print(f"  - {uf}: {prev_cnt} -> {new_cnt} (-{diff} sites, limit {threshold})", file=sys.stderr)
             return 1
 
     unique_lic_ids = {s["id"] for s in all_sites}
