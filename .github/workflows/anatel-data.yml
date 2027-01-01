@@ -1,11 +1,8 @@
 name: Daily Anatel Data Cache
 
+# Triggered daily at 12:00 PM GMT-3 (15:00 UTC) via workflow_dispatch from the Oracle VM cron job
+# (GitHub Actions scheduled cron runs on shared free runners are delayed 4–9 hours at peak UTC times).
 on:
-  schedule:
-    # Target 12:00 PM GMT-3 (America/Sao_Paulo) = 15:00 UTC every day.
-    # Use an off-peak minute (:47 at 14:xx UTC = 11:47 GMT-3) to avoid GitHub Actions'
-    # top-of-the-hour (:00) cron queue congestion that previously delayed runs to ~18:00 GMT-3.
-    - cron: '47 14 * * *'
   workflow_dispatch:
     inputs:
       sei_force_backfill:
