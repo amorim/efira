@@ -17,6 +17,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: anatel-data-cache
+  cancel-in-progress: false
+
 jobs:
   build-cache:
     runs-on: ubuntu-latest
@@ -57,19 +61,37 @@ jobs:
 
       - name: Publish rolling anatel-data release
         if: success()
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: anatel-data
-          name: Anatel Preloaded Database (Daily Cache)
-          body: |
-            Automatically generated daily at 12:00 (GMT-3) from Anatel Licenciamento (all 27 Brazilian states) merged with pending cell site filings from Anatel SEI.
-            Used by Efira Anatel to load all ~118k+ cell sites in seconds.
-          prerelease: true
-          make_latest: "false"
-          files: |
-            dist/anatel-sites.bin.xz
-            dist/anatel-manifest.json
-            dist/sei-cache.json.xz
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="anatel-data"
+          TITLE="Anatel Preloaded Database (Daily Cache)"
+          BODY="Automatically generated daily at 12:00 (GMT-3) from Anatel Licenciamento (all 27 Brazilian states) merged with pending cell site filings from Anatel SEI.
+          Used by Efira Anatel to load all ~118k+ cell sites in seconds."
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TITLE" --notes "$BODY" --prerelease --latest=false
+          fi
+
+          # Upload data blobs first and manifest LAST so clients never read a manifest pointing to a missing file.
+          # Retry transient GitHub release upload errors (5xx / connection reset / asset collision).
+          upload_with_retry() {
+            local file="$1"
+            for attempt in 1 2 3 4; do
+              echo "Uploading ${file} (attempt ${attempt}/4)..."
+              if gh release upload "$TAG" "$file" --clobber; then
+                return 0
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "ERROR: Failed to upload ${file} after 4 attempts" >&2
+            return 1
+          }
+
+          upload_with_retry dist/anatel-sites.bin.xz
+          upload_with_retry dist/sei-cache.json.xz
+          upload_with_retry dist/anatel-manifest.json
 
       - name: Prepare failure log excerpt
         id: fail_log
