@@ -376,7 +376,7 @@ fun AnatelSiteCard(
                     val headerLabel = when {
                         site.isSeiUpgrade && !proto.isNullOrBlank() -> "SEI Upgrade · $proto"
                         site.isSeiUpgrade -> "SEI Pending Upgrade"
-                        !proto.isNullOrBlank() -> "SEI Process · $proto"
+                        !proto.isNullOrBlank() -> "SEI File Number · $proto"
                         else -> "Anatel SEI Filing"
                     }
                     val descLabel = if (site.isSeiUpgrade) {
