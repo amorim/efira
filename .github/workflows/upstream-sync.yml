@@ -131,15 +131,25 @@ jobs:
         id: release_prep
         if: steps.merge.outputs.status == 'ok' && steps.tests.outcome == 'success' && steps.build.outcome == 'success' && steps.remote_helpers.outcome == 'success'
         run: |
-          BUILD_NUM=$(git rev-list --count HEAD)
-          VER_LABEL=$(python3 -c 'import re; t=open("android/app/build.gradle.kts").read(); print(re.search(r"val\s+versionLabel\s*=\s*\"([^\"]+)\"", t).group(1))')
-          TAG="v${VER_LABEL}-anatel.${BUILD_NUM}"
+          git fetch --tags origin
+          TAG=$(python3 - <<'PY'
+          import re, subprocess
+          gradle = open("android/app/build.gradle.kts", encoding="utf-8").read()
+          label = re.search(r'val\s+versionLabel\s*=\s*"([^"]+)"', gradle).group(1)
+          base_ver = label.split("-", 1)[0]
+          tags = subprocess.check_output(["git", "tag", "-l", f"v{base_ver}-anatel.*"], text=True).splitlines()
+          pat = re.compile(rf"^v{re.escape(base_ver)}-anatel\.(\d+)$")
+          nums = [int(m.group(1)) for t in tags if (m := pat.match(t.strip()))]
+          next_num = (max(nums) if nums else 0) + 1
+          print(f"v{base_ver}-anatel.{next_num}")
+          PY
+          )
           OUT="efira-${TAG}.apk"
           cp android/app/build/outputs/apk/release/app-release.apk "$OUT"
           sha256sum "$OUT" > "${OUT}.sha256"
           python3 scripts/generate_version_json.py --apk "$OUT" --out version.json
           git push origin main
-          git tag "$TAG"
+          git tag -a "$TAG" -m "Efira Anatel $TAG"
           git push origin "$TAG"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "apk=$OUT" >> "$GITHUB_OUTPUT"

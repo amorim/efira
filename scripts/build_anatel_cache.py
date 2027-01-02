@@ -80,40 +80,44 @@ def normalize_tech(raw: str) -> Optional[str]:
     return None
 
 
+ENTITY_ALIASES: List[Tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bTELEFONICA\b"), "Vivo"),
+    (re.compile(r"\bVIVO\b"), "Vivo"),
+    (re.compile(r"\bGARLIAVA\b"), "Vivo"),
+    (re.compile(r"\bCLARO\b"), "Claro"),
+    (re.compile(r"\bNEXTEL\b"), "Claro"),
+    (re.compile(r"\bJONAVA\b"), "Claro"),
+    (re.compile(r"\bTIM\b"), "TIM"),
+    (re.compile(r"\bCOZANI\b"), "TIM"),
+    (re.compile(r"\bALGAR\b"), "Algar"),
+    (re.compile(r"\bCTBC\b"), "Algar"),
+    (re.compile(r"\bBRISANET\b"), "Brisanet"),
+    (re.compile(r"\bUNIFIQUE\b"), "Unifique"),
+    (re.compile(r"\bAMAZONIA\b.*\bTELECOM"), "Unifique"),
+    (re.compile(r"\bSERCOMTEL\b"), "Sercomtel"),
+    (re.compile(r"\bIEZ\b"), "Iez! Telecom"),
+    (re.compile(r"\bCLOUD2U\b"), "Iez! Telecom"),
+    (re.compile(r"\bLIGGA\b"), "Ligga"),
+    (re.compile(r"\bCOPEL\b"), "Ligga"),
+    (re.compile(r"\bGLOBO\b"), "Globo"),
+    (re.compile(r"\bWINITY\b"), "Winity"),
+    (re.compile(r"\bHIGHLINE\b"), "Highline"),
+    (re.compile(r"\bAMERICAN TOWER\b"), "American Tower"),
+    (re.compile(r"\bVELOSO\b"), "Veloso"),
+    (re.compile(r"\bSKY\b"), "Sky"),
+    (re.compile(r"\bOI\s+(?:MOVEL|S\.?A\.?)\b"), "Oi"),
+]
+
+
 def normalize_entity(raw: str) -> str:
     trimmed = raw.strip()
     if not trimmed:
         return "Unknown"
-    lower = strip_accents(trimmed).lower()
-    if "telef" in lower or "vivo" in lower or "garliava" in lower:
-        return "Vivo"
-    if "claro" in lower or "jonava" in lower:
-        return "Claro"
-    if lower.startswith("tim ") or lower == "tim" or "tim s" in lower or "cozani" in lower:
-        return "TIM"
-    if "algar" in lower:
-        return "Algar"
-    if "brisanet" in lower:
-        return "Brisanet"
-    if "unifique" in lower:
-        return "Unifique"
-    if "iez" in lower:
-        return "Iez! Telecom"
-    if "sercomtel" in lower:
-        return "Sercomtel"
-    if "ligga" in lower:
-        return "Ligga"
-    if "winity" in lower:
-        return "Winity"
-    if "globo comunicacao" in lower:
-        return "Globo"
-    if "veloso" in lower:
-        return "Veloso"
-    if lower.startswith("sky ") or lower == "sky":
-        return "Sky"
-    if "oi movel" in lower or "oi s.a" in lower:
-        return "Oi"
-    return trimmed
+    folded = strip_accents(trimmed).upper()
+    for pattern, canonical in ENTITY_ALIASES:
+        if pattern.search(folded):
+            return canonical
+    return trimmed.title()
 
 
 def normalize_equipment_code(raw: str) -> Optional[str]:
@@ -183,39 +187,64 @@ def parse_emission_bw_mhz(raw: str) -> Optional[float]:
 
 
 def frequency_to_band(tech: str, freq_mhz: Optional[float]) -> str:
-    if freq_mhz is None or freq_mhz <= 0.0:
+    if freq_mhz is None or math.isnan(freq_mhz) or freq_mhz <= 0.0:
         return "?"
     if tech == "CDMA":
-        if freq_mhz <= 894.0:
+        if 824.0 <= freq_mhz <= 894.0:
             return "BC0"
-        if freq_mhz <= 1990.0:
+        if 1850.0 <= freq_mhz <= 1990.0:
             return "BC1"
-        return "BC?"
-    if freq_mhz <= 468.0:
+        return "?"
+    if tech == "GSM":
+        if 869.0 <= freq_mhz <= 894.0:
+            return "5"
+        if 925.0 <= freq_mhz <= 960.0:
+            return "8"
+        if 1805.0 <= freq_mhz <= 1880.0:
+            return "3"
+        if 1930.0 <= freq_mhz <= 1990.0:
+            return "2"
+        return "?"
+    if tech == "WCDMA":
+        if 869.0 <= freq_mhz <= 894.0:
+            return "5"
+        if 925.0 <= freq_mhz <= 960.0:
+            return "8"
+        if 1805.0 <= freq_mhz <= 1880.0:
+            return "3"
+        if 1930.0 <= freq_mhz <= 1990.0:
+            return "2"
+        if 2110.0 <= freq_mhz <= 2170.0:
+            return "1"
+        return "?"
+    # LTE & NR
+    if 450.0 <= freq_mhz <= 470.0:
         return "31"
-    if freq_mhz <= 803.0:
+    if 758.0 <= freq_mhz <= 803.0:
         return "28"
-    if freq_mhz <= 894.0:
+    if 869.0 <= freq_mhz <= 894.0:
         return "5"
-    if freq_mhz <= 960.0:
+    if 925.0 <= freq_mhz <= 960.0:
         return "8"
-    if freq_mhz <= 1880.0:
+    if 1427.0 <= freq_mhz <= 1518.0:
+        return "32"
+    if 1805.0 <= freq_mhz <= 1880.0:
         return "3"
-    if 1980.0 <= freq_mhz <= 1990.0:
-        return "CDMA1"
-    if freq_mhz <= 2170.0:
+    if 1930.0 <= freq_mhz <= 1990.0:
+        return "2"
+    if 2110.0 <= freq_mhz <= 2170.0:
         return "1"
-    if freq_mhz <= 2400.0:
+    if 2300.0 <= freq_mhz <= 2400.0:
         return "40"
-    if 2570.0 < freq_mhz < 2620.0:
+    if 2570.0 <= freq_mhz <= 2620.0:
         return "38"
-    if freq_mhz <= 2690.0:
+    if 2620.0 <= freq_mhz <= 2690.0:
         return "7"
-    if freq_mhz <= 3800.0:
+    if 3300.0 <= freq_mhz <= 3800.0:
         return "78"
-    if freq_mhz <= 27500.0:
+    if 24250.0 <= freq_mhz <= 27500.0:
         return "258"
-    return str(int(freq_mhz))
+    return "?"
 
 
 def parse_coordinate(raw: str, is_lat: bool, uf: str) -> Optional[float]:
@@ -678,6 +707,9 @@ def parse_csv_stream(stream: io.TextIOBase, fallback_uf: str) -> List[dict]:
         freq_rx = parse_double(get(header.freq_rx))
         bw_mhz = parse_emission_bw_mhz(get(header.emission))
         band = frequency_to_band(tech, freq_tx if freq_tx is not None else freq_rx)
+        # Band 78 (3.5 GHz) and 258 (26 GHz) are strictly 5G NR in Brazil; Anatel occasionally mislabels them as LTE
+        if band in ("78", "258") and tech == "LTE":
+            tech = "NR"
 
         az_raw = parse_double(get(header.azimuth))
         az = (int(az_raw) % 360) if (az_raw is not None and 0.0 <= az_raw <= 360.0) else None
@@ -894,7 +926,7 @@ def load_equipments(path: Path) -> List[dict]:
         raw_id = str(fields.get("anatel_id", "")).strip()
         if not raw_id:
             continue
-        anatel_id = raw_id.zfill(12)
+        anatel_id = raw_id.zfill(12) if raw_id.isdigit() else raw_id
         vendor = str(fields.get("vendor", "")).replace("&amp;", "&").strip()
         raw_names = fields.get("names")
         names_list: List[str] = []

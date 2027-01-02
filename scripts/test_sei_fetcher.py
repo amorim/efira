@@ -404,6 +404,90 @@ class SeiFetcherTests(unittest.TestCase):
             [("RJ", 10822, 10622, 200, 200), ("SP", 26572, 25572, 1000, 1000)],
         )
 
+    def test_entity_normalization_and_band_coercion_refinements(self) -> None:
+        # Strict word-boundary matching: substrings inside unrelated names must NOT false-match
+        self.assertEqual(bac.normalize_entity("TECSOIL ENGENHARIA LTDA"), "Tecsoil Engenharia Ltda")
+        self.assertEqual(bac.normalize_entity("PREFEITURA DE MONTES CLAROS"), "Prefeitura De Montes Claros")
+        self.assertEqual(bac.normalize_entity("OTIM SERVICOS LTDA"), "Otim Servicos Ltda")
+        # Canonical carrier aliases from celltowermap
+        self.assertEqual(bac.normalize_entity("AMAZONIA SERVICOS DIGITAIS E TELECOMUNICACOES S.A."), "Unifique")
+        self.assertEqual(bac.normalize_entity("NEXTEL TELECOMUNICACOES LTDA"), "Claro")
+        self.assertEqual(bac.normalize_entity("CLOUD2U INDUSTRIA E COMERCIO"), "Iez! Telecom")
+        self.assertEqual(bac.normalize_entity("COPEL TELECOMUNICACOES S.A."), "Ligga")
+        self.assertEqual(bac.normalize_entity("CTBC CELULAR S.A."), "Algar")
+        self.assertEqual(bac.normalize_entity("OI MOVEL S.A."), "Oi")
+        self.assertEqual(bac.normalize_entity("OI S.A."), "Oi")
+        self.assertEqual(bac.normalize_entity("HIGHLINE DO BRASIL II"), "Highline")
+        self.assertEqual(bac.normalize_entity("AMERICAN TOWER DO BRASIL"), "American Tower")
+
+        # Tech-aware frequency_to_band with strict bounds (B2, B32, out-of-band -> "?")
+        self.assertEqual(bac.frequency_to_band("LTE", 1950.0), "2")
+        self.assertEqual(bac.frequency_to_band("LTE", 1450.0), "32")
+        self.assertEqual(bac.frequency_to_band("LTE", 10000.0), "?")
+        self.assertEqual(bac.frequency_to_band("GSM", 2140.0), "?")
+
+        # Band 78 / 258 mislabeled as LTE in SEI Planilha must be coerced to NR
+        rows = [
+            HEADER,
+            [
+                "novo", "u1", "", "NR_MISLABELED", "",
+                "SP", "Sao Paulo", "Av Paulista", "100",
+                "-23.5614", "-46.6558", "LTE", "",
+                "3550.0", "3550.0", "100MG7W", "0.0",
+                "65.0", "30.0", "0.0", "24.0", "200.0",
+                "116672103257", "0", "",
+            ],
+        ]
+        deltas = sf.parse_planilha_bytes(_make_xlsx(rows), "AMAZONIA TELECOM", "53500.200001/2026-01", "2026-12-28")
+        self.assertEqual(len(deltas), 1)
+        self.assertEqual(deltas[0]["entity"], "Unifique")
+        self.assertEqual(deltas[0]["rows"][0]["tech"], "NR")
+        self.assertEqual(deltas[0]["rows"][0]["band"], "78")
+
+    def test_sei_reconcile_deterministic_colocated_tie_breaking_and_entity_reload(self) -> None:
+        # Cached SEI site with old un-normalized entity name ("AMAZONIA TELECOM") re-normalizes on load
+        cached_site = {
+            "sei_key": "k_coloc",
+            "synthetic_id": sf.SEI_SYNTHETIC_ID_BASE + 123,
+            "station_id": None,
+            "entity": "AMAZONIA TELECOM",
+            "indicative_name": "SC_JOIN_01",
+            "infra_id": "",
+            "uf": "SC",
+            "city": "Joinville",
+            "address": "Rua XV",
+            "lat": -26.30,
+            "lon": -48.84,
+            "sei_protocol": "53500.200002/2026-01",
+            "sei_date": "2026-12-28",
+            "first_sei_date": "2026-12-28",
+            "channels": {
+                "c1": {"tech": "LTE", "band": "78", "tx": 3550.0, "rx": 3550.0, "bw": 100.0, "az": 0},
+            },
+        }
+        lic_a = {
+            "id": 1015000001, "uf": "SC", "city": "Joinville", "addr": "Rua XV", "ent": "Unifique",
+            "lat": -26.30, "lon": -48.84, "mask": bac.TECH_TO_BIT["LTE"],
+            "techs": [{"t": "LTE", "b": [{"b": "7", "c": [], "p": 40.0, "r": None, "a": None, "d": "2025-01-01", "nm": None}], "s": []}],
+        }
+        lic_b = {**lic_a, "id": 1015000002, "techs": [{"t": "LTE", "b": [{"b": "7", "c": [], "p": 40.0, "r": None, "a": None, "d": "2025-01-01", "nm": None}], "s": []}]}
+
+        # Match order must be deterministic regardless of whether lic_a or lic_b appears first
+        s1 = sf.SeiSiteStore([cached_site])
+        l1_ab = [dict(lic_a, techs=[dict(lic_a["techs"][0])]), dict(lic_b, techs=[dict(lic_b["techs"][0])])]
+        sf.reconcile_sei_with_licenciamento(s1, l1_ab, prune_matched=False)
+        self.assertTrue(l1_ab[0].get("is_sei"))
+        self.assertFalse(l1_ab[1].get("is_sei", False))
+        # Mislabeled cached LTE:78 must also coerce to NR:78
+        self.assertEqual(l1_ab[0]["sei_upgraded_bands"], ["NR:78"])
+
+        s2 = sf.SeiSiteStore([cached_site])
+        l2_ba = [dict(lic_b, techs=[dict(lic_b["techs"][0])]), dict(lic_a, techs=[dict(lic_a["techs"][0])])]
+        sf.reconcile_sei_with_licenciamento(s2, l2_ba, prune_matched=False)
+        self.assertFalse(l2_ba[0].get("is_sei", False))
+        self.assertTrue(l2_ba[1].get("is_sei"))
+        self.assertEqual(l2_ba[1]["id"], 1015000001)
+
 
 if __name__ == "__main__":
     unittest.main()

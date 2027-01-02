@@ -129,7 +129,7 @@ object AnatelCsvParser {
 
         fun get(index: Int): String = if (index in fields.indices) fields[index].trim() else ""
 
-        val tech = AnatelTech.fromCode(get(header.tech)) ?: return null
+        val rawTech = AnatelTech.fromCode(get(header.tech)) ?: return null
         val stationId = get(header.stationId).toLongOrNull() ?: return null
         val uf = get(header.uf).uppercase(Locale.ROOT).ifEmpty { fallbackUf }
 
@@ -141,7 +141,9 @@ object AnatelCsvParser {
         val freqTx = parseDouble(get(header.freqTx))
         val freqRx = parseDouble(get(header.freqRx))
         val bwMhz = SpectrumAggregator.parseEmissionBwMhz(get(header.emission))
-        val band = frequencyToBand(tech, freqTx ?: freqRx)
+        val band = frequencyToBand(rawTech, freqTx ?: freqRx)
+        // Band 78 (3.5 GHz) and 258 (26 GHz) are strictly 5G NR in Brazil; Anatel occasionally mislabels them as LTE.
+        val tech = if ((band == "78" || band == "258") && rawTech == AnatelTech.LTE) AnatelTech.NR else rawTech
 
         val azRaw = parseDouble(get(header.azimuth))
         val azimuth = azRaw?.toInt()?.takeIf { it in 0..360 }?.let { it % 360 }
@@ -272,54 +274,98 @@ object AnatelCsvParser {
 
     private val NORTHERN_UFS = setOf("RR", "AP", "AM", "PA")
 
-    /** Maps downlink/transmit frequency (MHz) to 3GPP band number (matching Brazilian allocations). */
+    private val ENTITY_ALIASES: List<Pair<Regex, String>> = listOf(
+        Regex("""\bTELEFONICA\b""") to "Vivo",
+        Regex("""\bVIVO\b""") to "Vivo",
+        Regex("""\bGARLIAVA\b""") to "Vivo",
+        Regex("""\bCLARO\b""") to "Claro",
+        Regex("""\bNEXTEL\b""") to "Claro",
+        Regex("""\bJONAVA\b""") to "Claro",
+        Regex("""\bTIM\b""") to "TIM",
+        Regex("""\bCOZANI\b""") to "TIM",
+        Regex("""\bALGAR\b""") to "Algar",
+        Regex("""\bCTBC\b""") to "Algar",
+        Regex("""\bBRISANET\b""") to "Brisanet",
+        Regex("""\bUNIFIQUE\b""") to "Unifique",
+        Regex("""\bAMAZONIA\b.*\bTELECOM""") to "Unifique",
+        Regex("""\bSERCOMTEL\b""") to "Sercomtel",
+        Regex("""\bIEZ\b""") to "Iez! Telecom",
+        Regex("""\bCLOUD2U\b""") to "Iez! Telecom",
+        Regex("""\bLIGGA\b""") to "Ligga",
+        Regex("""\bCOPEL\b""") to "Ligga",
+        Regex("""\bGLOBO\b""") to "Globo",
+        Regex("""\bWINITY\b""") to "Winity",
+        Regex("""\bHIGHLINE\b""") to "Highline",
+        Regex("""\bAMERICAN TOWER\b""") to "American Tower",
+        Regex("""\bVELOSO\b""") to "Veloso",
+        Regex("""\bSKY\b""") to "Sky",
+        Regex("""\bOI\s+(?:MOVEL|S\.?A\.?)\b""") to "Oi",
+    )
+
+    /** Maps downlink/transmit frequency (MHz) to canonical 3GPP band number (matching Brazilian allocations). */
     fun frequencyToBand(tech: AnatelTech, freqMhz: Double?): String {
-        if (freqMhz == null || freqMhz <= 0.0) return "?"
-        if (tech == AnatelTech.CDMA) {
-            return when {
-                freqMhz <= 894.0 -> "BC0"
-                freqMhz <= 1990.0 -> "BC1"
-                else -> "BC?"
+        if (freqMhz == null || freqMhz.isNaN() || freqMhz <= 0.0) return "?"
+        return when (tech) {
+            AnatelTech.CDMA -> when {
+                freqMhz in 824.0..894.0 -> "BC0"
+                freqMhz in 1850.0..1990.0 -> "BC1"
+                else -> "?"
             }
-        }
-        return when {
-            freqMhz <= 468.0 -> "31"
-            freqMhz <= 803.0 -> "28"
-            freqMhz <= 894.0 -> "5"
-            freqMhz <= 960.0 -> "8"
-            freqMhz <= 1880.0 -> "3"
-            freqMhz in 1980.0..1990.0 -> "CDMA1"
-            freqMhz <= 2170.0 -> "1"
-            freqMhz <= 2400.0 -> "40"
-            freqMhz > 2570.0 && freqMhz < 2620.0 -> "38"
-            freqMhz <= 2690.0 -> "7"
-            freqMhz <= 3800.0 -> "78"
-            freqMhz <= 27500.0 -> "258"
-            else -> freqMhz.toInt().toString()
+            AnatelTech.GSM -> when {
+                freqMhz in 869.0..894.0 -> "5"
+                freqMhz in 925.0..960.0 -> "8"
+                freqMhz in 1805.0..1880.0 -> "3"
+                freqMhz in 1930.0..1990.0 -> "2"
+                else -> "?"
+            }
+            AnatelTech.WCDMA -> when {
+                freqMhz in 869.0..894.0 -> "5"
+                freqMhz in 925.0..960.0 -> "8"
+                freqMhz in 1805.0..1880.0 -> "3"
+                freqMhz in 1930.0..1990.0 -> "2"
+                freqMhz in 2110.0..2170.0 -> "1"
+                else -> "?"
+            }
+            AnatelTech.LTE, AnatelTech.NR -> when {
+                freqMhz in 450.0..470.0 -> "31"
+                freqMhz in 758.0..803.0 -> "28"
+                freqMhz in 869.0..894.0 -> "5"
+                freqMhz in 925.0..960.0 -> "8"
+                freqMhz in 1427.0..1518.0 -> "32"
+                freqMhz in 1805.0..1880.0 -> "3"
+                freqMhz in 1930.0..1990.0 -> "2"
+                freqMhz in 2110.0..2170.0 -> "1"
+                freqMhz in 2300.0..2400.0 -> "40"
+                freqMhz in 2570.0..2620.0 -> "38"
+                freqMhz in 2620.0..2690.0 -> "7"
+                freqMhz in 3300.0..3800.0 -> "78"
+                freqMhz in 24250.0..27500.0 -> "258"
+                else -> "?"
+            }
         }
     }
 
-    /** Normalizes Brazilian operator legal names to clean display names while preserving unknown operators. */
+    /** Normalizes Brazilian operator legal names using strict word-boundary matching. */
     fun normalizeEntity(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return "Unknown"
-        val lower = stripAccents(trimmed).lowercase(Locale.ROOT)
-        return when {
-            lower.contains("telef") || lower.contains("vivo") || lower.contains("garliava") -> "Vivo"
-            lower.contains("claro") || lower.contains("jonava") -> "Claro"
-            lower.startsWith("tim ") || lower == "tim" || lower.contains("tim s") || lower.contains("cozani") -> "TIM"
-            lower.contains("algar") -> "Algar"
-            lower.contains("brisanet") -> "Brisanet"
-            lower.contains("unifique") -> "Unifique"
-            lower.contains("iez") -> "Iez! Telecom"
-            lower.contains("sercomtel") -> "Sercomtel"
-            lower.contains("ligga") -> "Ligga"
-            lower.contains("winity") -> "Winity"
-            lower.contains("globo comunicacao") -> "Globo"
-            lower.contains("veloso") -> "Veloso"
-            lower.contains("sky ") || lower == "sky" -> "Sky"
-            lower.contains("oi movel") || lower.contains("oi s.a") -> "Oi"
-            else -> trimmed
+        val folded = stripAccents(trimmed).uppercase(Locale.ROOT)
+        for ((pattern, canonical) in ENTITY_ALIASES) {
+            if (pattern.containsMatchIn(folded)) return canonical
+        }
+        return toTitleCase(trimmed)
+    }
+
+    private fun toTitleCase(input: String): String = buildString(input.length) {
+        var newWord = true
+        for (c in input) {
+            if (c.isLetterOrDigit()) {
+                append(if (newWord) c.titlecaseChar() else c.lowercaseChar())
+                newWord = false
+            } else {
+                append(c)
+                newWord = true
+            }
         }
     }
 

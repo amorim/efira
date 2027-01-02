@@ -605,4 +605,32 @@ class AnatelUnitTest {
         assertEquals(setOf("NR:78"), seiUp.seiUpgradedBands)
         assertEquals("SITE_2000", seiUp.indicativeName)
     }
+
+    @Test
+    fun csvParser_strictWordBoundaryEntitiesAndNrBandCoercion() {
+        assertEquals("Tecsoil Engenharia Ltda", AnatelCsvParser.normalizeEntity("TECSOIL ENGENHARIA LTDA"))
+        assertEquals("Prefeitura De Montes Claros", AnatelCsvParser.normalizeEntity("PREFEITURA DE MONTES CLAROS"))
+        assertEquals("Unifique", AnatelCsvParser.normalizeEntity("AMAZONIA SERVICOS DIGITAIS E TELECOMUNICACOES S.A."))
+        assertEquals("Claro", AnatelCsvParser.normalizeEntity("NEXTEL TELECOMUNICACOES LTDA"))
+        assertEquals("Iez! Telecom", AnatelCsvParser.normalizeEntity("CLOUD2U INDUSTRIA E COMERCIO"))
+        assertEquals("Ligga", AnatelCsvParser.normalizeEntity("COPEL TELECOMUNICACOES S.A."))
+        assertEquals("Algar", AnatelCsvParser.normalizeEntity("CTBC CELULAR S.A."))
+        assertEquals("Oi", AnatelCsvParser.normalizeEntity("OI MOVEL S.A."))
+        assertEquals("Highline", AnatelCsvParser.normalizeEntity("HIGHLINE DO BRASIL II"))
+        assertEquals("American Tower", AnatelCsvParser.normalizeEntity("AMERICAN TOWER DO BRASIL"))
+
+        assertEquals("2", AnatelCsvParser.frequencyToBand(AnatelTech.LTE, 1950.0))
+        assertEquals("32", AnatelCsvParser.frequencyToBand(AnatelTech.LTE, 1450.0))
+        assertEquals("?", AnatelCsvParser.frequencyToBand(AnatelTech.LTE, 10000.0))
+
+        // Band 78 mislabeled as LTE must be coerced to NR
+        val header = AnatelCsvParser.parseHeader(standardHeaderLine)!!
+        val mislabeledN78 =
+            """"LIC-LIC-01","AMAZONIA TELECOM","50409146447","010","59072012","9999","AV A","","SC","4209102","100MG7W","LTE","","","3550","3550","20","FB","","NA","760","024731703257","24","25","65","2.0","X","30","116672103257","200","-26.30","-48.84","G","2025-01-01","2025-01-01","","abc","2030-01-01","","","Joinville""""
+        val parsed = AnatelCsvParser.parseLine(mislabeledN78, header, "SC")
+        assertNotNull(parsed)
+        assertEquals("Unifique", parsed!!.entity)
+        assertEquals(AnatelTech.NR, parsed.tech)
+        assertEquals("78", parsed.band)
+    }
 }

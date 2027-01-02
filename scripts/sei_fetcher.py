@@ -478,9 +478,9 @@ def parse_planilha_bytes(
             continue
 
         row_ent = get(i_ent)
-        eff_entity = bac.normalize_entity(row_ent) if row_ent else entity
+        eff_entity = bac.normalize_entity(row_ent) if row_ent else bac.normalize_entity(entity)
         if eff_entity == "Unknown" and entity != "Unknown":
-            eff_entity = entity
+            eff_entity = bac.normalize_entity(entity)
 
         raw_sid = get(i_sid)
         station_id: Optional[int] = None
@@ -513,6 +513,9 @@ def parse_planilha_bytes(
         freq_rx = bac.parse_double(get(i_rx))
         bw_mhz = bac.parse_emission_bw_mhz(get(i_em))
         band = bac.frequency_to_band(tech, freq_tx if freq_tx is not None else freq_rx)
+        # Band 78 (3.5 GHz) and 258 (26 GHz) are strictly 5G NR in Brazil; Anatel occasionally mislabels them as LTE
+        if band in ("78", "258") and tech == "LTE":
+            tech = "NR"
 
         az_raw = bac.parse_double(get(i_az))
         az = (int(az_raw) % 360) if (az_raw is not None and 0.0 <= az_raw <= 360.0) else None
@@ -632,7 +635,10 @@ class SeiSiteStore:
         self.used_synthetic_ids: Set[int] = set()
         if sites:
             for s in sites:
-                self._index_site(s)
+                # Re-normalize entity on load so previously cached SEI entries pick up alias refinements
+                s_copy = dict(s)
+                s_copy["entity"] = bac.normalize_entity(str(s_copy.get("entity") or "Unknown"))
+                self._index_site(s_copy)
 
     def _grid_cell(self, lat: float, lon: float) -> Tuple[int, int]:
         return (int(math.floor(lat / GRID_DEG)), int(math.floor(lon / GRID_DEG)))
@@ -692,7 +698,7 @@ class SeiSiteStore:
             if k and k in self.sites:
                 return self.sites[k]
 
-        ent = incoming["entity"]
+        ent = bac.normalize_entity(str(incoming["entity"]))
         lat = incoming["lat"]
         lon = incoming["lon"]
 
@@ -761,12 +767,13 @@ class SeiSiteStore:
         active_rows = [r for r in rows if r["acao"] != "excluir"]
         exclude_rows = [r for r in rows if r["acao"] == "excluir"]
 
+        ent = bac.normalize_entity(str(incoming["entity"]))
+        incoming = {**incoming, "entity": ent}
         existing = self.find_match(incoming)
         if existing is None:
             # Never create a brand-new SEI site from an excluir-only filing
             if not active_rows:
                 return
-            ent = incoming["entity"]
             uf = incoming.get("uf", "")
             nom = norm_indicative(incoming.get("indicative_name", ""))
             raw_key = f"{ent}|{uf}|{nom or incoming.get('station_id') or ''}|{round(incoming['lat'], 4):.4f}|{round(incoming['lon'], 4):.4f}"
@@ -866,9 +873,10 @@ def build_licenciamento_index(lic_sites: Sequence[dict]) -> Tuple[Dict[int, dict
     grid: Dict[Tuple[str, int, int], List[dict]] = {}
     for s in lic_sites:
         by_id[int(s["id"])] = s
+        ent = bac.normalize_entity(str(s.get("ent") or "Unknown"))
         gx = int(math.floor(s["lat"] / GRID_DEG))
         gy = int(math.floor(s["lon"] / GRID_DEG))
-        grid.setdefault((s["ent"], gx, gy), []).append(s)
+        grid.setdefault((ent, gx, gy), []).append(s)
     return by_id, grid
 
 
@@ -882,13 +890,14 @@ def matches_licenciamento(
     1. Exact `station_id` (`NumEstacao`) match
     2. Smart match: same normalized `entity` + Haversine distance <= 50 m
     3. Smart match: same normalized `entity` + Haversine distance <= 150 m + same normalized street address
+    Uses deterministic `(round(dist, 1), station_id)` ranking for co-located sites.
     Returns the matched Licenciamento `station_id`, or None if still pending/unlicensed.
     """
     sid = sei_site.get("station_id")
     if sid is not None and int(sid) in lic_by_id:
         return int(sid)
 
-    ent = sei_site["entity"]
+    ent = bac.normalize_entity(str(sei_site.get("entity") or "Unknown"))
     lat = sei_site["lat"]
     lon = sei_site["lon"]
     sei_addr = norm_address(sei_site.get("address", ""))
@@ -897,23 +906,28 @@ def matches_licenciamento(
     gy = int(math.floor(lon / GRID_DEG))
 
     best_id: Optional[int] = None
-    best_dist = MATCH_LIC_PROXIMITY_M + 1.0
+    best_rank: Tuple[float, int] = (MATCH_LIC_PROXIMITY_M + 1.0, 0)
     addr_best_id: Optional[int] = None
-    addr_best_dist = MATCH_LIC_ADDRESS_M + 1.0
+    addr_best_rank: Tuple[float, int] = (MATCH_LIC_ADDRESS_M + 1.0, 0)
 
     radius_cells = 2 if sei_addr else 1
     for dx in range(-radius_cells, radius_cells + 1):
         for dy in range(-radius_cells, radius_cells + 1):
             for lic in lic_grid.get((ent, gx + dx, gy + dy), ()):
                 d = haversine_m(lat, lon, lic["lat"], lic["lon"])
-                if d <= MATCH_LIC_PROXIMITY_M and d < best_dist:
-                    best_dist = d
-                    best_id = int(lic["id"])
-                elif sei_addr and d <= MATCH_LIC_ADDRESS_M and d < addr_best_dist:
+                lic_id = int(lic["id"])
+                if d <= MATCH_LIC_PROXIMITY_M:
+                    rank = (round(d, 1), lic_id)
+                    if rank < best_rank:
+                        best_rank = rank
+                        best_id = lic_id
+                elif sei_addr and d <= MATCH_LIC_ADDRESS_M:
                     lic_addr = norm_address(lic.get("addr", ""))
                     if lic_addr and lic_addr == sei_addr:
-                        addr_best_dist = d
-                        addr_best_id = int(lic["id"])
+                        rank = (round(d, 1), lic_id)
+                        if rank < addr_best_rank:
+                            addr_best_rank = rank
+                            addr_best_id = lic_id
 
     return best_id if best_id is not None else addr_best_id
 
@@ -934,12 +948,19 @@ def sei_site_to_anatel_dict(sei_site: dict, used_ids: Set[int]) -> Optional[dict
     uf = sei_site.get("uf", "")
     city = sei_site.get("city", "")
     addr = sei_site.get("address", "")
-    ent = sei_site["entity"]
+    ent = bac.normalize_entity(str(sei_site.get("entity") or "Unknown"))
     lat = sei_site["lat"]
     lon = sei_site["lon"]
     fallback_date = sei_site.get("sei_date") or None
 
     for ch in sei_site.get("channels", {}).values():
+        ch_tech = ch["tech"]
+        ch_band = _normalize_band_code(ch.get("band") or "")
+        if not ch_band:
+            eff_freq = ch.get("tx") if ch.get("tx") is not None else ch.get("rx")
+            ch_band = bac.frequency_to_band(ch_tech, eff_freq)
+        if ch_band in ("78", "258") and ch_tech == "LTE":
+            ch_tech = "NR"
         acc.add(
             uf=uf,
             city=city,
@@ -947,8 +968,8 @@ def sei_site_to_anatel_dict(sei_site: dict, used_ids: Set[int]) -> Optional[dict
             entity=ent,
             lat=lat,
             lon=lon,
-            tech=ch["tech"],
-            band=ch["band"],
+            tech=ch_tech,
+            band=ch_band,
             tx=ch.get("tx"),
             rx=ch.get("rx"),
             bw=ch.get("bw"),
@@ -1134,7 +1155,8 @@ def reconcile_sei_with_licenciamento(
     graduated = 0
     upgraded_site_ids: Set[int] = set()
 
-    for sei_site in list(store.sites.values()):
+    ordered_sei_sites = sorted(store.sites.values(), key=lambda s: (str(s.get("sei_date") or ""), str(s["sei_key"])))
+    for sei_site in ordered_sei_sites:
         matched_lic_id = matches_licenciamento(sei_site, lic_by_id, lic_grid)
         if matched_lic_id is not None:
             lic_site = lic_by_id[matched_lic_id]
