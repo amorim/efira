@@ -138,6 +138,8 @@ Because embedded Linux hotspots vary in init systems (`SysV /etc/init.d`, `syste
 ```
 
 > **Tip (Netgear Nighthawk M1 / MR1100):** The M1 uses an `armv7l` MDM9650 kernel (`3.18.x`) with writable `/data` and legacy `AF_MSM_IPC` for QMI. Deploy `efira-diagd-linux-armv7` to `/data/efira-diagd` and run `nohup /data/efira-diagd -tcp 43555 >/dev/null 2>&1 &` (or bind `-tcp 192.168.40.1:43555`).
+>
+> **Tip (Intelbras GX 3000 — `IPQ5018` + `SDX62`):** See [remote-gx3000-install.md](remote-gx3000-install.md) for using the custom OpenWrt fork with built-in Efira diagnostics support.
 
 ---
 
