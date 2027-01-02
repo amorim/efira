@@ -977,21 +977,11 @@ def sei_site_to_anatel_dict(sei_site: dict, used_ids: Set[int]) -> Optional[dict
     return built
 
 
-def _band_total_bw(band_dict: dict) -> float:
-    return sum(float(c.get("bw", 0.0)) for c in band_dict.get("c", []))
-
-
-def _nr_mode_rank(mode: Optional[str]) -> int:
-    if not mode:
-        return 0
-    u = mode.upper()
-    if "SA" in u and "NSA" in u:
-        return 3
-    if "SA" in u:
-        return 2
-    if "NSA" in u:
-        return 1
-    return 0
+def _normalize_band_code(band: str) -> str:
+    b = str(band or "").strip().upper()
+    if b == "7P":
+        return "7"
+    return b
 
 
 def _merge_sectors_for_upgrade(lic_sectors: List[dict], sei_sectors: List[dict], upgraded_bands: Set[str]) -> List[dict]:
@@ -1036,13 +1026,13 @@ def _merge_sectors_for_upgrade(lic_sectors: List[dict], sei_sectors: List[dict],
 def detect_and_apply_sei_upgrade(lic_site: dict, sei_site: dict) -> List[str]:
     """
     Compares a pending SEI filing against a matched Licenciamento site.
-    If the SEI filing introduces new technologies/bands or newer RF upgrades
-    (wider bandwidth, SA/SA-NSA NR mode, new RRU, or new sectors) not yet reflected
-    in Licenciamento, overlays those upgrades onto `lic_site` in-place while preserving
-    all existing unmodified licensed bands and sectors.
+    Only flags genuinely new technologies or new bands not yet present in Licenciamento
+    (ignores NR mode, bandwidth, RRU, or sector-only changes on already-licensed bands),
+    overlaying those new bands/techs onto `lic_site` in-place while preserving all
+    existing unmodified licensed bands and sectors.
 
-    Returns the sorted list of upgraded `"TECH:BAND"` tags (empty if already reflected
-    in Licenciamento, meaning the SEI filing has graduated).
+    Returns the sorted list of upgraded `"TECH:BAND"` tags (empty if Licenciamento
+    already reflects all techs/bands in the SEI filing, meaning the SEI filing has graduated).
     """
     sei_built = sei_site_to_anatel_dict(sei_site, set())
     if sei_built is None:
@@ -1063,42 +1053,16 @@ def detect_and_apply_sei_upgrade(lic_site: dict, sei_site: dict) -> List[str]:
     for sei_t in sei_built.get("techs", []):
         tech = sei_t["t"]
         lic_t = lic_tech_map.get(tech)
-        lic_bands = {b["b"]: b for b in lic_t.get("b", [])} if lic_t else {}
-        lic_sector_azs = [int(s["az"]) for s in (lic_t.get("s", []) if lic_t else [])]
+        lic_bands = {_normalize_band_code(b["b"]) for b in (lic_t.get("b", []) if lic_t else [])}
 
         for sei_b in sei_t.get("b", []):
-            band = sei_b["b"]
-            lic_b = lic_bands.get(band)
-            is_upgrade = False
-
-            if lic_b is None:
-                # Brand-new tech or band on this tower.
-                # Always reflect NR/LTE additions; for legacy 2G/3G/CDMA only if SEI is newer than last licensing date
-                # so older filings referencing now-sunset 2G/3G bands don't re-add removed bands.
-                if tech in ("NR", "LTE") or (not lic_max_date) or (sei_date and sei_date > lic_max_date):
-                    is_upgrade = True
-            else:
-                # Existing (tech, band): only flag as pending upgrade if SEI is strictly newer than Licenciamento's band date
-                band_lic_date = lic_b.get("d") or ""
-                if sei_date and (not band_lic_date or sei_date > band_lic_date):
-                    sei_bw = _band_total_bw(sei_b)
-                    lic_bw = _band_total_bw(lic_b)
-                    if sei_bw > lic_bw + 0.5:
-                        is_upgrade = True
-                    elif tech == "NR" and _nr_mode_rank(sei_b.get("nm")) > _nr_mode_rank(lic_b.get("nm")):
-                        is_upgrade = True
-                    elif sei_b.get("r") and sei_b.get("r") != lic_b.get("r"):
-                        is_upgrade = True
-                    else:
-                        # Check if SEI adds a genuinely new sector azimuth (>= 15 deg away) for this band
-                        for s in sei_t.get("s", []):
-                            if band in s.get("b", []):
-                                az = int(s["az"])
-                                if lic_sector_azs and all(bac.angular_distance(az, laz) >= 15 for laz in lic_sector_azs):
-                                    is_upgrade = True
-                                    break
-
-            if is_upgrade:
+            band = _normalize_band_code(sei_b["b"])
+            if not band or band == "?" or band in lic_bands:
+                continue
+            # Brand-new tech or band on this tower.
+            # Always reflect NR/LTE additions; for legacy 2G/3G/CDMA only if SEI is newer than last licensing date
+            # so older filings referencing now-sunset 2G/3G bands don't re-add removed bands.
+            if tech in ("NR", "LTE") or (not lic_max_date) or (sei_date and sei_date > lic_max_date):
                 upgraded_by_tech.setdefault(tech, {})[band] = sei_b
                 upgraded_tags.append(f"{tech}:{band}")
 
@@ -1124,7 +1088,7 @@ def detect_and_apply_sei_upgrade(lic_site: dict, sei_site: dict) -> List[str]:
             }
             lic_tech_map[tech] = lic_t
         else:
-            merged_bands = {b["b"]: b for b in lic_t.get("b", [])}
+            merged_bands = {_normalize_band_code(b["b"]): b for b in lic_t.get("b", [])}
             for band_key, sei_b in up_bands.items():
                 merged_bands[band_key] = sei_b
             lic_t["b"] = sorted(

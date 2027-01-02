@@ -13,29 +13,45 @@ class EquipmentCatalog {
     @Volatile
     private var byId: Map<String, EquipmentInfo> = emptyMap()
 
+    @Volatile
+    private var normalizedVendorById: Map<String, String> = emptyMap()
+
     val size: Int get() = byId.size
 
     fun replaceAll(items: List<EquipmentInfo>) {
-        val map = HashMap<String, EquipmentInfo>(items.size * 4 / 3 + 16)
+        val cap = items.size * 4 / 3 + 16
+        val map = HashMap<String, EquipmentInfo>(cap)
+        val vendorMap = HashMap<String, String>(cap)
         for (eq in items) {
-            map[eq.anatelId.padStart(12, '0')] = eq
+            val id = if (eq.anatelId.length >= 12) eq.anatelId else eq.anatelId.padStart(12, '0')
+            map[id] = eq
+            val rawVendor = eq.vendor.trim()
+            if (rawVendor.isNotEmpty()) {
+                vendorMap[id] = normalizeVendorName(rawVendor)
+            }
         }
         byId = map
+        normalizedVendorById = vendorMap
     }
 
     fun clear() {
         byId = emptyMap()
+        normalizedVendorById = emptyMap()
     }
 
     fun lookup(anatelId: String?): EquipmentInfo? {
         if (anatelId.isNullOrBlank()) return null
-        return byId[anatelId] ?: byId[anatelId.padStart(12, '0')]
+        val direct = byId[anatelId]
+        if (direct != null || anatelId.length >= 12) return direct
+        return byId[anatelId.padStart(12, '0')]
     }
 
     /** Short normalized vendor name for dynamic filtering (e.g. "Ericsson", "Huawei", "Nokia", "ZTE"). */
     fun normalizedVendor(anatelId: String?): String? {
-        val raw = lookup(anatelId)?.vendor?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        return normalizeVendorName(raw)
+        if (anatelId.isNullOrBlank()) return null
+        val direct = normalizedVendorById[anatelId]
+        if (direct != null || anatelId.length >= 12) return direct
+        return normalizedVendorById[anatelId.padStart(12, '0')]
     }
 
     companion object {

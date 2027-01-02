@@ -47,8 +47,9 @@ class AnatelStore(
     init {
         scope.launch(Dispatchers.IO) {
             catalog.replaceAll(db.queryAllEquipments())
-            _filterOptions.value = db.queryFilterOptions()
-            pinCache = AnatelPinCache.loadFrom(db)
+            val (cache, opts) = AnatelPinCache.loadWithFilterOptions(db)
+            _filterOptions.value = opts
+            pinCache = cache
             _revision.value = _revision.value + 1L
 
             // Check scheduled auto-update after a short startup delay
@@ -161,8 +162,9 @@ class AnatelStore(
                         )
                         prefs.lastCacheGeneratedAtSec = result.first.generatedAtSec
                         prefs.lastCacheUpdatedMs = System.currentTimeMillis()
-                        _filterOptions.value = db.queryFilterOptions()
-                        pinCache = AnatelPinCache.loadFrom(db)
+                        val (cache, opts) = AnatelPinCache.loadWithFilterOptions(db)
+                        _filterOptions.value = opts
+                        pinCache = cache
                         _revision.value = _revision.value + 1L
                         result
                     }
@@ -208,7 +210,7 @@ class AnatelStore(
                 catalog.clear()
                 prefs.lastCacheGeneratedAtSec = 0L
                 prefs.lastCacheUpdatedMs = 0L
-                _filterOptions.value = db.queryFilterOptions()
+                _filterOptions.value = AnatelFilterOptions()
                 pinCache = AnatelPinCache.EMPTY
                 _revision.value = _revision.value + 1L
             }

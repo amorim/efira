@@ -77,7 +77,7 @@ object AnatelBinaryCodec {
         onSeiMeta: (List<SeiSiteMeta>) -> Unit = {},
     ): Header {
         XZInputStream(BufferedInputStream(input, 64 * 1024)).use { xz ->
-            return decodeRawStream(BufferedInputStream(xz, 64 * 1024), onHeader, onEquipment, onSite, onSeiMeta)
+            return decodeRawStream(xz, onHeader, onEquipment, onSite, onSeiMeta)
         }
     }
 
@@ -496,33 +496,74 @@ object AnatelBinaryCodec {
         fun indexOf(s: String): Int = index.getValue(s)
     }
 
+    /** Unsynchronized buffered reader over [input] (avoids 25M+ per-byte synchronized calls on BufferedInputStream). */
     private class Reader(private val input: InputStream) {
-        fun tryReadU8(): Int = input.read()
+        private val buf = ByteArray(64 * 1024)
+        private var pos = 0
+        private var limit = 0
+
+        private fun refill(): Boolean {
+            pos = 0
+            while (true) {
+                val n = input.read(buf, 0, buf.size)
+                if (n < 0) {
+                    limit = 0
+                    return false
+                }
+                if (n > 0) {
+                    limit = n
+                    return true
+                }
+            }
+        }
+
+        fun tryReadU8(): Int {
+            if (pos >= limit && !refill()) return -1
+            return buf[pos++].toInt() and 0xFF
+        }
 
         fun readU8(): Int {
-            val b = input.read()
-            if (b < 0) throw EOFException("Unexpected EOF")
-            return b
+            if (pos >= limit && !refill()) throw EOFException("Unexpected EOF")
+            return buf[pos++].toInt() and 0xFF
         }
 
         fun readBytes(n: Int): ByteArray {
-            val buf = ByteArray(n)
+            val out = ByteArray(n)
             var off = 0
             while (off < n) {
-                val read = input.read(buf, off, n - off)
-                if (read < 0) throw EOFException("Unexpected EOF")
-                off += read
+                val avail = limit - pos
+                if (avail <= 0) {
+                    if (!refill()) throw EOFException("Unexpected EOF")
+                    continue
+                }
+                val take = minOf(avail, n - off)
+                System.arraycopy(buf, pos, out, off, take)
+                pos += take
+                off += take
             }
-            return buf
+            return out
         }
 
         fun readU16LE(): Int {
+            if (limit - pos >= 2) {
+                val p = pos
+                pos = p + 2
+                return (buf[p].toInt() and 0xFF) or ((buf[p + 1].toInt() and 0xFF) shl 8)
+            }
             val b0 = readU8()
             val b1 = readU8()
             return b0 or (b1 shl 8)
         }
 
         fun readI32LE(): Int {
+            if (limit - pos >= 4) {
+                val p = pos
+                pos = p + 4
+                return (buf[p].toInt() and 0xFF) or
+                    ((buf[p + 1].toInt() and 0xFF) shl 8) or
+                    ((buf[p + 2].toInt() and 0xFF) shl 16) or
+                    ((buf[p + 3].toInt() and 0xFF) shl 24)
+            }
             val b0 = readU8()
             val b1 = readU8()
             val b2 = readU8()
@@ -557,7 +598,13 @@ object AnatelBinaryCodec {
 
         fun readString(): String {
             val len = readUVarint().toInt()
+            if (len < 0) throw IOException("Negative string length: $len")
             if (len == 0) return ""
+            if (len <= limit - pos) {
+                val s = String(buf, pos, len, Charsets.UTF_8)
+                pos += len
+                return s
+            }
             return String(readBytes(len), Charsets.UTF_8)
         }
 

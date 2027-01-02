@@ -500,4 +500,109 @@ class AnatelUnitTest {
         assertTrue(seiOnlyFilter.seiOnly)
         assertEquals(1, seiOnlyFilter.activeCount)
     }
+
+    @Test
+    fun sitePayload_streamingJsonSerializerMatchesParserExactly() {
+        val payload = AnatelSitePayload(
+            techs = listOf(
+                AnatelTechInfo(
+                    tech = "NR",
+                    bands = listOf(
+                        AnatelBandInfo(
+                            band = "78",
+                            carriers = listOf(
+                                MergedCarrier(3550.0, 100.0, 3500.0, 3600.0, rxMhz = 3550.0, nrMode = "SA-NSA"),
+                                MergedCarrier(3450.0, 40.0, 3430.0, 3470.0, rxMhz = null, nrMode = null),
+                            ),
+                            powerW = 200.5,
+                            rruCode = "116672103257",
+                            antennaCode = "024731703257",
+                            licensingDate = "2025-11-24",
+                            nrMode = "SA-NSA",
+                        ),
+                    ),
+                    sectors = listOf(
+                        AnatelSector(
+                            azimuthDeg = 120,
+                            beamwidthDeg = 65.0,
+                            heightM = 42.5,
+                            tiltDeg = -4.5,
+                            gainDbi = 24.5,
+                            powerW = 200.0,
+                            rruCode = "116672103257",
+                            antennaCode = "024731703257",
+                            bands = listOf("78", "3"),
+                        ),
+                        AnatelSector(azimuthDeg = 240),
+                    ),
+                ),
+                AnatelTechInfo(
+                    tech = "LTE",
+                    bands = listOf(
+                        AnatelBandInfo(
+                            band = "3",
+                            carriers = listOf(MergedCarrier(1820.0, 20.0, 1810.0, 1830.0)),
+                            rruCode = "quote\"and\\slash\nctrl",
+                        ),
+                    ),
+                    sectors = emptyList(),
+                ),
+            ),
+        )
+        val sb = StringBuilder(256)
+        val json = AnatelSitePayload.toJsonString(sb, payload.techs)
+        val parsed = AnatelSitePayload.fromJsonString(json)
+        assertEquals(payload, parsed)
+    }
+
+    @Test
+    fun binaryCodec_bufferedReaderHandlesMultiBufferStreamBoundary() {
+        // Generate > 150 KB raw stream (> 2x 64 KB Reader buffer) to test refill across every field type + SEIX1 trailer
+        val sites = (1..2_000).map { i ->
+            AnatelSite(
+                stationId = 10_000L + i * 7L,
+                uf = if (i % 2 == 0) "SP" else "RJ",
+                city = "City $i",
+                address = "Avenida Brasil Numero $i Bloco ${(i % 5) + 1} Complemento Teste",
+                entity = if (i % 3 == 0) "Vivo" else "Claro",
+                lat = -23.5 + i * 0.0001,
+                lon = -46.6 + i * 0.0001,
+                active = true,
+                techMask = AnatelTech.LTE.bit,
+                hasMassiveMimo = false,
+                vendors = emptyList(),
+                techs = listOf(
+                    AnatelTechInfo(
+                        tech = "LTE",
+                        bands = listOf(
+                            AnatelBandInfo(
+                                band = "7",
+                                carriers = listOf(MergedCarrier(2660.0, 20.0, 2650.0, 2670.0, rxMhz = 2540.0)),
+                                powerW = 40.0,
+                                rruCode = "058221803257",
+                                licensingDate = "2024-01-01",
+                            ),
+                        ),
+                        sectors = listOf(AnatelSector(azimuthDeg = (i * 30) % 360, tiltDeg = -2.5, bands = listOf("7"))),
+                    ),
+                ),
+                isSei = (i % 50 == 0),
+                isSeiUpgrade = (i % 100 == 0),
+                seiUpgradedBands = if (i % 100 == 0) setOf("NR:78") else emptySet(),
+                indicativeName = if (i % 50 == 0) "SITE_$i" else null,
+                seiProtocol = if (i % 50 == 0) "53500.$i/2026-01" else null,
+            )
+        }
+        val baos = java.io.ByteArrayOutputStream()
+        AnatelBinaryCodec.encodeXz(sites, generatedAtSec = 1798340000L, out = baos, preset = 1)
+        val decoded = AnatelBinaryCodec.decodeXz(baos.toByteArray().inputStream())
+        assertEquals(2_000, decoded.sites.size)
+        assertEquals(10_007L, decoded.sites.first().stationId)
+        assertEquals(10_000L + 2_000L * 7L, decoded.sites.last().stationId)
+        val seiUp = decoded.sites.last()
+        assertTrue(seiUp.isSei)
+        assertTrue(seiUp.isSeiUpgrade)
+        assertEquals(setOf("NR:78"), seiUp.seiUpgradedBands)
+        assertEquals("SITE_2000", seiUp.indicativeName)
+    }
 }

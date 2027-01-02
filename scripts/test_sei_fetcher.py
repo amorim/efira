@@ -264,7 +264,8 @@ class SeiFetcherTests(unittest.TestCase):
 
     def test_sei_upgrade_overlays_existing_licenciamento_site_and_graduates_when_approved(self) -> None:
         store = sf.SeiSiteStore()
-        # Existing Vivo site #8486 gets a SEI modificar adding 5G NR n78 + widening LTE B3 from 10->20 MHz
+        # Existing Vivo site #8486 gets a SEI modificar adding 5G NR n78 + new LTE B7,
+        # while widening already-licensed LTE B3 (10->20 MHz) + changing RRU + adding sector 140°.
         store.apply_filing({
             "station_id": 8486, "entity": "Vivo", "indicative_name": "SP_AGUDOS_01", "infra_id": "",
             "uf": "SP", "city": "Agudos", "address": "Av Belgrado", "lat": -22.4719, "lon": -48.9655,
@@ -273,7 +274,12 @@ class SeiFetcherTests(unittest.TestCase):
                 {"acao": "novo", "uid": "u1", "tech": "NR", "band": "78", "tx": 3550.0, "rx": 3550.0, "bw": 100.0,
                  "nr_mode": "SA-NSA", "az": 20, "beamwidth": 65.0, "height": 40.0, "tilt": 2.0, "gain": 24.0,
                  "power": 200.0, "rru": "116672103257", "ant": None, "date": "2026-12-23"},
+                # Widening already-licensed LTE B3 + new RRU + new sector azimuth must NOT count as a SEI upgrade
                 {"acao": "modificar", "uid": "u2", "tech": "LTE", "band": "3", "tx": 1820.0, "rx": 1725.0, "bw": 20.0,
+                 "nr_mode": None, "az": 140, "beamwidth": 65.0, "height": 40.0, "tilt": 2.0, "gain": 18.0,
+                 "power": 40.0, "rru": "999999999999", "ant": None, "date": "2026-12-23"},
+                # Brand-new LTE B7 band MUST count as a SEI upgrade
+                {"acao": "novo", "uid": "u3", "tech": "LTE", "band": "7", "tx": 2655.0, "rx": 2535.0, "bw": 20.0,
                  "nr_mode": None, "az": 20, "beamwidth": 65.0, "height": 40.0, "tilt": 2.0, "gain": 18.0,
                  "power": 40.0, "rru": "058221803257", "ant": None, "date": "2026-12-23"},
             ],
@@ -306,17 +312,19 @@ class SeiFetcherTests(unittest.TestCase):
         lic = lic_sites[0]
         self.assertTrue(lic["is_sei"])
         self.assertEqual(lic["sei_kind"], sf.SEI_KIND_UPGRADE)
-        self.assertEqual(lic["sei_upgraded_bands"], ["LTE:3", "NR:78"])
+        # Only new tech (NR:78) and new band (LTE:7) are flagged — NOT BW/RRU/sector changes on existing LTE:3!
+        self.assertEqual(lic["sei_upgraded_bands"], ["LTE:7", "NR:78"])
         self.assertEqual(lic["mask"], bac.TECH_TO_BIT["NR"] | bac.TECH_TO_BIT["LTE"])
         tech_map = {t["t"]: t for t in lic["techs"]}
         self.assertIn("NR", tech_map)
         self.assertEqual(tech_map["NR"]["b"][0]["b"], "78")
         lte_bands = {b["b"]: b for b in tech_map["LTE"]["b"]}
-        # Unmodified licensed band B28 preserved, B3 upgraded to 20 MHz
+        # Unmodified licensed bands B28 & B3 preserved untouched (B3 stays 10 MHz), new band B7 added
         self.assertIn("28", lte_bands)
-        self.assertAlmostEqual(lte_bands["3"]["c"][0]["bw"], 20.0, places=2)
+        self.assertIn("7", lte_bands)
+        self.assertAlmostEqual(lte_bands["3"]["c"][0]["bw"], 10.0, places=2)
 
-        # Now simulate Anatel approving the upgrade in Licenciamento -> SEI graduates and prunes!
+        # Once Licenciamento has NR n78 (even with NSA mode / narrower BW) and LTE B7, SEI graduates and prunes!
         lic_approved = [
             {
                 "id": 8486, "uf": "SP", "city": "Agudos", "addr": "Av Belgrado", "ent": "Vivo",
@@ -324,15 +332,19 @@ class SeiFetcherTests(unittest.TestCase):
                 "techs": [
                     {
                         "t": "NR",
-                        "b": [{"b": "78", "c": [{"tx": 3550.0, "bw": 100.0, "lo": 3500.0, "hi": 3600.0, "rx": 3550.0, "nm": "SA-NSA"}],
-                               "p": 200.0, "r": "116672103257", "a": None, "d": "2027-01-15", "nm": "SA-NSA"}],
+                        "b": [{"b": "78", "c": [{"tx": 3525.0, "bw": 50.0, "lo": 3500.0, "hi": 3550.0, "rx": 3525.0, "nm": "NSA"}],
+                               "p": 200.0, "r": "116672103257", "a": None, "d": "2025-01-15", "nm": "NSA"}],
                         "s": [{"az": 20, "bw": 65.0, "h": 40.0, "t": 2.0, "g": 24.0, "p": 200.0, "r": "116672103257", "a": None, "b": ["78"]}],
                     },
                     {
                         "t": "LTE",
-                        "b": [{"b": "3", "c": [{"tx": 1820.0, "bw": 20.0, "lo": 1810.0, "hi": 1830.0, "rx": 1725.0, "nm": None}],
-                               "p": 40.0, "r": "058221803257", "a": None, "d": "2027-01-15", "nm": None}],
-                        "s": [{"az": 20, "bw": 65.0, "h": 40.0, "t": 2.0, "g": 18.0, "p": 40.0, "r": "058221803257", "a": None, "b": ["3"]}],
+                        "b": [
+                            {"b": "3", "c": [{"tx": 1820.0, "bw": 10.0, "lo": 1815.0, "hi": 1825.0, "rx": 1725.0, "nm": None}],
+                             "p": 40.0, "r": "058221803257", "a": None, "d": "2025-01-15", "nm": None},
+                            {"b": "7", "c": [{"tx": 2655.0, "bw": 20.0, "lo": 2645.0, "hi": 2665.0, "rx": 2535.0, "nm": None}],
+                             "p": 40.0, "r": "058221803257", "a": None, "d": "2025-01-15", "nm": None},
+                        ],
+                        "s": [{"az": 20, "bw": 65.0, "h": 40.0, "t": 2.0, "g": 18.0, "p": 40.0, "r": "058221803257", "a": None, "b": ["3", "7"]}],
                     },
                 ],
             },
@@ -343,6 +355,37 @@ class SeiFetcherTests(unittest.TestCase):
         self.assertEqual(graduated2, 1)
         self.assertEqual(len(store.sites), 0)
         self.assertFalse(lic_approved[0].get("is_sei", False))
+
+    def test_sei_existing_band_only_modification_does_not_flag_upgrade(self) -> None:
+        store = sf.SeiSiteStore()
+        store.apply_filing({
+            "station_id": 9001, "entity": "Claro", "indicative_name": "SP_MOD_01", "infra_id": "",
+            "uf": "SP", "city": "Sao Paulo", "address": "Av Paulista", "lat": -23.5614, "lon": -46.6558,
+            "sei_protocol": "53500.180001/2026-11", "sei_date": "2026-12-25",
+            "rows": [
+                {"acao": "modificar", "uid": "m1", "tech": "NR", "band": "78", "tx": 3450.0, "rx": 3450.0, "bw": 100.0,
+                 "nr_mode": "SA-NSA", "az": 120, "beamwidth": 65.0, "height": 35.0, "tilt": 2.0, "gain": 24.0,
+                 "power": 200.0, "rru": "999999999999", "ant": None, "date": "2026-12-25"},
+            ],
+        })
+        lic_sites = [
+            {
+                "id": 9001, "uf": "SP", "city": "Sao Paulo", "addr": "Av Paulista", "ent": "Claro",
+                "lat": -23.5614, "lon": -46.6558, "mask": bac.TECH_TO_BIT["NR"],
+                "techs": [{
+                    "t": "NR",
+                    "b": [{"b": "78", "c": [{"tx": 3450.0, "bw": 60.0, "lo": 3420.0, "hi": 3480.0, "rx": 3450.0, "nm": "NSA"}],
+                           "p": 120.0, "r": "116672103257", "a": None, "d": "2024-01-01", "nm": "NSA"}],
+                    "s": [{"az": 0, "bw": 65.0, "h": 35.0, "t": 2.0, "g": 24.0, "p": 120.0, "r": "116672103257", "a": None, "b": ["78"]}],
+                }],
+            },
+        ]
+        pending, graduated, upgraded = sf.reconcile_sei_with_licenciamento(store, lic_sites, prune_matched=True)
+        self.assertEqual(len(pending), 0)
+        self.assertEqual(upgraded, 0)
+        self.assertEqual(graduated, 1)
+        self.assertEqual(len(store.sites), 0)
+        self.assertFalse(lic_sites[0].get("is_sei", False))
 
     def test_uf_drop_overrides(self) -> None:
         overrides = bac.parse_uf_drop_overrides("SP=1000, mg=400")

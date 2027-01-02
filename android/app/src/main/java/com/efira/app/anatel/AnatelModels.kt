@@ -202,11 +202,120 @@ data class AnatelTechInfo(
 data class AnatelSitePayload(
     val techs: List<AnatelTechInfo>,
 ) {
-    fun toJsonString(): String = JSONObject().apply {
-        put("techs", JSONArray().apply { techs.forEach { put(it.toJson()) } })
-    }.toString()
+    fun toJsonString(): String = toJsonString(StringBuilder(512), techs)
 
     companion object {
+        /**
+         * Fast streaming JSON serializer using a reusable [StringBuilder] instead of allocating
+         * ~20-30 `JSONObject`/`JSONArray`/`LinkedHashMap` instances per site (~3M objects over 120k sites).
+         */
+        fun toJsonString(sb: StringBuilder, techs: List<AnatelTechInfo>): String {
+            sb.setLength(0)
+            sb.append("{\"techs\":[")
+            for (ti in techs.indices) {
+                if (ti > 0) sb.append(',')
+                val t = techs[ti]
+                sb.append("{\"t\":")
+                appendJsonString(sb, t.tech)
+                sb.append(",\"b\":[")
+                for (bi in t.bands.indices) {
+                    if (bi > 0) sb.append(',')
+                    val b = t.bands[bi]
+                    sb.append("{\"b\":")
+                    appendJsonString(sb, b.band)
+                    sb.append(",\"c\":[")
+                    for (ci in b.carriers.indices) {
+                        if (ci > 0) sb.append(',')
+                        val c = b.carriers[ci]
+                        sb.append("{\"tx\":").append(c.centerTxMhz)
+                        sb.append(",\"bw\":").append(c.bwMhz)
+                        sb.append(",\"lo\":").append(c.lowMhz)
+                        sb.append(",\"hi\":").append(c.highMhz)
+                        if (c.rxMhz != null) sb.append(",\"rx\":").append(c.rxMhz)
+                        if (c.nrMode != null) {
+                            sb.append(",\"nm\":")
+                            appendJsonString(sb, c.nrMode)
+                        }
+                        sb.append('}')
+                    }
+                    sb.append(']')
+                    if (b.powerW != null) sb.append(",\"p\":").append(b.powerW)
+                    if (b.rruCode != null) {
+                        sb.append(",\"r\":")
+                        appendJsonString(sb, b.rruCode)
+                    }
+                    if (b.antennaCode != null) {
+                        sb.append(",\"a\":")
+                        appendJsonString(sb, b.antennaCode)
+                    }
+                    if (b.licensingDate != null) {
+                        sb.append(",\"d\":")
+                        appendJsonString(sb, b.licensingDate)
+                    }
+                    if (b.nrMode != null) {
+                        sb.append(",\"nm\":")
+                        appendJsonString(sb, b.nrMode)
+                    }
+                    sb.append('}')
+                }
+                sb.append("],\"s\":[")
+                for (si in t.sectors.indices) {
+                    if (si > 0) sb.append(',')
+                    val s = t.sectors[si]
+                    sb.append("{\"az\":").append(s.azimuthDeg)
+                    if (s.beamwidthDeg != null) sb.append(",\"bw\":").append(s.beamwidthDeg)
+                    if (s.heightM != null) sb.append(",\"h\":").append(s.heightM)
+                    if (s.tiltDeg != null) sb.append(",\"t\":").append(s.tiltDeg)
+                    if (s.gainDbi != null) sb.append(",\"g\":").append(s.gainDbi)
+                    if (s.powerW != null) sb.append(",\"p\":").append(s.powerW)
+                    if (s.rruCode != null) {
+                        sb.append(",\"r\":")
+                        appendJsonString(sb, s.rruCode)
+                    }
+                    if (s.antennaCode != null) {
+                        sb.append(",\"a\":")
+                        appendJsonString(sb, s.antennaCode)
+                    }
+                    if (s.bands.isNotEmpty()) {
+                        sb.append(",\"b\":[")
+                        for (sbi in s.bands.indices) {
+                            if (sbi > 0) sb.append(',')
+                            appendJsonString(sb, s.bands[sbi])
+                        }
+                        sb.append(']')
+                    }
+                    sb.append('}')
+                }
+                sb.append("]}")
+            }
+            sb.append("]}")
+            return sb.toString()
+        }
+
+        private fun appendJsonString(sb: StringBuilder, s: String) {
+            sb.append('"')
+            for (i in 0 until s.length) {
+                when (val c = s[i]) {
+                    '"' -> sb.append("\\\"")
+                    '\\' -> sb.append("\\\\")
+                    '\b' -> sb.append("\\b")
+                    '\u000C' -> sb.append("\\f")
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (c.code < 0x20) {
+                        sb.append("\\u00")
+                        val hex = c.code
+                        sb.append("0123456789abcdef"[hex ushr 4])
+                        sb.append("0123456789abcdef"[hex and 0xF])
+                    } else {
+                        sb.append(c)
+                    }
+                }
+            }
+            sb.append('"')
+        }
+
         fun fromJsonString(raw: String): AnatelSitePayload {
             val o = JSONObject(raw)
             val arr = o.optJSONArray("techs")
