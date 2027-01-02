@@ -666,6 +666,101 @@ static int wait_of(const char *line, const char *key, int otherwise) {
     return (int)ms;
 }
 
+/* Returns 1 when a 10-byte QMI NAS 0x0043 LTE cell entry has all-zero levels
+ * (rsrq == 0 && rsrp == 0 && rssi == 0), as briefly emitted by MDM9650 during CA. */
+static int lte_cell_zero_levels(const uint8_t *e) {
+    return e[2] == 0 && e[3] == 0 && e[4] == 0 && e[5] == 0 && e[6] == 0 && e[7] == 0;
+}
+
+/* Removes empty/all-zero LTE neighbor measurement slots from QMI NAS 0x0043
+ * TLV 0x13 (intra-freq) and TLV 0x14 (inter-freq). Frequency headers in TLV 0x14
+ * are preserved (with count=0 if all cells were empty) so TLV 0x28 remains aligned.
+ * Returns the new byte length (always <= n). */
+static int strip_nas_0043_zero_cells(uint8_t *buf, int n) {
+    static uint8_t tmp[MESSAGE_MAX];
+    if (n < HEADER || n > MESSAGE_MAX || buf[0] != KIND_ANSWER || le16(buf + 3) != 0x0043 || le16(buf + 5) != n - HEADER) {
+        return n;
+    }
+    memcpy(tmp, buf, HEADER);
+    int r = HEADER, w = HEADER;
+    int changed = 0;
+    while (r + 3 <= n) {
+        uint8_t tag = buf[r];
+        int len = le16(buf + r + 1);
+        const uint8_t *v = buf + r + 3;
+        if (r + 3 + len > n) return n;
+        r += 3 + len;
+
+        int out_hdr = w;
+        if (w + 3 > MESSAGE_MAX) return n;
+        tmp[w++] = tag;
+        w += 2; /* length filled below */
+
+        if (tag == 0x13 && len >= 19 && len == 19 + v[18] * 10) {
+            int cnt = v[18], kept = 0;
+            memcpy(tmp + w, v, 19);
+            w += 19;
+            for (int i = 0; i < cnt; i++) {
+                const uint8_t *e = v + 19 + i * 10;
+                if (lte_cell_zero_levels(e)) {
+                    changed = 1;
+                    continue;
+                }
+                memcpy(tmp + w, e, 10);
+                w += 10;
+                kept++;
+            }
+            tmp[out_hdr + 3 + 18] = (uint8_t)kept;
+        } else if (tag == 0x14 && len >= 2) {
+            int nfreq = v[1], off = 2, valid = 1, t14_start = w, local_changed = 0;
+            tmp[w++] = v[0];
+            tmp[w++] = v[1];
+            for (int f = 0; f < nfreq; f++) {
+                if (off + 6 > len) {
+                    valid = 0;
+                    break;
+                }
+                int freq_hdr = w;
+                int ncell = v[off + 5], kept = 0;
+                memcpy(tmp + w, v + off, 6);
+                w += 6;
+                off += 6;
+                if (off + ncell * 10 > len) {
+                    valid = 0;
+                    break;
+                }
+                for (int i = 0; i < ncell; i++) {
+                    const uint8_t *e = v + off;
+                    off += 10;
+                    if (lte_cell_zero_levels(e)) {
+                        local_changed = 1;
+                        continue;
+                    }
+                    memcpy(tmp + w, e, 10);
+                    w += 10;
+                    kept++;
+                }
+                tmp[freq_hdr + 5] = (uint8_t)kept;
+            }
+            if (valid && off == len) {
+                if (local_changed) changed = 1;
+            } else {
+                w = t14_start;
+                memcpy(tmp + w, v, (size_t)len);
+                w += len;
+            }
+        } else {
+            memcpy(tmp + w, v, (size_t)len);
+            w += len;
+        }
+        put16(tmp + out_hdr + 1, (uint16_t)(w - out_hdr - 3));
+    }
+    if (!changed || r != n) return n;
+    put16(tmp + 5, (uint16_t)(w - HEADER));
+    memcpy(buf, tmp, (size_t)w);
+    return w;
+}
+
 static void qmi(const char *line, Out *o) {
     static Send open[SENDS], send[SENDS];
     static uint8_t values[MESSAGE_MAX];
@@ -717,6 +812,9 @@ static void qmi(const char *line, Out *o) {
             continue;
         }
         answered++;
+        if (service == NAS && send[i].message == 0x0043) {
+            got.answer_n = strip_nas_0043_zero_cells(got.answer, got.answer_n);
+        }
         out_str(o, "{\"rx\":\"");
         out_hex(o, got.answer, got.answer_n);
         if (got.indication_n) {

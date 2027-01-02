@@ -443,6 +443,17 @@ class NasAggregation private constructor(val primary: Carrier?, val secondary: L
                     skip(1) // whether it has an uplink
                     index to Carrier(pci, earfcn, band, width, configured = state != TAKEN_AWAY, active = state == ACTIVE)
                 }.also { end() }
+            } ?: reply.read(0x15) {
+                // Older modems (e.g. MDM9650) report SCells in TLV 0x15 with 16-bit EARFCNs and no uplink byte.
+                list(u8()) {
+                    val pci = u16()
+                    val earfcn = u16()
+                    val width = WIDTHS_KHZ.getOrNull(i32())
+                    val band = nasLteBand(u16())
+                    val state = i32()
+                    val index = u8()
+                    index to Carrier(pci, earfcn, band, width, configured = state != TAKEN_AWAY, active = state == ACTIVE)
+                }.also { end() }
             }
             return NasAggregation(primary, secondary.orEmpty().sortedBy { it.first }.map { it.second })
         }

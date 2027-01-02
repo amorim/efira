@@ -589,7 +589,8 @@ static void decode_locked(int sub, int tagged, const uint8_t *ptr, int len) {
      * ranges also bring other processors' logs (0x19DA at 400/s on a Snapdragon 750G), which go on while
      * the modem restarts and has forgotten the subscription. */
     if (tagged) tags_seen = 1;
-    if (tagged || !tags_seen) S->last_log = heard_ms = now_ms();
+    /* Keep LTE/NB-IoT/NR modem logs refreshing liveness even if a few stray tagged packets flipped tags_seen (MDM9650). */
+    if (tagged || !tags_seen || (code >= 0xB000 && code <= 0xB9FF)) S->last_log = heard_ms = now_ms();
     n_logs++;
     /* The raw stream and the samples keep the original subscription, so a secondary group's log stays distinct, and one
      * given to another SIM (nr_log_sim) is as the modem sent it. */
